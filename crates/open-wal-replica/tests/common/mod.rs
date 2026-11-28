@@ -437,7 +437,7 @@ impl Proxy {
                 if inn.stop.load(Ordering::Acquire) {
                     return;
                 }
-                if inn.refusing.load(Ordering::Acquire) {
+                if inn.refusing.load(Ordering::SeqCst) {
                     continue; // RM5: refused — nothing reaches the receiver
                 }
                 let Ok(r) = TcpStream::connect(inn.upstream) else {
@@ -454,6 +454,16 @@ impl Proxy {
                     .lock()
                     .unwrap()
                     .push((p.try_clone().unwrap(), r.try_clone().unwrap()));
+                // RM5: `refuse()` may have been called after the check above.
+                // The pair is registered now, so either `cut_all()` (which runs
+                // after `refuse()` and takes the same lock) has already shut it
+                // down, or the flag is visible here: no connection outlives a
+                // `refuse()` + `cut_all()`. Nothing was forwarded yet.
+                if inn.refusing.load(Ordering::SeqCst) {
+                    let _ = p.shutdown(Shutdown::Both);
+                    let _ = r.shutdown(Shutdown::Both);
+                    continue;
+                }
                 let (p2, r2) = (p.try_clone().unwrap(), r.try_clone().unwrap());
                 let (a, b) = (Arc::clone(&inn), Arc::clone(&inn));
                 std::thread::spawn(move || pump(&a, session, p, r, true));
@@ -483,12 +493,23 @@ impl Proxy {
     /// [`cut_current`](Self::cut_current). This is how a test makes a replica
     /// really absent ([`pause`](Self::pause) still lets its `HELLO` through).
     pub fn refuse(&self) {
-        self.inner.refusing.store(true, Ordering::Release);
+        self.inner.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// RM5: shut down every connection this proxy has registered, in both
+    /// directions. After [`refuse`](Self::refuse) this leaves no live
+    /// connection: one accepted concurrently is shut down either here or by
+    /// the accept loop's second check.
+    pub fn cut_all(&self) {
+        for (p, r) in self.inner.conns.lock().unwrap().iter() {
+            let _ = p.shutdown(Shutdown::Both);
+            let _ = r.shutdown(Shutdown::Both);
+        }
     }
 
     /// RM5: undo [`refuse`](Self::refuse).
     pub fn accept_again(&self) {
-        self.inner.refusing.store(false, Ordering::Release);
+        self.inner.refusing.store(false, Ordering::SeqCst);
     }
 
     pub fn session_count(&self) -> usize {

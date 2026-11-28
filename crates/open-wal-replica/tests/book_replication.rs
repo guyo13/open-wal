@@ -123,6 +123,28 @@ fn checkpoint_policy() -> Result<(), ReplError> {
     wal.checkpoint(bound.up_to)?;
     assert!(wal.oldest_lsn() > oldest_before && wal.oldest_lsn() <= Lsn(151));
 
+    // "A begin_reseed hold is honoured … even for an excluded replica."
+    shipper.begin_reseed(&wal, DEAD, Lsn(160))?;
+    let bound = shipper.checkpoint_bound(
+        &wal,
+        Lsn(200),
+        &RetentionPolicy {
+            excluded: vec![ARCHIVE, 1, DEAD],
+            ..RetentionPolicy::default()
+        },
+    )?;
+    assert_eq!(bound.up_to, Lsn(160), "only the hold bounds");
+    shipper.end_reseed(DEAD);
+    let bound = shipper.checkpoint_bound(
+        &wal,
+        Lsn(200),
+        &RetentionPolicy {
+            excluded: vec![ARCHIVE, 1, DEAD],
+            ..RetentionPolicy::default()
+        },
+    )?;
+    assert_eq!(bound.up_to, Lsn(200));
+
     // "An id … that is not a configured replica is an error."
     policy.pinned.push(7);
     assert!(matches!(
@@ -257,6 +279,22 @@ fn promotion_steps() -> Result<(), ReplError> {
     let mut shipper = Shipper::new(ShipperConfig::new(remaining_replicas), &wal)?;
     // --- end snippet ---
 
+    // "Until every remaining replica has connected, the new primary's
+    // checkpoint_bound is 0 (they are unseen)": before any HELLO.
+    shipper.poll(&wal)?;
+    let bound = shipper.checkpoint_bound(&wal, Lsn(200), &RetentionPolicy::default())?;
+    assert_eq!(
+        (bound.up_to, &bound.unseen[..], &bound.unprotected[..]),
+        (Lsn(0), &[0][..], &[][..])
+    );
+    // … whatever `max_lag` says.
+    let lagging = RetentionPolicy {
+        max_lag: Some(0),
+        ..RetentionPolicy::default()
+    };
+    let bound = shipper.checkpoint_bound(&wal, Lsn(200), &lagging)?;
+    assert_eq!((bound.up_to, &bound.unseen[..]), (Lsn(0), &[0][..]));
+
     // "It is already a valid primary log": it appends at the next LSN.
     assert_eq!(wal.append(b"first record of the new primary")?, Lsn(201));
     shipper.capture(Lsn(201), b"first record of the new primary");
@@ -269,9 +307,12 @@ fn promotion_steps() -> Result<(), ReplError> {
             oldest: candidate_oldest.0
         }
     );
-    // "Until every remaining replica has connected … the bound is 0" — and a
-    // replica told to re-seed is reported, not silently dropped.
+    // A replica told to re-seed is reported, not silently dropped; it no
+    // longer holds the bound.
     let bound = shipper.checkpoint_bound(&wal, Lsn(201), &RetentionPolicy::default())?;
-    assert_eq!(bound.unprotected, [0]);
+    assert_eq!(
+        (bound.up_to, &bound.unseen[..], &bound.unprotected[..]),
+        (Lsn(201), &[][..], &[0][..])
+    );
     Ok(())
 }

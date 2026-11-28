@@ -756,6 +756,25 @@ impl Shipper {
         let w = &mut self.w;
         let reseed = &mut self.reseed;
         let seen = &mut self.seen;
+        let replicas = &self.net.replicas;
+        // The ONE place a request is answered: the decision, then the
+        // writer-thread bookkeeping that must be in place before the network
+        // thread can see the answer (§10.2 `Reseed::on_answer`, §11
+        // `mark_seen`). Both loops below go through it. A join is normally
+        // answered by the first loop, but one posted after that loop passed
+        // its replica is answered by the second — so the bookkeeping cannot
+        // live in the first loop only.
+        let mut answer = |id: ReplicaId, pass: &mut Pass| {
+            let r = &replicas[id];
+            r.slot
+                .answer(|req, buf| {
+                    let ans = w.decide(id, req, buf, wal, pass);
+                    reseed.on_answer(id, &r.acked, req, &ans);
+                    mark_seen(&mut seen[id], req, &ans);
+                    ans
+                })
+                .is_some()
+        };
         // Joins first: `SERVING` latency never includes a log read.
         // A replica is answered at most once per pass: the chunk request a
         // network thread posts right after its join was answered waits for the
@@ -763,17 +782,7 @@ impl Shipper {
         let mut joined = [0u64; ring::MAX_CONSUMERS / 64 + 1];
         for k in 0..n {
             let id = (start + k) % n;
-            let r = &self.net.replicas[id];
-            if r.slot.pending_join()
-                && r.slot
-                    .answer(|req, buf| {
-                        let ans = w.decide(id, req, buf, wal, &mut pass);
-                        reseed.on_answer(id, &r.acked, req, &ans);
-                        mark_seen(&mut seen[id], req, &ans);
-                        ans
-                    })
-                    .is_some()
-            {
+            if replicas[id].slot.pending_join() && answer(id, &mut pass) {
                 joined[id / 64] |= 1 << (id % 64);
             }
         }
@@ -782,13 +791,7 @@ impl Shipper {
             if joined[id / 64] & (1 << (id % 64)) != 0 {
                 continue;
             }
-            let r = &self.net.replicas[id];
-            r.slot.answer(|req, buf| {
-                let ans = w.decide(id, req, buf, wal, &mut pass);
-                reseed.on_answer(id, &r.acked, req, &ans);
-                mark_seen(&mut seen[id], req, &ans);
-                ans
-            });
+            answer(id, &mut pass);
         }
         // A replica deferred by the cap is answered first next time.
         self.start = pass

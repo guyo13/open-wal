@@ -387,7 +387,7 @@ fn g1_a_hold_is_exact_and_comes_first() {
 
     // A hold on a replica that is seen and being served above `s` (its old
     // incarnation): still `s` exactly — not `acked − margin`, not `s − margin`.
-    let _c1 = serve(&mut p, 1, &f1, 250);
+    let c1 = serve(&mut p, 1, &f1, 250);
     assert_eq!(
         p.bound(&margin),
         bound(s, &[], &[]),
@@ -398,6 +398,25 @@ fn g1_a_hold_is_exact_and_comes_first() {
     // was what the three rows above measured.
     p.sh.as_mut().unwrap().end_reseed(1);
     assert_eq!(p.bound(&margin), bound(250 - 7, &[], &[]));
+
+    // A hold on a replica that is seen and being served BELOW `s`: still `s`
+    // exactly — not its `acked`, not `min(s, acked)` (§11 row 1: "that
+    // session may be cut").
+    hang_up(&p, 1, c1);
+    let below = 150;
+    assert!(below + 1 >= oldest && below < s - 7);
+    let _c1 = serve(&mut p, 1, &f1, below);
+    assert_eq!(p.bound(&margin), bound(below - 7, &[], &[]));
+    p.sh.as_mut()
+        .unwrap()
+        .begin_reseed(&p.wal, 1, Lsn(s))
+        .unwrap();
+    assert_eq!(p.acked(1), below, "precondition: served below s");
+    assert_eq!(
+        p.bound(&margin),
+        bound(s, &[], &[]),
+        "a hold on a replica served below s is s exactly"
+    );
     finish(p, &[&f0, &f1]);
 }
 
@@ -567,6 +586,228 @@ fn g1_d_max_lag_pinned_and_sessions() {
     );
     // `max_lag: None` never gives up.
     assert_eq!(p.bound(&policy()), bound(a, &[], &[]));
+    finish(p, &[&f0, &f1]);
+}
+
+/// The bound without a `poll` first. Only for rows that must observe a
+/// replica in a state the next `poll` would move it out of.
+fn bound_without_poll(p: &Prim, policy: &RetentionPolicy) -> CheckpointBound {
+    p.sh()
+        .checkpoint_bound(&p.wal, p.wal.durable_lsn(), policy)
+        .unwrap()
+}
+
+/// Row 6, "in a session", one deterministic row per status. Each brings a
+/// seen, far-behind replica to exactly that status, holds it there, and
+/// asserts it is protected under a `max_lag` it exceeds.
+#[test]
+fn g1_i_each_session_status_protects_a_lagging_replica() {
+    let (f0, f1) = (Fake::new(256), Fake::new(256));
+    let (_root, mut p, _) = g1_primary(&[&f0, &f1]);
+    let _c0 = serve(&mut p, 0, &f0, N);
+    let a = 280;
+    let lag1 = RetentionPolicy {
+        max_lag: Some(1),
+        ..policy()
+    };
+    // Replica 1 becomes seen at `a`, then its session ends: given up.
+    let c1 = serve(&mut p, 1, &f1, a);
+    hang_up(&p, 1, c1);
+    assert_eq!(
+        p.bound(&lag1),
+        bound(N, &[1], &[]),
+        "precondition: given up"
+    );
+
+    // Joining — HELLO read, join posted, NOT yet answered: no poll from here
+    // until the assertion (a poll would answer the join and the network
+    // thread would then leave Joining).
+    let c1 = f1.hello(a);
+    wait_until(10, "replica 1 to be Joining", || {
+        p.status(1) == ReplicaStatus::Joining
+    });
+    let b = bound_without_poll(&p, &lag1);
+    assert_eq!(p.status(1), ReplicaStatus::Joining, "held: nothing polled");
+    assert_eq!(
+        b,
+        bound(a, &[], &[]),
+        "Joining: a far-behind replica whose HELLO was read is protected"
+    );
+    hang_up_joining(&mut p, 1, c1);
+
+    // CatchingUp — the join is answered NeedChunk (cursor 281 is below the
+    // ring, which starts at N + 1), the network thread posts its first chunk
+    // request, and nothing polls again: it stays CatchingUp.
+    let mut c1 = f1.hello(a);
+    wait_until(10, "a pending join", || p.sh().request_pending(1));
+    while p.status(1) == ReplicaStatus::Joining {
+        if p.sh().request_pending(1) && p.status(1) == ReplicaStatus::Joining {
+            // Answers the join only: the chunk request is posted after it.
+            p.poll();
+        }
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        c1.next_data(Duration::from_secs(5)),
+        Saw::Serving { from, .. } if from == a + 1
+    ));
+    wait_until(10, "the first chunk request", || p.sh().request_pending(1));
+    let b = bound_without_poll(&p, &lag1);
+    assert_eq!(
+        (p.status(1), p.sh().request_pending(1)),
+        (ReplicaStatus::CatchingUp, true),
+        "held: the chunk request is still unanswered"
+    );
+    assert_eq!(
+        b,
+        bound(a, &[], &[]),
+        "CatchingUp: a far-behind replica being caught up is protected"
+    );
+    hang_up(&p, 1, c1);
+
+    // Streaming — attached to the ring at the tip, then the primary appends
+    // 30 records the replica never acks: it stays Streaming and falls behind.
+    let _c1 = serve(&mut p, 1, &f1, N);
+    wait_until(10, "replica 1 to be Streaming", || {
+        p.status(1) == ReplicaStatus::Streaming
+    });
+    p.fill(30, TINY, 10);
+    let end = N + 30;
+    assert_eq!((p.durable(), p.acked(1)), (end, N));
+    // Replica 0 is in the same position (connected, silent, 30 behind).
+    let b = p.bound(&lag1);
+    assert_eq!(p.status(1), ReplicaStatus::Streaming, "held: no overflow");
+    assert_eq!(
+        b,
+        bound(N, &[], &[]),
+        "Streaming: a connected replica that stopped acking is protected"
+    );
+    finish(p, &[&f0, &f1]);
+}
+
+/// End a session that is still `Joining` (its join unanswered): drop the
+/// connection, then poll so the abandoned request is taken back.
+fn hang_up_joining(p: &mut Prim, id: usize, c: FakeConn) {
+    drop(c);
+    p.poll_until(10, "the joining session to end", |p| {
+        p.status(id) == ReplicaStatus::Connecting
+    });
+}
+
+/// Row 6: the lag is `durable − acked`, measured before the margin.
+#[test]
+fn g1_j_lag_is_measured_before_the_margin() {
+    let (f0, f1) = (Fake::new(256), Fake::new(256));
+    let (_root, mut p, _) = g1_primary(&[&f0, &f1]);
+    let _c0 = serve(&mut p, 0, &f0, N);
+    let a = 280;
+    let c1 = serve(&mut p, 1, &f1, a);
+    hang_up(&p, 1, c1);
+    let lag = N - a;
+    let with = |m: u64| RetentionPolicy {
+        margin: 10,
+        max_lag: Some(m),
+        ..policy()
+    };
+    assert_eq!(
+        p.bound(&with(lag)),
+        bound(a - 10, &[], &[]),
+        "durable − acked == max_lag is protected whatever the margin"
+    );
+    assert_eq!(p.bound(&with(lag - 1)), bound(N - 10, &[1], &[]));
+    finish(p, &[&f0, &f1]);
+}
+
+/// Row 6: `Rejected`, `NeedsReseed` and `Failed` outlive their session but
+/// are NOT "in a session": a seen, far-behind replica in one of them is given
+/// up like a disconnected one.
+#[test]
+fn g1_k_ended_session_statuses_are_not_sessions() {
+    let (f0, f1, f2) = (Fake::new(256), Fake::new(256), Fake::new(256));
+    let (_root, mut p, oldest) = g1_primary(&[&f0, &f1, &f2]);
+    let _c0 = serve(&mut p, 0, &f0, N);
+    let c2 = serve(&mut p, 2, &f2, N);
+    let a = 280;
+    let lag1 = RetentionPolicy {
+        max_lag: Some(1),
+        ..policy()
+    };
+
+    // Rejected: seen at `a`, then its next HELLO claims more than durable.
+    let c1 = serve(&mut p, 1, &f1, a);
+    hang_up(&p, 1, c1);
+    let (_c1, first) = hello(&mut p, 1, &f1, N + 5);
+    assert!(
+        matches!(first, Saw::Err(ErrCode::Contiguity, _)),
+        "{first:?}"
+    );
+    wait_until(10, "replica 1 to be Rejected", || {
+        p.status(1) == ReplicaStatus::Rejected
+    });
+    assert!(
+        p.seen(1) && p.acked(1) == a,
+        "seen, and still at its old acked"
+    );
+    let b = p.bound(&lag1);
+    assert_eq!(p.status(1), ReplicaStatus::Rejected);
+    assert_eq!(
+        b,
+        bound(N, &[1], &[]),
+        "Rejected is not a session: the far-behind replica is given up"
+    );
+
+    // NeedsReseed: seen, then its next HELLO is below the log. (Row 3
+    // already gives this replica up, so this row cannot tell a build that
+    // wrongly counts NeedsReseed as a session; it pins the outcome.)
+    hang_up(&p, 2, c2);
+    let (_c2, first) = hello(&mut p, 2, &f2, 10);
+    assert_eq!(first, Saw::Reseed { oldest });
+    wait_until(10, "replica 2 to be NeedsReseed", || {
+        p.status(2) == ReplicaStatus::NeedsReseed
+    });
+    assert_eq!(p.bound(&lag1), bound(N, &[1, 2], &[]));
+    finish(p, &[&f0, &f1, &f2]);
+}
+
+/// Row 6, `Failed`: a session the primary ended on its own failure (here: the
+/// shipper left the ring's LSN domain) is not a session either.
+#[test]
+fn g1_l_a_failed_session_is_not_a_session() {
+    let (f0, f1) = (Fake::new(256), Fake::new(256));
+    let (_root, mut p, _) = g1_primary(&[&f0, &f1]);
+    let _c0 = serve(&mut p, 0, &f0, N);
+    let a = 280;
+    let _c1 = serve(&mut p, 1, &f1, a);
+    let lag1 = RetentionPolicy {
+        max_lag: Some(1),
+        ..policy()
+    };
+    assert_eq!(
+        p.bound(&lag1),
+        bound(a, &[], &[]),
+        "in a session: protected"
+    );
+
+    // Make the shipper terminal (§9.2): every session ends as `Failed`.
+    p.sh.as_mut()
+        .unwrap()
+        .capture(Lsn(open_wal_replica::ring::MAX_LSN + 1), b"");
+    wait_until(10, "both sessions to fail", || {
+        p.status(0) == ReplicaStatus::Failed && p.status(1) == ReplicaStatus::Failed
+    });
+    let sh = p.sh.as_mut().unwrap();
+    assert!(matches!(
+        sh.poll(&p.wal),
+        Err(ReplError::LsnDomainExhausted)
+    ));
+    let b = bound_without_poll(&p, &lag1);
+    assert_eq!(p.status(1), ReplicaStatus::Failed);
+    assert_eq!((p.acked(1), p.seen(1)), (a, true));
+    assert_eq!(
+        b,
+        bound(N, &[1], &[]),
+        "Failed is not a session: the far-behind replica is given up"
+    );
     finish(p, &[&f0, &f1]);
 }
 
@@ -812,8 +1053,10 @@ impl Site {
     /// current one is cut without delivering what is buffered, and `run`
     /// returns. The receiver is handed back, stopped.
     fn halt(&self, srv: SeededServer) -> Receiver<DurableTap> {
+        // `refuse` then `cut_all` leaves no live connection, including one the
+        // proxy was accepting concurrently (see `Proxy::cut_all`).
         self.proxy.refuse();
-        self.proxy.cut_current();
+        self.proxy.cut_all();
         srv.stop().0
     }
 

@@ -104,8 +104,11 @@ For every replica the first matching line applies:
   was protecting you from: while that replica is down, the primary's disk
   grows.
 - **`excluded`** is for a replica you have given up on: decommissioned, or
-  known dead. It no longer bounds anything. A replica listed in both `pinned`
-  and `excluded` is excluded.
+  known dead. Its acknowledged position no longer bounds anything. The one
+  thing that still does is a re-seed you have begun for it: a `begin_reseed`
+  hold is honoured until that replica connects or you call `end_reseed`, even
+  for an excluded replica. A replica listed in both `pinned` and `excluded` is
+  excluded.
 
 ```rust,ignore
 // Replica DEAD was decommissioned: stop letting it hold the log.
