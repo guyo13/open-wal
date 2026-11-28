@@ -116,6 +116,17 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-11-28, RM5): replica RM5 DISPATCHED (checkpoint bound, promotion, former-primary rejection).**
+  - **Contract:** `docs/replica_design_v1.md` §11–§12 and `docs/kickoff_g_replica_rm5.md` on `claude/epic-hopper-2jb32q` (the agent copies both files).
+  - **New code is one helper:** `Shipper::checkpoint_bound(wal, snapshot_lsn, &RetentionPolicy)` returning `up_to`, `unprotected` and `unseen`, by a seven-row per-replica table (hold; excluded; needs re-seed; unseen pins at 0; pinned; given up for lag only when not in a session; otherwise `acked − margin`). Promotion and former-primary rejection are tests plus a book chapter.
+  - **Critique pass 1** (independent, with experiments): the term table is safe. 2 blockers and 7 majors in the tests and procedure, all fixed:
+    - a paused proxy still passes the replica's HELLO, so "unseen" could not be held ⇒ stop the receivers;
+    - G5 could not continue from G4's end state ⇒ separate runs, plus a test pinning the tripwire's limit;
+    - a replica's durable LSN rises after the old primary is gone (buffered bytes) ⇒ §12.1 says stop receivers before reading it;
+    - a pause is not a disconnect ⇒ a real disconnect in the archive test;
+    - `max_lag` cut connected, catching-up replicas and could loop a re-seed ⇒ it applies only to a replica not in a session;
+    - promotion ignored the promoted node's `oldest_lsn` ⇒ a runbook step and a test;
+    - an unseen replica pinned the log invisibly ⇒ `CheckpointBound.unseen`.
 - **LATEST (2026-11-28): #63 (replica RM4, re-seed) MERGED to `main` as `6e6bee4` (squash), on the owner's instruction.** The PR description was updated to the merged code first. Next: a fenced RM5 kickoff.
 - **LATEST (2026-11-28, RM4 review round 2): #63 (replica RM4, re-seed) APPROVED at `45a5804` — ready for the owner to merge.**
   - **Required 1–3 verified by execution** (reviewer mutations in a separate worktree):
