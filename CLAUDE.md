@@ -116,6 +116,7 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-11-28): #63 (replica RM4, re-seed) MERGED to `main` as `6e6bee4` (squash), on the owner's instruction.** The PR description was updated to the merged code first. Next: a fenced RM5 kickoff.
 - **LATEST (2026-11-28, RM4 review round 2): #63 (replica RM4, re-seed) APPROVED at `45a5804` — ready for the owner to merge.**
   - **Required 1–3 verified by execution** (reviewer mutations in a separate worktree):
     1. Symlinked `dir` refused before any rename: check removed ⇒ `e11` fails.
