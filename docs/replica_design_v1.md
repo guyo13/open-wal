@@ -351,7 +351,7 @@ impl Shipper {
                                                                    // after every on_commit and ≥ once per
                                                                    // heartbeat when idle (§9.1 cadence)
     pub fn catching_up(&self) -> usize;                            // replicas in CatchingUp (poll faster)
-    pub fn min_replica_acked_lsn(&self) -> Option<Lsn>;            // §11 checkpoint policy
+    pub fn min_replica_acked_lsn(&self) -> Option<Lsn>;            // raw minimum; the policy entry point is checkpoint_bound (§11)
     pub fn replica_acked_lsn(&self, id: ReplicaId) -> Option<Lsn>; // §13 sync surface
 }
 ```
@@ -634,7 +634,7 @@ stall the writer for the whole lag and buffer it in memory. Therefore:
   - An undersized ring degrades to serving from the log. It never causes loss, a gap, or a
     reconnect storm.
 - **Retention.** `acked` is set to the HELLO's `d` when the session is accepted, and raised
-  only by ACKs within the session (RM2 R4). The §11 `min_replica_acked_lsn` term therefore
+  only by ACKs within the session (RM2 R4). The §11 `acked` term therefore
   protects the catch-up range. An integrator that checkpoints past it gets BelowOldest, which
   leads to step 1 and R6.
 - **LSN domain.** The ring tags LSNs `≤ ring::MAX_LSN` (2^56 − 2). This rule is pulled forward
@@ -919,22 +919,84 @@ impl Shipper {
 
 ## 11. Checkpoint coordination (integrator policy — NOT a WAL hook)
 
-The WAL's `checkpoint(up_to)` is called by the **integrator** (WAL §17.3). The crate exposes
-`min_replica_acked_lsn()`. The integrator's policy MUST be:
+The WAL's `checkpoint(up_to)` is called by the **integrator** (WAL §17.3). The crate never
+calls it and never gates it. It offers one helper that turns the replicas' state into a bound
+(RM5):
 
+```rust
+pub struct RetentionPolicy {
+    /// Keep this many LSNs behind each protected replica's acked LSN. Default 0.
+    pub margin: u64,
+    /// A replica more than this many LSNs behind `wal.durable_lsn()` is no longer
+    /// protected (it will be answered RESEED_REQUIRED). `None`: never give up for lag.
+    pub max_lag: Option<u64>,
+    /// Replicas never given up for lag: archive replicas (§11.1).
+    pub pinned: Vec<ReplicaId>,
+    /// Replicas the integrator has given up on outright (decommissioned, known dead).
+    pub excluded: Vec<ReplicaId>,
+}
+pub struct CheckpointBound {
+    pub up_to: Lsn,                    // pass this to wal.checkpoint
+    pub unprotected: Vec<ReplicaId>,   // replicas this bound does not protect, ascending
+    pub unseen: Vec<ReplicaId>,        // replicas pinning the log at 0 (row 4), ascending
+}
+impl Shipper {
+    pub fn checkpoint_bound<O>(&self, wal: &Wal<O>, snapshot_lsn: Lsn,
+                               policy: &RetentionPolicy) -> Result<CheckpointBound>;
+    pub fn replica_seen(&self, id: ReplicaId) -> Option<bool>;   // None: unknown id
+}
 ```
-up_to = min(latest_durable_snapshot_lsn,           // WAL §9 rule — binding
-            retention_floor() − retention_margin)  // §10.2: holds, and acked of every replica
-                                                   // that does not need a re-seed
-```
-- `retention_floor()` already drops a replica that was answered `RESEED_REQUIRED` and puts
-  it back, at its HELLO value, the moment it is served again. The margin applies to the
-  `acked` terms; a hold is exact and needs none.
-- If a replica is disconnected for longer than the margin allows, the integrator MAY choose
-  to checkpoint past it (using `replica_acked_lsn` per replica instead of the floor) — that
-  replica will then hit R6 and re-seed. This is a deliberate
-  availability-vs-disk trade the integrator makes; the crate makes it **loud** (R6), never silent.
-- There is **no** "checkpoint observer" and no writer-side gating; WAL §15.4 stays gap-is-fatal.
+
+**`snapshot_lsn`** is the integrator's latest durable snapshot LSN (WAL §9: the binding
+rule). `up_to` never exceeds it.
+
+**Per-replica term, first matching row wins** (`durable = wal.durable_lsn()`):
+| # | Replica state | Term | Reported in |
+|---|---|---|---|
+| 1 | has a re-seed hold `s` (§10.2) | `s` exactly (no margin) | — |
+| 2 | in `excluded` | none | `unprotected` |
+| 3 | `needs_reseed` (answered `RESEED_REQUIRED`, no hold) | none | `unprotected` |
+| 4 | not **seen** yet: no join from it has been answered Serve or `RESEED_REQUIRED` since this `Shipper` started | `0` | `unseen` |
+| 5 | in `pinned` | `acked − margin` | — |
+| 6 | `max_lag = Some(m)`, `durable − acked > m`, and **not in a session** | none | `unprotected` |
+| 7 | otherwise | `acked − margin` | — |
+
+`up_to = min(snapshot_lsn, the smallest term)`; with no term at all, `up_to = snapshot_lsn`.
+Subtractions saturate at 0. `acked` is the value `replica_acked_lsn` reports. "In a session"
+means `replica_status` is `Joining`, `CatchingUp` or `Streaming` at the moment of the call.
+
+- **Safety of a term.** `wal.checkpoint(up_to)` keeps every record `> up_to`. A replica with
+  `acked = a` next needs `a + 1`, so a term of `a` (or of a hold's `s`) always leaves it
+  servable. `acked ≤ durable` always holds.
+- **Row 1 comes first**: a hold protects its snapshot even for a replica listed in `excluded`
+  (a re-seed that was begun is honoured until `end_reseed`). The term is `s` even when the
+  replica's old incarnation is still being served below `s`; that session may be cut.
+- **Row 4 is what makes a primary restart safe.** The primary persists nothing (R7), so after
+  a restart every replica's `acked` is 0 until its first HELLO. Treating that as "lagging"
+  would checkpoint past every healthy replica that has simply not reconnected yet. An unseen
+  replica therefore pins the log (term 0) whatever `max_lag` says, and is named in `unseen`.
+  - `seen[id]` is writer-thread state, set when a join from `id` is answered Serve or
+    `RESEED_REQUIRED`. A rejected join does not set it.
+  - **A replica that is never served pins the log forever**: one that never connects (a wrong
+    address), and one whose every HELLO is rejected (an un-wiped former primary, §12.2). The
+    integrator sees it in `unseen` and releases it with `excluded`, or fixes the replica.
+- **Row 6 is the availability-versus-disk trade**, made explicit. It applies only to a
+  replica that is far behind **and not connected**: a replica that is connected and catching
+  up is protected however far behind it is, so a checkpoint never cuts a live catch-up and a
+  freshly re-seeded replica is never re-seeded again for lag alone.
+  - The session test reads a status that a network thread publishes, so a far-behind
+    replica caught between two sessions (a reconnect) can be given up. An integrator that
+    wants a grace period passes `max_lag: None` until its own timer says the replica is gone.
+  - A replica given up for lag is listed in `unprotected`, and when it returns it is
+    answered `RESEED_REQUIRED` (R6, loud). A `pinned` replica is never given up this way.
+- **Cadence (MUST).** Call `poll` immediately before `checkpoint_bound`. The bound reflects
+  joins already answered; a HELLO still pending is not in it.
+- **Errors.** An id in `pinned` or `excluded` that is not a configured replica is
+  `Err(UnknownReplica{id})`. An id in both lists is excluded (row 2).
+- `retention_floor()` and `min_replica_acked_lsn()` (RM4, RM2) are unchanged; this helper is
+  the recommended entry point and is defined in terms of the same state.
+- There is **no** "checkpoint observer" and no writer-side gating; WAL §15.4 stays
+  gap-is-fatal.
 
 ### 11.1 Archive replicas (supported use; owner decision 2026-11-28)
 
@@ -948,9 +1010,16 @@ mode distinguishes it; it is a policy on both sides:
   primary and `seed` for a re-seeded one.
 - **Primary side (integrator, MUST for a gap-free archive):** bound every checkpoint by the
   archive's acked LSN, with no "disconnected too long" exception for that replica:
-  `up_to ≤ replica_acked_lsn(archive)`. `min_replica_acked_lsn()` already gives this when
-  applied without the §11 MAY above. After a primary restart a replica counts as `Lsn(0)`
-  until its HELLO, so the bound is conservative across restarts (R7).
+  `up_to ≤ replica_acked_lsn(archive)`. With `checkpoint_bound` (§11) that is: list the
+  archive in `RetentionPolicy.pinned` and never in `excluded`. After a primary restart the
+  archive is unseen until its HELLO (row 4), so nothing is checkpointed before it reconnects.
+- **A pinned replica that needs a re-seed** (row 3) is reported in `unprotected`: the
+  archive's continuity is already broken, and the integrator must know.
+- **Failover.** An archive's continuity survives a promotion only if the promoted node still
+  holds `archive.durable + 1` (§12.1 step 2). A promoted replica that has checkpointed, or
+  that was itself re-seeded above that point, answers the archive `RESEED_REQUIRED`; pinning
+  on the new primary cannot bring those records back. To keep an archive gap-free across
+  failover, promote the archive, or keep the other replicas from checkpointing past it.
 - **If the primary checkpoints past the archive anyway**, the archive gets `RESEED_REQUIRED`
   (R6, loud). A re-seed starts a new log at the snapshot's seed, so the archive then has a
   **hole** between its old `durable_r` and the seed. The crate cannot repair that; the old
@@ -966,8 +1035,15 @@ mode distinguishes it; it is a policy on both sides:
 1. **Fence the old primary**: stop its process (kill), and ensure it cannot restart as primary
    (config/orchestration). Async has no in-band fencing; this step is operational and MUST
    happen first.
-2. Choose the replica with the **highest `durable_lsn`** (query each). Because of R5, every
-   other replica is a prefix of it. **This choice is also load-bearing for any replica-hosted
+2. **Stop every replica's `Receiver` first** (or wait until its session with the old
+   primary has ended), then read each one's `durable_lsn`. Bytes the old primary already
+   sent sit in socket buffers and are still appended and committed after it is gone, so a
+   value read during a live session can rise.
+   Choose the replica with the **highest `durable_lsn`**. Because of R5, every
+   other replica is a prefix of it.
+   Then compare the candidate's `oldest_lsn` with each remaining replica's `durable_lsn + 1`:
+   a replica below it will be answered `RESEED_REQUIRED` by the new primary (the candidate
+   checkpointed, or was re-seeded, past what that replica needs). **This choice is also load-bearing for any replica-hosted
    consumers (§7.1):** promoting a lower replica would make consumers on a higher one diverge.
 3. That replica's `Wal` **is already a valid primary log** — the same directory, opened as the
    writer. Start the application as primary on it; start its `Shipper`.
@@ -986,7 +1062,8 @@ re-seed (§10); resuming it would create divergence. The primary's §9 step 2 (r
 with `durable_lsn > primary.durable_lsn`) is only a **tripwire**: it fires while the former
 primary is still ahead. Once the new primary's `durable_lsn` passes it, the former primary is
 indistinguishable from an honest replica and would be served silently on top of its divergent
-tail. The operator fence-and-wipe is the only guard (§5.1; v1.x hardening in §16). (A `truncate_after` that lets it rejoin
+tail. While it is being rejected it is also unseen, so it pins the new primary's
+`checkpoint_bound` at 0 until it is wiped and re-seeded or listed in `excluded` (§11). The operator fence-and-wipe is the only guard (§5.1; v1.x hardening in §16). (A `truncate_after` that lets it rejoin
 without re-seed is a v2 WAL item — WAL v7 §17 Decision 7.)
 
 ---
@@ -1030,8 +1107,9 @@ replaces the never-used `SnapshotFailed`).
   *§15.3 catch-up, §15.2 P5, §15.7 L7/L7b/L8/L8b.*
 - **RM4** — re-seed (§10): `Receiver::open_seeded` (stale-log set-aside + `options().seed(..)`
   cold start) and the primary's re-seed hold. *§15.3 re-seed; kickoff E.*
-- **RM5** — checkpoint policy helper (incl. the §11.1 archive bound) + promotion runbook +
-  former-primary rejection (§12.2). *§15.3 promotion, rejoin-rejected, archive replica.*
+- **RM5** — `checkpoint_bound` / `RetentionPolicy` (§11, incl. the §11.1 archive pin) + the
+  promotion runbook + former-primary rejection (§12.2). No protocol change.
+  *§15.3 promotion, rejoin-rejected, archive replica; kickoff G.*
 - **RM6** — model/oracle test (§15.4).
 - **RM7** — fault injection: the LazyFS divergence headline + crash matrices (§15.5), built on
   the §15.8 multi-process harness (the harness itself is an RM7 deliverable).
