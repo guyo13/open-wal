@@ -947,8 +947,9 @@ fn g2_run(pinned: bool) {
     let a_acked = p.acked(0);
     assert!(a_acked >= 1 && a_acked <= a_durable);
     let a_sessions = a.proxy.session_count();
-    // Checked at the very end, after the wire: what the primary's own state
-    // said while A was away.
+    // What the primary's own state said about the archive. Collected here
+    // and asserted at the very end, so that the wire (A's receiver, A's
+    // proxy) is what a broken build fails on first.
     let mut away: Vec<String> = Vec::new();
     let mut late_steps = 0;
     for _ in 0..5 {
@@ -991,9 +992,12 @@ fn g2_run(pinned: bool) {
     if pinned {
         // The pin is what holds the log: B alone would have allowed more.
         assert!(
-            p.acked(1) > a_acked + 2 * 33 && segment_bases(&p.dir).len() >= 4,
-            "precondition: B is segments ahead of A and the log grew"
+            p.acked(1) > a_acked + 2 * 33,
+            "precondition: B is segments ahead of A"
         );
+        if segment_bases(&p.dir).len() < 4 {
+            away.push("the log did not grow while the archive was away".into());
+        }
     } else {
         assert!(
             p.oldest() > a_acked + 1,
@@ -1038,11 +1042,13 @@ fn g2_run(pinned: bool) {
         p.roll_once();
         let bd = p.checkpoint_with(&pol);
         check_b(&bd);
-        assert!(
-            !bd.unprotected.contains(&0),
-            "the pinned archive is never given up: {bd:?}"
-        );
+        if bd.unprotected.contains(&0) {
+            away.push(format!(
+                "the returned archive was listed in unprotected: {bd:?}"
+            ));
+        }
     }
+    // The wire first: a `run` that ended (RESEED_REQUIRED) fails here.
     let srv_a = converge(&mut p, 0, &a, srv_a, "the archive");
     wait_acked(&mut p, &[0, 1]);
     // The policy is live again once the archive has caught up.
@@ -1448,6 +1454,12 @@ fn rejected_while_ahead() -> (Fx, Prim, Site) {
         !old.answered().is_empty()
     });
     assert!(fx.p_durable > n.durable(), "still ahead at HELLO time");
+    // The wire first.
+    assert_eq!(
+        old.answered()[0].first,
+        Some(First::Err(ErrCode::Contiguity)),
+        "a former primary that is ahead must be answered ERR(Contiguity)"
+    );
 
     // On the new primary: never seen, so it pins the checkpoint bound at 0.
     assert_eq!(n.sh().replica_seen(0), Some(false));
