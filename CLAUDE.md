@@ -116,6 +116,15 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-11-28, RM5 review round 1): #64 (replica RM5) reviewed at `91d156d` — needs work, tests only; no defect found in the shipped code.**
+  - **Verified:** root diff empty; no existing test file modified except additive lines in `tests/common`; replica 143 passed ×3, root 202, clippy (both cfgs), fmt, loom 12/12; `tests/policy.rs` 20/20 and 10/10 pinned. 12 reviewer mutations of `checkpoint_bound` / `seen` in a separate worktree all fail a named test.
+  - **Independent review** (clean copy, own mutants): code correct against §11; thread ordering of `acked` / status errs toward protecting.
+  - **Required 1–3 (tests):**
+    1. Row 6's "in a session" is pinned only by a race: removing `Joining` from `in_session` passed 6 of 6 runs ⇒ one deterministic row per status.
+    2. No row for lag-with-margin, for ended-session statuses, or for a hold served below `s`.
+    3. `Site::halt` can leave a live session behind ⇒ make it deterministic.
+  - **Requested:** two book fixes; `mark_seen` in `poll`'s second loop needs a row or a stated reason.
+  - The agent (`session_0179ehu7Yhm4MNFiNkwiCnkX`) has the follow-up.
 - **LATEST (2026-11-28, RM5): replica RM5 DISPATCHED (checkpoint bound, promotion, former-primary rejection).**
   - **Contract:** `docs/replica_design_v1.md` §11–§12 and `docs/kickoff_g_replica_rm5.md` on `claude/epic-hopper-2jb32q` (the agent copies both files).
   - **New code is one helper:** `Shipper::checkpoint_bound(wal, snapshot_lsn, &RetentionPolicy)` returning `up_to`, `unprotected` and `unseen`, by a seven-row per-replica table (hold; excluded; needs re-seed; unseen pins at 0; pinned; given up for lag only when not in a session; otherwise `acked − margin`). Promotion and former-primary rejection are tests plus a book chapter.
