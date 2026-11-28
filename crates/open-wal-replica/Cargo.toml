@@ -8,7 +8,7 @@ rust-version = "1.85"
 description = "Async primary/replica log shipping for open-wal (static primary, N replicas)."
 license = "BSD-3-Clause"
 repository = "https://github.com/guyo13/open-wal"
-# Not published yet (RM4+ outstanding). Flip this
+# Not published yet (RM6+ outstanding). Flip this
 # deliberately when the replica contract's §15.6 definition of done is met.
 publish = false
 exclude = ["CLAUDE.md", "tests"]
