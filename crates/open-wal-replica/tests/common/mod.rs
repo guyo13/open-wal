@@ -46,6 +46,13 @@ pub fn payload(lsn: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// RM5: like [`payload`], with a per-primary `epoch` mixed into every byte, so
+/// the records two different primaries write at the same LSN differ (and
+/// `payload_epoch(0, ..) == payload(..)`).
+pub fn payload_epoch(epoch: u8, lsn: u64, len: usize) -> Vec<u8> {
+    payload(lsn, len).into_iter().map(|b| b ^ epoch).collect()
+}
+
 /// A spawned receiver thread: yields the receiver and each session's result.
 pub type ReceiverThread = JoinHandle<(Receiver, Vec<Result<(), ReplError>>)>;
 
@@ -369,6 +376,8 @@ struct ProxyInner {
     tap: DurableTap,
     max_payload: u32,
     paused: AtomicBool,
+    /// RM5: drop every new primary connection at once (see [`Proxy::refuse`]).
+    refusing: AtomicBool,
     stop: AtomicBool,
     sessions: Mutex<Vec<SessionLog>>,
     conns: Mutex<Vec<(TcpStream, TcpStream)>>,
@@ -414,6 +423,7 @@ impl Proxy {
             tap,
             max_payload,
             paused: AtomicBool::new(false),
+            refusing: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             sessions: Mutex::new(Vec::new()),
             conns: Mutex::new(Vec::new()),
@@ -426,6 +436,9 @@ impl Proxy {
                 let (p, _) = listener.accept().expect("proxy accept");
                 if inn.stop.load(Ordering::Acquire) {
                     return;
+                }
+                if inn.refusing.load(Ordering::Acquire) {
+                    continue; // RM5: refused — nothing reaches the receiver
                 }
                 let Ok(r) = TcpStream::connect(inn.upstream) else {
                     continue; // receiver gone: drop the primary's connection
@@ -461,6 +474,21 @@ impl Proxy {
 
     pub fn resume(&self) {
         self.inner.paused.store(false, Ordering::Release);
+    }
+
+    /// RM5: refuse new sessions. Every connection the primary opens from now
+    /// on is dropped at once: nothing is forwarded in either direction (the
+    /// replica's `HELLO` never reaches the primary) and no session is logged.
+    /// The session already running is not touched — end it with
+    /// [`cut_current`](Self::cut_current). This is how a test makes a replica
+    /// really absent ([`pause`](Self::pause) still lets its `HELLO` through).
+    pub fn refuse(&self) {
+        self.inner.refusing.store(true, Ordering::Release);
+    }
+
+    /// RM5: undo [`refuse`](Self::refuse).
+    pub fn accept_again(&self) {
+        self.inner.refusing.store(false, Ordering::Release);
     }
 
     pub fn session_count(&self) -> usize {
