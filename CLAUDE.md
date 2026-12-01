@@ -116,6 +116,17 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-01, RM6 review round 1): #65 (replica RM6, model / oracle test) reviewed at `8f0bd39` — needs work, harness only; no defect found in `src/`.**
+  - **Verified:** only six files, no `src/` or existing-test change; replica 165 passed ×3, root 202, clippy, fmt; 2,000 random scripts clean (101 s); the model binary 20/20 and 10/10 pinned; CI 14/14. Rows 1a, 4, 5, 8, 9, 10 re-derived by the reviewer in a separate worktree: all fail on the named check. The agent's seven deviations from kickoff H are accepted.
+  - **Independent review** (clean copy, 29 own mutations, stress, leak probe 4 → 4 fds): no blocker.
+  - **Required 1–5:**
+    1. A latent false failure: the proxy logs a session between its two `refusing` checks, so the executor's hold can miss the re-seeded replica's first session (4 of 60 with an injected delay) ⇒ push the log after the second check (authorized `tests/common` edit).
+    2. The bound is checked only through `oldest_lsn` (segment granularity): `acked + 1` and "margin ignored" pass 300 random scripts ⇒ assert on `up_to`.
+    3. `needs_reseed` never set passes ⇒ the converse `unprotected` assert.
+    4. A receiver that does not stop on `RESEED_REQUIRED` passes ⇒ require it to have finished.
+    5. "Hold never released" passes ⇒ re-seed, settle, `ExpectFullBound`.
+  - **Requested:** vary `snapshot_lsn`; count idle `Commit` / `Settle` ops (about a third of ops are idle); a longer "not claimed" list in §15.4; `actionlint` not run by anyone.
+  - The agent (`session_0179ehu8xnscH1jPCbiVV5w2`) has the follow-up.
 - **LATEST (2026-12-01): #64 (replica RM5) MERGED to `main` as `61eea81` (squash), on the owner's instruction.** Next: RM6, the model / oracle test (§15.4). Kickoff H (`docs/kickoff_h_replica_rm6.md`) DISPATCHED.
   - **Critique pass 1** (independent, with experiments): 4 blockers and 10 majors in the draft, all fixed:
     - a catch-up ceiling of `last_lsn` cannot be observed in the process-crash model ⇒ row dropped, stated as not claimed;
