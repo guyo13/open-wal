@@ -274,7 +274,7 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM3** | catch-up / resume (§9, §9.1–§9.3) *(WAL v7 + v7.2)*: request slot, join decision in `poll(&wal)`, chunked catch-up under the `released` ceiling, cutover, in-session overflow fall-back, LSN domain | §15.3, §15.2 P5, kickoff C T1–T18 + U1, **§15.7 L7/L7b/L8/L8b + all mutation rows** |
 | **RM4** | re-seed (§10): `Receiver::open_seeded` (stale-log set-aside + `options().seed(..)` cold start) and the primary's re-seed hold (`begin_reseed` / `end_reseed` / `replica_needs_reseed` / `retention_floor`) | §15.3 re-seed, kickoff E E1–E10 + all mutation rows |
 | **RM5** | checkpoint bound (§11): `RetentionPolicy` / `CheckpointBound` / `Shipper::checkpoint_bound` / `replica_seen`; promotion and former-primary rejection proven by scenario tests (§12); the operator runbook (`book/src/replication.md`) | §15.3 archive / promotion / former-primary, kickoff G G1–G6 + all mutation rows |
-| **RM6** | model/oracle harness | §15.4 |
+| **RM6** | model/oracle harness: `tests/model/mod.rs` (proptest-free executor, reused by RM8's fuzz target) + `tests/model_oracle.rs` | §15.4, kickoff H directed scripts + corpus test + all mutation rows |
 | **RM7** | fault injection: LazyFS replica-never-ahead headline + negative control, split-batch, SIGKILL matrices, wire corruption, partition | §15.5 |
 | **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
 
@@ -989,8 +989,80 @@ underspecified, flag it and propose a fix — do not silently diverge.
     + 24 re-seed + 2 overflow + 11 shipper; +4 ignored as before); `tests/policy.rs` 20 of 20, and
     10 of 10 under `taskset -c 0`; clippy normal and `--cfg loom`; fmt; MSRV 1.85; loom 12/12;
     root 202/0; root `src tests benches fuzz` diff empty; `mdbook build book`.
-- **Current milestone:** RM5 — implemented, PR open, **awaiting designer review + owner merge**.
-  RM6 is NOT started.
+- **RM6 — LANDED on a PR branch (2026-12-01; kickoff `docs/kickoff_h_replica_rm6.md`, contract
+  spec §15.4). Awaiting designer review + owner merge; RM7 not started.** A test harness only:
+  **no `src/` change** (root or replica), no existing test edited, `tests/common/mod.rs`
+  untouched, no new dependency.
+  - **`tests/model/mod.rs`** — the proptest-free executor `run(&ModelConfig, &[Op]) -> Coverage`:
+    one primary (`Wal` + `Shipper`), two real `Receiver`s (`SeededServer`) behind the forwarding
+    `Proxy`, each with a `DurableTap`. Any breach panics with the step, the executor's state and
+    the whole op list. `World::drop` tears everything down, also after a breach.
+    **Crash model: the process-crash state machine** (a dropped primary handle loses staged
+    records; replica restarts are clean; no SIGKILL, power loss or torn write — RM7).
+  - **`tests/model_oracle.rs`** — the generator (`model_random_scripts`, 24 cases per PR,
+    `PROPTEST_CASES` overrides), 16 directed scripts (`d01`–`d16`, one per mechanism, each
+    asserting its own coverage counter) and the fixed-seed corpus test
+    (`model_corpus_covers_every_mechanism`, 300 scripts, ~13 s, so not `#[ignore]`d).
+    `.github/workflows/replica-model.yml`: nightly + dispatch, 2,000 cases + corpus.
+  - **What is checked when:** R1 (tap ≤ highest committed), the proxy's wire rules + R4, and R6
+    in both directions after every step and inside `Settle` / `Burst`; the §11 clauses at each
+    `CheckpointBounded`; the set-aside rule at each `Reseed`; **R2, R5 and R9 only when a
+    receiver is stopped** (restart, re-seed, a `run` that returned, end of script).
+  - **Where the harness differs from the kickoff's wording (flagged in the PR; each is needed
+    for "holds in every interleaving"):**
+    1. The taps for the `CheckpointBounded` clauses are read **after** the call, not before:
+       the shipper's `acked` at the moment of the bound can exceed a tap read earlier.
+    2. The set `unprotected` must stay inside is "already below the log" (`tap + 1 < o0`), not
+       "the proxy's latest answer was `RESEED_REQUIRED`": that frame is logged after the `poll`
+       that decided it, and never if the session was cut.
+    3. The hold clause asserts only for a hold the log has not already passed (`s + 1 ≥ o0`): a
+       `CheckpointRaw` can pass a hold.
+    4. One directed-only op was added, `ExpectFullBound(margin)`: it polls until
+       `checkpoint_bound` is exactly `durable − margin` with both lists empty (asserting it
+       never exceeds that). A single read after `Settle` is racy: the last ACK reaches the
+       shipper after the tap moved.
+    5. `Reseed` takes a `Pick` (`Lowest` / `Highest` / `At(x)`) so a directed script can name
+       `s = durable` and `s = oldest − 1`.
+  - **A harness race found by running it, and fixed:** the executor's hold recorded "sessions
+    from index N on" after the receiver was started, so the re-seeded replica's first session
+    could be skipped and the hold never cleared (corpus failed 5 of 12 runs on the hold clause).
+    The index is now read while the proxy still refuses. After the fix: corpus 20 of 20.
+  - **No defect found in `src/`.**
+  - **Mutation table (each applied to `src/`, the named script run 3 times — row 3: 20 times —
+    and shown failing on the named check, then reverted; `git status` clean after each):**
+  | # | Mutation | Script | Check that fired (message) |
+  |---|---|---|---|
+  | 1a | `Shipper::capture` also releases | `d13` | 3/3 at the check after `Wait(50)`: `R1: replica 0 is durable to 2 but the primary has committed only up to 1` |
+  | 1b | same | `d14` | 3/3, but on the **same R1 check** after `Wait(50)` — it fires before the crash. With that check switched off in the harness for the run: 3/3 `proxy oracle violations: ["session 1: ERR(Contiguity) from the primary"]` at the step after the first `Poll` that follows `PrimaryCrash` |
+  | 3 | receiver sends `ACK{last_lsn}` before `commit` | `d15` (`batch_records = 1`) | **20 of 20**: `R4: ACK 1 forwarded while the replica WAL is durable only to 0` |
+  | 4 | join never answers `RESEED_REQUIRED` | `d03` | 3/3: `R6: replica 1 session 1 said HELLO{1} and was SERVED although the primary's oldest_lsn is 40` |
+  | 5 | join answers `RESEED_REQUIRED` at `d + 1 == oldest` | `d05` | 3/3 — at the very first join (`HELLO{0}`, `oldest` 1): `R6: … was answered RESEED_REQUIRED although the primary's oldest_lsn is 1`. Restricted to `oldest > 1` so that only the kickoff's route reaches it: 3/3 `R6: replica 1 session 1 said HELLO{39} and was answered RESEED_REQUIRED although the primary's oldest_lsn is 40` |
+  | 6 | catch-up one record late, in `SERVING.from` | `d16` | 3/3: proxy `SERVING.from 2 != HELLO.d + 1 (Some(0))` |
+  | 6 | same, in the chunk read's cursor | `d16` | 3/3: proxy `ERR(Contiguity) from the primary` (the sending-side check) |
+  | 7 | first live record after a catch-up goes through the emit path twice (`send_check` intact) | `d16` | 3/3: proxy `ERR(Contiguity) from the primary` |
+  | 7 | the duplicate is encoded after the check (`send_check` itself unchanged, bypassed for the copy) | `d16` | 3/3: proxy `RECORD 14 is not dense (expected Some(15))`. **Dense-LSN is reachable only when the duplicate does not pass `send_check`.** |
+  | 8 | `open_seeded` keeps the log when `durable < s` | `d03` | 3/3: `§10.1: re-seeding replica 1 (durable 1) at s = 41 must set aside its log; open_seeded reported SeedReport { set_aside: None }` |
+  | 9 | `checkpoint_bound` ignores the hold | `d10` | 3/3: `§10.2 hold: replica 1 is being re-seeded at s = 41 but the bounded checkpoint moved oldest_lsn 40 → 78 (> s + 1)` |
+  | 10 | `checkpoint_bound` ignores `acked` | `d11` | 3/3: `§11 bound: replica 1 is durable to 1 but the bounded checkpoint moved oldest_lsn 1 → 40 (> its next record 2)` |
+  | 11a | payload byte flipped after the CRC | `d16` | 3/3: proxy `unparseable frame (p2r=true): WireCrc` |
+  | 11b | payload byte flipped before the CRC | `d16` | 3/3, **only at the deep check** (end of script): `R2/R9: replica 0's record 1 differs from the committed one` |
+  | 12 | (harness) the oracle inserts into `committed` at `Append`, with mutation 1 applied | `d13` | **passes 3/3** — the insertion point is what makes row 1a visible |
+  - **Not claimed** (also in spec §15.4): a catch-up ceiling of `wal.last_lsn()` instead of
+    `released` — not observable in this crash model (RM3's T8b, RM7).
+  - **Runs:** directed scripts 20 of 20, and 20 of 20 under `taskset -c 0`; the whole binary
+    (directed + corpus + 24 random) 20 of 20 and 20 of 20 pinned (on the build before a
+    rename-only lint fix); `PROPTEST_CASES=500`: clean,
+    21.7 s; `PROPTEST_CASES=2000`: clean, 87 s; 300 cases pinned to one CPU: clean, 13 s.
+    Corpus counters (300 scripts, 6,232 ops, 383 no-ops): in-session catch-ups 156, ring-only
+    sessions 241, `RESEED_REQUIRED` answers 107, served re-seeds 314, set-asides 210, kept-log
+    re-seeds 218, rewritten-after-crash 44, live restarts 120, resumed heals 219, bounded
+    checkpoints advanced 75 / under a hold 123.
+  - Gates: replica suite **165**/165 ×3 (40 unit + 3 book + 29 catch-up + 18 model + 21 policy +
+    17 receiver + 24 re-seed + 2 overflow + 11 shipper; 4 ignored as before); root 202/0; clippy
+    normal and `--cfg loom`; fmt; MSRV 1.85; loom 12/12. **`actionlint` was not run on the new
+    workflow** (not installed here; fetching it was not permitted in this session).
+- **Current milestone:** RM6 — implemented, PR open, **awaiting designer review + owner merge**.
+  RM7 is NOT started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.
