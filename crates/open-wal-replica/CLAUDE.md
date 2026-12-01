@@ -2,8 +2,8 @@
 
 Operating guide for this crate. Read fully before writing code. The build contract is
 `docs/replica_design_v1.md` (re-read **§4.1–4.2, §5, §8, §9 (incl. §9.1–§9.3), §10 (incl.
-§10.1–§10.2), §11, §12.2, §15.5, §15.7** before touching the shipper, receiver, catch-up, re-seed,
-or promotion). The WAL's own `CLAUDE.md` at the repo
+§10.1–§10.2), §11 (incl. §11.1), §12 (incl. §12.1–§12.2), §15.5, §15.7** before touching the
+shipper, receiver, catch-up, re-seed, the checkpoint bound or promotion). The WAL's own `CLAUDE.md` at the repo
 root still applies to anything that touches `open-wal`; this file is the replica-specific
 summary of what must never be violated.
 
@@ -130,7 +130,24 @@ the containing-segment prefix scan. Tracker: issue #47.
 - **Catch-up cutover has no gap and no duplicate** — `resume()` must return the answered cursor,
   and every record passes the sending-side check (§9.2).
 - **No checkpoint observer, no writer-side gating, no WAL changes** beyond v7's three. Checkpoint
-  coordination is the integrator's `checkpoint(up_to)` consulting `retention_floor()` (§11).
+  coordination is the integrator's `checkpoint(up_to)` with `up_to` from
+  `Shipper::checkpoint_bound` (§11).
+- **`checkpoint_bound` (RM5, §11) is read-only and its row order is the contract.** `&self`; it
+  never calls `checkpoint`, changes no state, and reads nothing from the WAL but `durable_lsn()`.
+  The seven rows are checked in order, first match wins: hold ⇒ `s` exactly (no margin, and before
+  `excluded` and before unseen); `excluded`; `needs_reseed`; **unseen ⇒ term 0** (before `pinned`
+  and before `max_lag`: this is what makes a primary restart safe — never treat an unseen replica
+  as lagging); `pinned`; `max_lag` only for a replica **not in a session**; else `acked − margin`
+  (saturating). `up_to` never exceeds `snapshot_lsn`.
+  - **`seen` is writer-thread state** (`Shipper::seen`, beside `reseed`), set by `mark_seen`
+    inside the same `Slot::answer` closure as `Reseed::on_answer`, only when a **join** is answered
+    Serve or `RESEED_REQUIRED`. A rejected join and every chunk answer leave it alone. No new
+    atomic; row 6 reads the existing status atomic. Not persisted (R7).
+- **Promotion and former-primary rejection (§12) have no code of their own.** §9 step 2 is a
+  tripwire, not a guard: once the new primary's `durable_lsn` passes a former primary's, that
+  node is served on top of its divergent tail, silently (`g5_the_tripwire_ends_…` pins this as
+  today's behaviour — change that test only deliberately). The operator's fence-and-wipe is the
+  only guard.
 - **Re-seed (RM4, §10) — the crate owns two things and no more.** It never produces, transports
   or installs a snapshot (no snapshot trait, stream type or frame).
   - **Replica: `Receiver::open_seeded` is stateless.** Keep the log iff `durable_lsn ≥ s`;
@@ -143,7 +160,8 @@ the containing-segment prefix scan. Tracker: issue #47.
     (the observer factory is called exactly once per WAL open). The crate never calls the
     observer.
   - **Primary: the re-seed loop guard is the hold** (`begin_reseed`, §10.2) plus the integrator
-    bounding every checkpoint by `retention_floor()`. The hold is released only when a join with
+    bounding every checkpoint by `checkpoint_bound` (row 1; `retention_floor()` carries the same
+    hold). The hold is released only when a join with
     **`d == s`** is answered Serve (never `d ≥ s`: the replica's old incarnation can say HELLO
     above `s` and would re-open the loop), and the writer thread stores `acked[id] = d` **before** it clears
     `needs_reseed` and the hold (no window in which neither protects `s + 1`).
@@ -177,12 +195,36 @@ the containing-segment prefix scan. Tracker: issue #47.
 - **`poll` returning `Err(PrimaryLogUnreadable{lsn})`** means a committed record could not be read
   (a WAL D5-class emergency for data-level failures); catch-up reads stay disabled until the
   `Shipper` is recreated. **`Err(LsnDomainExhausted)`** means the shipper is terminal.
-- **Checkpoint policy (§11):** `up_to = min(latest durable snapshot LSN, retention_floor() −
-  margin)`. `retention_floor()` is the minimum over replicas of: its re-seed hold if it has one;
-  nothing if it needs a re-seed and has no hold; otherwise its acked LSN (0 until its first HELLO
-  since this `Shipper` started). `None` = no replica constrains. Checkpointing past it gets some
-  replica `RESEED_REQUIRED` (loud, R6). `min_replica_acked_lsn()` is unchanged and knows nothing
-  about re-seeds.
+- **Checkpoint policy (§11) — MUST, in this order on the writer thread:** `shipper.poll(&wal)`,
+  then `let b = shipper.checkpoint_bound(&wal, snapshot_lsn, &policy)?`, then
+  `wal.checkpoint(b.up_to)`. `snapshot_lsn` is the latest **durable snapshot** LSN (WAL §9; never
+  `durable_lsn`). **Call `poll` immediately before**: the bound reflects joins already answered,
+  and a `HELLO` still pending is not in it.
+  - `RetentionPolicy { margin, max_lag, pinned, excluded }` (`Default`: 0, `None`, empty, empty).
+    `max_lag: None` never gives a replica up for lag (an absent replica then holds the log
+    forever); `Some(m)` gives up a replica more than `m` behind **and not in a session** — it is
+    then answered `RESEED_REQUIRED` when it returns (R6, loud). `pinned` exempts a replica from
+    `max_lag` (archive replicas, §11.1: list the archive in `pinned`, never in `excluded`, and do
+    not checkpoint on the archive side). `excluded` drops a replica from the bound outright; an id
+    in both lists is excluded; an unknown id in either is `Err(UnknownReplica)`.
+  - **Watch `CheckpointBound.unseen`.** A replica no join from which has been answered since this
+    `Shipper` started holds `up_to` at 0, whatever `max_lag` and `pinned` say. That is every
+    replica right after a primary restart (it clears as they reconnect), and also a replica that
+    never connects and an un-wiped former primary whose every HELLO is rejected (§12.2): those
+    pin the log until fixed or listed in `excluded`.
+  - `CheckpointBound.unprotected` names the replicas the bound does not protect (excluded, needing
+    a re-seed, or given up for lag): each will need a re-seed.
+  - `retention_floor()` and `min_replica_acked_lsn()` are unchanged and are **not** the bound: the
+    floor has no unseen / lag / pinned / excluded rule and a margin must not be subtracted from
+    it (it may be a hold). Use `checkpoint_bound`.
+- **Promotion (§12.1) — the operator procedure, in this order:** fence the old primary; **stop
+  every replica's `Receiver`, then** read each `durable_lsn` (a value read during a live session
+  can still rise); promote the highest; compare its `oldest_lsn` with each other replica's
+  `durable_lsn + 1` (below it ⇒ that replica will be answered `RESEED_REQUIRED`); open that
+  directory as the writer and start a `Shipper`; point the others at it; discard every re-seed
+  snapshot of the old primary that is not installed and served. The old primary's un-shipped tail
+  is lost. **A former primary is wiped and re-seeded, never resumed** (§12.2). The runbook is
+  `book/src/replication.md`.
 - **Re-seed, primary side (§10.2) — call order (MUST):** once a snapshot LSN `s` is chosen for
   replica `id`, call `shipper.begin_reseed(&wal, id, s)` on the writer thread **before the next
   `checkpoint`** (it fails with `InvalidSnapshotLsn` if `s > durable_lsn` or `s + 1 <
@@ -231,7 +273,7 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM2** | `Shipper`: ring capture/release, per-replica net threads, overflow ⇒ `NeedsCatchUp`, R1 as Release/Acquire watermark | §15.2 P3–P4, §15.3 overflow, **§15.7 loom L1–L6 + all 7 mutations — GATE** |
 | **RM3** | catch-up / resume (§9, §9.1–§9.3) *(WAL v7 + v7.2)*: request slot, join decision in `poll(&wal)`, chunked catch-up under the `released` ceiling, cutover, in-session overflow fall-back, LSN domain | §15.3, §15.2 P5, kickoff C T1–T18 + U1, **§15.7 L7/L7b/L8/L8b + all mutation rows** |
 | **RM4** | re-seed (§10): `Receiver::open_seeded` (stale-log set-aside + `options().seed(..)` cold start) and the primary's re-seed hold (`begin_reseed` / `end_reseed` / `replica_needs_reseed` / `retention_floor`) | §15.3 re-seed, kickoff E E1–E10 + all mutation rows |
-| **RM5** | checkpoint policy helper, promotion runbook, former-primary rejection | §15.3 |
+| **RM5** | checkpoint bound (§11): `RetentionPolicy` / `CheckpointBound` / `Shipper::checkpoint_bound` / `replica_seen`; promotion and former-primary rejection proven by scenario tests (§12); the operator runbook (`book/src/replication.md`) | §15.3 archive / promotion / former-primary, kickoff G G1–G6 + all mutation rows |
 | **RM6** | model/oracle harness | §15.4 |
 | **RM7** | fault injection: LazyFS replica-never-ahead headline + negative control, split-batch, SIGKILL matrices, wire corruption, partition | §15.5 |
 | **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
@@ -805,8 +847,150 @@ underspecified, flag it and propose a fix — do not silently diverge.
   - Gates: replica suite 123/123 ×3 (+2 shim-only, +2 strace targets); E1/E6/E7 25 of 25
     unpinned and 15 of 15 under `taskset -c 0`; clippy normal and `--cfg loom`; fmt; MSRV 1.85;
     loom 12/12; T8b; E9 script; root 202/0; root `src tests benches fuzz` diff empty.
-- **Current milestone:** RM4 — implemented, PR open, **awaiting designer review + owner merge**.
-  RM5 is NOT started.
+- **RM5 — LANDED on a PR branch (2026-11-28; kickoff `docs/kickoff_g_replica_rm5.md`, contract
+  `docs/replica_design_v1.md` §11–§12). Awaiting designer review + owner merge; RM6 not started.**
+  `open-wal`'s `src/`, `ring.rs`, `slot.rs` and the wire protocol are untouched. No existing test
+  body was edited (`tests/common` gained helpers only).
+  - **`src/shipper.rs`** — `RetentionPolicy` (`Default`, `Clone`), `CheckpointBound`,
+    `Shipper::checkpoint_bound(&self, &wal, snapshot_lsn, &policy)` (the seven §11 rows, first
+    match wins; `up_to = min(snapshot_lsn, smallest term)`; saturating subtraction;
+    `unprotected` / `unseen` ascending without duplicates; `UnknownReplica` for an unknown id in
+    either list), `Shipper::replica_seen`. New writer-thread state `Shipper::seen`, set by
+    `mark_seen` in the same `Slot::answer` closure as `Reseed::on_answer`. Row 6's "in a
+    session" is `ReplicaStatus::in_session` on the existing status atomic. The stale
+    `min(snapshot, retention_floor() − margin)` formula is gone from the module docs,
+    `retention_floor`'s docs and this file.
+  - **Book:** `book/src/replication.md` (checkpoint policy and what each field trades, `unseen`
+    after a restart, archive replicas, re-seed, promotion step by step, what is lost, why a
+    former primary must be wiped and why the rejection is only a tripwire), linked from
+    `SUMMARY.md` and `external-access.md`. No snippet passes `durable_lsn` as the snapshot LSN.
+  - **Tests (all green; replica suite 143 = 40 unit + 3 book + 29 catch-up + 17 policy + 17
+    receiver + 24 re-seed + 2 overflow + 11 shipper; + 2 shim-only + 2 strace targets):**
+    `tests/policy.rs` — G1 `g1_a` … `g1_h` (real WAL, fake replicas, `poll` before every call;
+    each row compares the whole `CheckpointBound` with values computed from what the fakes said
+    on the wire), G2 `g2_a_pinned_archive_keeps_the_whole_log` + `g2_negative_control_…` (one
+    function, `pinned` true / false), G3, G4 (highest promoted; lower promoted; promoted node
+    checkpointed), G5 (rejected while ahead; wiped and re-seeded; the tripwire's limit).
+    `tests/book_replication.rs` — G6, one test per snippet group. New shared helpers in
+    `tests/common`: `Proxy::refuse` / `accept_again` (a default-off flag: new primary
+    connections are dropped at once, so not even a HELLO passes), `payload_epoch`.
+  - **Mutation table (each applied to `src/shipper.rs` in a separate worktree, the named test
+    run and shown failing, reverted; the worktree was clean after the run). All 14 mutations
+    fail every test named for them (19 test runs):**
+  | # | Mutation (applied, run, reverted) | Test | Failure observed |
+  |---|---|---|---|
+  | G1 | margin applied to a hold | `g1_a_hold_is_exact_and_comes_first` | `a hold on an unseen replica is s exactly` (left `up_to: 193`, right `200`) |
+  | G1 | excluded checked before a hold | `g1_a_…` | `a hold protects its snapshot even for an excluded replica` (left `up_to: 293, unprotected: [1]`, right `200, []`) |
+  | G1 | unseen checked before a hold | `g1_a_…` | `a hold on an unseen replica is s exactly` (left `up_to: 0, unseen: [1]`, right `200, []`) |
+  | G1 | unseen treated as acked 0 under `max_lag` (row 4 removed) | `g1_c_an_unseen_replica_pins_the_log` | `an unseen replica pins the log and is named in unseen (default)` (left `unseen: []`, right `[1]`) |
+  | G1 | `max_lag` compared with `>=` | `g1_d_max_lag_pinned_and_sessions` | `durable − acked == max_lag is still protected` (left `300, unprotected: [1]`, right `280, []`) |
+  | G1 | pinned not exempt from `max_lag` | `g1_d_…` | `a pinned replica is never given up for lag` (left `300, [1]`, right `280, []`) |
+  | G1 | a replica in a session not exempt | `g1_d_…` | `a replica in a session is protected however far behind` (left `300, [1]`, right `280, []`) |
+  | G1 | `excluded` ignored | `g1_b_excluded_and_needs_reseed_have_no_term` | `an excluded replica has no term` (left `243, [2]`, right `293, [1, 2]`) |
+  | G1 | `needs_reseed` given a term | `g1_b_…` | `a replica that needs a re-seed has no term` (left `up_to: 43, unprotected: []`, right `243, [2]`) |
+  | G1 | `max` instead of `min` over replicas | `g1_e_margin_minimum_and_snapshot` | `term == acked` (left `300`, right `200`) |
+  | G1 | term `acked + 1` | `g1_e_…` | `term == acked` (left `201`, right `200`) |
+  | G1 | same | `g1_h_checkpointing_at_the_bound_keeps_the_replica_servable` | `up_to == acked` (left `201`, right `200`) |
+  | G1 | `up_to` allowed above `snapshot_lsn` (starts at `u64::MAX`) | `g1_e_…` | `snapshot_lsn = 150` (left `220`, right `150`) |
+  | G1 | same | `g1_b_…` | `no term at all: up_to is the snapshot LSN (300)` (left `18446744073709551615`) |
+  | G1 | `seen` set on a rejected join | `g1_c_…` | `a rejected join does not make a replica seen` |
+  | G1 | same | `g1_g_replica_seen` | `still false after a rejected join` (left `[true, true, true, false, None]`) |
+  | G2 | pinned not exempt from `max_lag` | `g2_a_pinned_archive_keeps_the_whole_log` | `the archive never converged: its run ended with Err(ReseedRequired { oldest: Lsn(265) })` (the wire, as A's receiver saw it) |
+  | G3 | unseen treated as lagging (row 4 removed) | `g3_a_primary_restart_does_not_strand_healthy_replicas` | `step 0: unseen replicas pin the log; they are not lagging` (left `up_to: 68, unprotected: [0, 1], unseen: []`, right `0, [], [0, 1]`) |
+  | G5 | §9 step 2 removed (`d > durable` served) | `g5_a_former_primary_is_rejected_while_ahead` | `a former primary that is ahead must be answered ERR(Contiguity)` (left `Some(Serving { from: 131, oldest: 1 })`) |
+  G2's negative control is the same function with A not pinned: it asserts `unprotected == [0]`
+  at every checkpoint taken while A is more than `max_lag` behind, `oldest_lsn > A.acked + 1`
+  before A returns, and `Err(ReseedRequired)` / `First::Reseed` when it does.
+  - **Findings flagged to the designer (implemented as described; none weakens R1–R9):**
+    1. **`seen` is a field of `Shipper`, not of `Reseed`.** The RM4 unit test
+       `e6_on_answer_release_rules` builds a `Reseed { holds, needs_reseed }` literal, so a new
+       `Reseed` field would edit an existing test body. `seen` sits beside `reseed` on `Shipper`
+       and is set in the same `Slot::answer` closure, one statement after `on_answer`.
+    2. **`Proxy::refuse` changes existing helper code by one field and one branch** in the
+       accept loop (off by default; no existing test calls it). It is what "stop the receiver"
+       needs: without it the shipper's 5 ms reconnect reaches the listener between the cut and
+       the stop, and the stopped replica would say HELLO once more.
+    3. **G2 and G5 put the wire first.** With "pinned not exempt" the main G2 run would
+       otherwise fail on the primary-side checks made while A is away (`unprotected`, `oldest ≤
+       acked + 1`); those are collected and asserted last, so the row fails on A's receiver
+       ending with `ReseedRequired`. G5 asserts the proxy's first frame before `replica_seen`.
+    4. **G3's row fails on the first observable of the chain** (`up_to > 0` while unseen). The
+       deleted segments and the `RESEED_REQUIRED` the kickoff describes follow from it and are
+       not reached.
+    5. **G5 "wipe and re-seed" needs a new `Shipper`**: a fresh proxy has a new address and a
+       shipper's replica list is fixed. `begin_reseed` is therefore called on the new shipper,
+       on which the former primary is unseen: the bound is 0 before the hold and exactly `s`
+       with it (row 1 over row 4), asserted both ways.
+    6. **"B's durable LSN did not change between the reading and the new `SERVING`"** is
+       asserted as: the proxy's first answered session has `HELLO.d` equal to the value read
+       after the receivers were stopped, and `SERVING.from == d + 1`.
+    7. **A replica rejected by a promoted lower node is rejected repeatedly** (the shipper
+       reconnects under backoff): the test requires every answered session to be
+       `ERR(Contiguity)` with zero records.
+    8. **A G1 teardown detail:** a network thread waiting for a HELLO that never comes holds
+       `Shipper::shutdown` for `io_timeout` (30 s in these tests, so that a silent fake is not
+       dropped mid-test). `finish` closes the queued connections while shutting down.
+    9. **Observation, not changed:** `Joining` counts as "in a session" (as §11 says), so a
+       far-behind replica is protected from the moment its HELLO is read, before the join is
+       decided; if that join is then answered `RESEED_REQUIRED` it moves to row 3 in the same
+       `poll`.
+    10. `mdbook build` was run with mdbook 0.5.4 (installed here); CI pins its own version.
+  - Gates run here: replica suite 143/143 ×3 (+2 shim-only, +2 strace targets); G2–G5 20 of 20
+    each unpinned, and the whole `policy` binary 10 of 10 under `taskset -c 0`; clippy normal and
+    `--cfg loom`; fmt; MSRV 1.85 `check --all-targets --locked`; loom 12/12; root 202/0; `git
+    diff origin/main -- src tests benches fuzz` empty; `mdbook build book`.
+- **RM5 review round 1 (2026-11-28 review of #64 at `91d156d`, landed 2026-12-01: tests only —
+  no defect found in the shipped code. Three required and two requested changes, all on the same
+  branch. The mutation table above stands; the rows below add to it).**
+  1. **Row 6's "in a session" has one deterministic row per status**
+     (`g1_i_each_session_status_protects_a_lagging_replica`). Each brings a seen, far-behind
+     replica to exactly that status and holds it there:
+     - `Joining`: HELLO sent, join posted, **no `poll`** until the assertion (the bound is taken
+       without the usual `poll` first, on purpose);
+     - `CatchingUp`: the join is answered NeedChunk, the first chunk request is posted and left
+       unanswered;
+     - `Streaming`: attached at the tip, then 30 records appended that the replica never acks.
+     The status is re-read after the bound and asserted unchanged.
+  2. **Three rules gained rows:** `g1_j_lag_is_measured_before_the_margin` (boundary with
+     `margin: 10`); `g1_k_ended_session_statuses_are_not_sessions` (`Rejected`, `NeedsReseed`)
+     and `g1_l_a_failed_session_is_not_a_session` (`Failed`, by making the shipper terminal);
+     `g1_a` now also serves the held replica **below** `s`.
+  3. **`Site::halt` is deterministic.** The proxy re-checks `refusing` after it has registered a
+     connection pair, and `Proxy::cut_all` shuts down every registered pair. `refuse` then
+     `cut_all` therefore leaves no live connection: a pair registered before `cut_all` took the
+     lock is cut by it, and one registered after sees the flag. `halt` uses both.
+  4. **Book:** an excluded replica's *acknowledged position* no longer bounds; a `begin_reseed`
+     hold on it still does (mirrored). The mirror of "the new primary's bound is 0 until every
+     replica has connected" now asserts `up_to == 0` and `unseen == [0]` before any HELLO, also
+     under `max_lag: Some(0)`.
+  5. **`mark_seen` in `poll`'s second loop: a join CAN be answered there** (one posted after the
+     first loop passed its replica), but only by that race, so no deterministic row exists. Both
+     loops now answer through one closure (decide, `Reseed::on_answer`, `mark_seen`), so there is
+     no second site to forget; behaviour is unchanged. Removing the one `mark_seen` call fails
+     `g1_g` and G3.
+  - **Mutation rows added (separate worktree, each applied, run, reverted; worktree clean):**
+  | # | Mutation | Test | Result |
+  |---|---|---|---|
+  | R1 | `Joining` removed from `in_session` | `g1_i_…` | FAIL **10 of 10**: `Joining: a far-behind replica whose HELLO was read is protected` (left `300, unprotected: [1]`, right `280, []`) |
+  | R1 | `CatchingUp` removed | `g1_i_…` | FAIL **10 of 10**: `CatchingUp: a far-behind replica being caught up is protected` |
+  | R1 | `Streaming` removed | `g1_i_…` | FAIL **10 of 10**: `Streaming: a connected replica that stopped acking is protected` (left `330, [0, 1]`, right `300, []`) |
+  | R2 | lag measured after the margin | `g1_j_…` | FAIL: `durable − acked == max_lag is protected whatever the margin` (left `290, [1]`, right `270, []`) |
+  | R2 | everything except `Connecting` is a session | `g1_k_…` | FAIL: `Rejected is not a session: the far-behind replica is given up` (left `280, []`, right `300, [1]`) |
+  | R2 | same | `g1_l_…` | FAIL: `Failed is not a session: the far-behind replica is given up` |
+  | R2 | `Rejected` counts as a session | `g1_k_…` | FAIL (same message) |
+  | R2 | `Failed` counts as a session | `g1_l_…` | FAIL (same message) |
+  | R2 | `NeedsReseed` counts as a session | `g1_k_…` | **PASSES — an equivalent mutant, recorded, not claimed.** A replica reaches the `NeedsReseed` status only through a join answered `RESEED_REQUIRED`, which sets `needs_reseed` in the same `poll`; row 3 (or a hold, row 1) then decides before row 6 is reached |
+  | R2 | a hold's term is `min(s, acked)` | `g1_a_…` | FAIL, at the earlier unseen row (`acked` is 0 there): left `up_to: 0`, right `200` |
+  | R2 | a hold's term is `min(s, acked)` only once the replica is seen | `g1_a_…` | FAIL at the new row: `a hold on a replica served below s is s exactly` (left `150`, right `200`) |
+  | R5 | `mark_seen` removed from `poll` | `g1_g_replica_seen` | FAIL: `true after Serve` |
+  | R5 | same | `g3_…` | FAIL: `unseen empties, the bound rises` (left `0, unseen: [0, 1]`) |
+  The 14 first-push mutations were re-run on the same head: all still fail every named test.
+  - Gates: replica suite **147**/147 ×3 (40 unit + 3 book + 29 catch-up + 21 policy + 17 receiver
+    + 24 re-seed + 2 overflow + 11 shipper; +4 ignored as before); `tests/policy.rs` 20 of 20, and
+    10 of 10 under `taskset -c 0`; clippy normal and `--cfg loom`; fmt; MSRV 1.85; loom 12/12;
+    root 202/0; root `src tests benches fuzz` diff empty; `mdbook build book`.
+- **Current milestone:** RM5 — implemented, PR open, **awaiting designer review + owner merge**.
+  RM6 is NOT started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.
