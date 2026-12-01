@@ -116,6 +116,15 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-01, RM5 review round 2): #64 (replica RM5) APPROVED at `984b6a4` — ready for the owner to merge.** (The agent was stopped by a usage limit from 2026-11-28 to 2026-12-01.)
+  - **Required 1–3 verified by execution** (reviewer mutations in a separate worktree):
+    1. Each session status has a deterministic row (`g1_i`): removing `Joining`, `CatchingUp` or `Streaming` from `in_session` fails 6 of 6 runs each (round 1: `Joining` removed passed 6 of 6).
+    2. Lag measured after the margin ⇒ `g1_j` fails; ended-session statuses treated as sessions ⇒ `g1_k` / `g1_l` fail; hold term `min(s, acked)` ⇒ `g1_a` fails.
+    3. `Site::halt` is refuse + cut all; the proxy re-checks `refusing` after registering.
+  - **One non-test source change:** `Shipper::poll`'s two answer loops share one closure (behaviour unchanged; full replica suite ×3 and loom agree).
+  - **Gates run by the reviewer:** replica 147 passed ×3, root 202, clippy (both cfgs), fmt, loom 12/12; `tests/policy.rs` 20/20 and 10/10 pinned; CI 14/14 read from the check-runs API.
+  - **Not re-run:** nine round-1 mutation rows of `checkpoint_bound` (unchanged code).
+  - **Next:** owner merges #64; then a fenced RM6 kickoff (model / oracle test, §15.4).
 - **LATEST (2026-11-28, RM5 review round 1): #64 (replica RM5) reviewed at `91d156d` — needs work, tests only; no defect found in the shipped code.**
   - **Verified:** root diff empty; no existing test file modified except additive lines in `tests/common`; replica 143 passed ×3, root 202, clippy (both cfgs), fmt, loom 12/12; `tests/policy.rs` 20/20 and 10/10 pinned. 12 reviewer mutations of `checkpoint_bound` / `seen` in a separate worktree all fail a named test.
   - **Independent review** (clean copy, own mutants): code correct against §11; thread ordering of `acked` / status errs toward protecting.
