@@ -116,6 +116,12 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-01, RM6 review round 2): #65 (replica RM6) APPROVED at `6e09496` — ready for the owner to merge.**
+  - **Verified by execution:** replica 168 passed ×3, root 202, clippy, fmt; 2,000 random scripts clean (92 s); the model binary 20/20 and 20/20 pinned; CI 14/14; no `src/` change.
+  - **Seven reviewer mutations** (separate worktree, whole model binary each) all fail a directed script and the random test: `acked + 1`, margin ignored, hold term `s + 1`, `needs_reseed` never set, `run` not returning on `RESEED_REQUIRED`, hold never released, bound capped at `durable`. In round 1 five of them passed everything.
+  - **Not re-run:** the injected-delay reproduction of the proxy fix (read only); round-1 rows 3, 6, 7, 11, 12.
+  - **Open, not blocking:** `actionlint` never run on `replica-model.yml`; dispatch it once after merge.
+  - **Next:** owner merges #65; then RM7 (the §15.8 multi-process harness and fault injection).
 - **LATEST (2026-12-01, RM6 review round 1): #65 (replica RM6, model / oracle test) reviewed at `8f0bd39` — needs work, harness only; no defect found in `src/`.**
   - **Verified:** only six files, no `src/` or existing-test change; replica 165 passed ×3, root 202, clippy, fmt; 2,000 random scripts clean (101 s); the model binary 20/20 and 10/10 pinned; CI 14/14. Rows 1a, 4, 5, 8, 9, 10 re-derived by the reviewer in a separate worktree: all fail on the named check. The agent's seven deviations from kickoff H are accepted.
   - **Independent review** (clean copy, 29 own mutations, stress, leak probe 4 → 4 fds): no blocker.
