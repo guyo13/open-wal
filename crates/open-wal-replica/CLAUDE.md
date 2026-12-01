@@ -939,6 +939,56 @@ underspecified, flag it and propose a fix — do not silently diverge.
     each unpinned, and the whole `policy` binary 10 of 10 under `taskset -c 0`; clippy normal and
     `--cfg loom`; fmt; MSRV 1.85 `check --all-targets --locked`; loom 12/12; root 202/0; `git
     diff origin/main -- src tests benches fuzz` empty; `mdbook build book`.
+- **RM5 review round 1 (2026-11-28 review of #64 at `91d156d`, landed 2026-12-01: tests only —
+  no defect found in the shipped code. Three required and two requested changes, all on the same
+  branch. The mutation table above stands; the rows below add to it).**
+  1. **Row 6's "in a session" has one deterministic row per status**
+     (`g1_i_each_session_status_protects_a_lagging_replica`). Each brings a seen, far-behind
+     replica to exactly that status and holds it there:
+     - `Joining`: HELLO sent, join posted, **no `poll`** until the assertion (the bound is taken
+       without the usual `poll` first, on purpose);
+     - `CatchingUp`: the join is answered NeedChunk, the first chunk request is posted and left
+       unanswered;
+     - `Streaming`: attached at the tip, then 30 records appended that the replica never acks.
+     The status is re-read after the bound and asserted unchanged.
+  2. **Three rules gained rows:** `g1_j_lag_is_measured_before_the_margin` (boundary with
+     `margin: 10`); `g1_k_ended_session_statuses_are_not_sessions` (`Rejected`, `NeedsReseed`)
+     and `g1_l_a_failed_session_is_not_a_session` (`Failed`, by making the shipper terminal);
+     `g1_a` now also serves the held replica **below** `s`.
+  3. **`Site::halt` is deterministic.** The proxy re-checks `refusing` after it has registered a
+     connection pair, and `Proxy::cut_all` shuts down every registered pair. `refuse` then
+     `cut_all` therefore leaves no live connection: a pair registered before `cut_all` took the
+     lock is cut by it, and one registered after sees the flag. `halt` uses both.
+  4. **Book:** an excluded replica's *acknowledged position* no longer bounds; a `begin_reseed`
+     hold on it still does (mirrored). The mirror of "the new primary's bound is 0 until every
+     replica has connected" now asserts `up_to == 0` and `unseen == [0]` before any HELLO, also
+     under `max_lag: Some(0)`.
+  5. **`mark_seen` in `poll`'s second loop: a join CAN be answered there** (one posted after the
+     first loop passed its replica), but only by that race, so no deterministic row exists. Both
+     loops now answer through one closure (decide, `Reseed::on_answer`, `mark_seen`), so there is
+     no second site to forget; behaviour is unchanged. Removing the one `mark_seen` call fails
+     `g1_g` and G3.
+  - **Mutation rows added (separate worktree, each applied, run, reverted; worktree clean):**
+  | # | Mutation | Test | Result |
+  |---|---|---|---|
+  | R1 | `Joining` removed from `in_session` | `g1_i_…` | FAIL **10 of 10**: `Joining: a far-behind replica whose HELLO was read is protected` (left `300, unprotected: [1]`, right `280, []`) |
+  | R1 | `CatchingUp` removed | `g1_i_…` | FAIL **10 of 10**: `CatchingUp: a far-behind replica being caught up is protected` |
+  | R1 | `Streaming` removed | `g1_i_…` | FAIL **10 of 10**: `Streaming: a connected replica that stopped acking is protected` (left `330, [0, 1]`, right `300, []`) |
+  | R2 | lag measured after the margin | `g1_j_…` | FAIL: `durable − acked == max_lag is protected whatever the margin` (left `290, [1]`, right `270, []`) |
+  | R2 | everything except `Connecting` is a session | `g1_k_…` | FAIL: `Rejected is not a session: the far-behind replica is given up` (left `280, []`, right `300, [1]`) |
+  | R2 | same | `g1_l_…` | FAIL: `Failed is not a session: the far-behind replica is given up` |
+  | R2 | `Rejected` counts as a session | `g1_k_…` | FAIL (same message) |
+  | R2 | `Failed` counts as a session | `g1_l_…` | FAIL (same message) |
+  | R2 | `NeedsReseed` counts as a session | `g1_k_…` | **PASSES — an equivalent mutant, recorded, not claimed.** A replica reaches the `NeedsReseed` status only through a join answered `RESEED_REQUIRED`, which sets `needs_reseed` in the same `poll`; row 3 (or a hold, row 1) then decides before row 6 is reached |
+  | R2 | a hold's term is `min(s, acked)` | `g1_a_…` | FAIL, at the earlier unseen row (`acked` is 0 there): left `up_to: 0`, right `200` |
+  | R2 | a hold's term is `min(s, acked)` only once the replica is seen | `g1_a_…` | FAIL at the new row: `a hold on a replica served below s is s exactly` (left `150`, right `200`) |
+  | R5 | `mark_seen` removed from `poll` | `g1_g_replica_seen` | FAIL: `true after Serve` |
+  | R5 | same | `g3_…` | FAIL: `unseen empties, the bound rises` (left `0, unseen: [0, 1]`) |
+  The 14 first-push mutations were re-run on the same head: all still fail every named test.
+  - Gates: replica suite **147**/147 ×3 (40 unit + 3 book + 29 catch-up + 21 policy + 17 receiver
+    + 24 re-seed + 2 overflow + 11 shipper; +4 ignored as before); `tests/policy.rs` 20 of 20, and
+    10 of 10 under `taskset -c 0`; clippy normal and `--cfg loom`; fmt; MSRV 1.85; loom 12/12;
+    root 202/0; root `src tests benches fuzz` diff empty; `mdbook build book`.
 - **Current milestone:** RM5 — implemented, PR open, **awaiting designer review + owner merge**.
   RM6 is NOT started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
