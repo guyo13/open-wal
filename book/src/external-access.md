@@ -115,6 +115,7 @@ shipper serving catch-up in bounded chunks does not rescan a segment prefix per
 chunk, and a cold-start
 [`seed`](getting-started.md#open-time-options) so a replica can mirror the
 primary's LSN space. Async primary/replica replication on top of those is the
-companion `open-wal-replica` crate's job. See
+companion `open-wal-replica` crate's job; operating it (checkpoint policy,
+re-seed, manual failover) is the [next chapter](replication.md). See
 [§15 of the design spec](https://github.com/guyo13/open-wal/blob/main/docs/wal_design_v7.md)
 for the full normative treatment of external access.

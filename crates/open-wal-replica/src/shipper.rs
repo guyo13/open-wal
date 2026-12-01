@@ -43,16 +43,20 @@
 //!   payloads are small (§9.1).
 //! - **After an in-process WAL reopen** (§8.2): before the next `append`, call
 //!   `shipper.on_commit(wal.commit()?)`.
-//! - **Checkpoint policy** (§11): bound every `wal.checkpoint(up_to)` by
-//!   [`retention_floor`](Shipper::retention_floor) (as well as by the latest
-//!   durable snapshot LSN). It already accounts for re-seed holds.
+//! - **Checkpoint policy** (§11): call [`poll`](Shipper::poll), then pass
+//!   [`checkpoint_bound`](Shipper::checkpoint_bound)`(&wal, snapshot_lsn,
+//!   &policy)?.up_to` to `wal.checkpoint`. It never exceeds the latest durable
+//!   snapshot LSN and accounts for re-seed holds, for replicas that have not
+//!   said `HELLO` since this shipper started, and for the
+//!   [`RetentionPolicy`]'s lag, archive and exclusion rules.
 //!
 //! # Re-seed hold (§10.2)
 //! When a replica must be re-seeded from a snapshot at LSN `s`, call
 //! [`begin_reseed`](Shipper::begin_reseed)`(&wal, id, s)` on the writer thread
 //! **before the next `checkpoint`** after `s` is chosen. The hold keeps
-//! `retention_floor()` at or below `s` until that replica's `HELLO{d == s}` is
-//! served (exactly `d == s`), so the checkpoint policy cannot delete `s + 1` while the snapshot
+//! `checkpoint_bound(..).up_to` (and `retention_floor()`) at or below `s`
+//! until that replica's `HELLO{d == s}` is served (exactly `d == s`), so the
+//! checkpoint policy cannot delete `s + 1` while the snapshot
 //! is in flight (which would get the re-seeded replica `RESEED_REQUIRED`
 //! again). Holds are plain writer-thread state and are not persisted (R7).
 
@@ -186,6 +190,15 @@ impl ReplicaStatus {
             6 => ReplicaStatus::Failed,
             _ => ReplicaStatus::Connecting,
         }
+    }
+
+    /// §11 row 6: connected, with a `HELLO` read — waiting for the join
+    /// decision or being served.
+    fn in_session(self) -> bool {
+        matches!(
+            self,
+            ReplicaStatus::Joining | ReplicaStatus::CatchingUp | ReplicaStatus::Streaming
+        )
     }
 
     /// The three states that outlive their session (until the next `HELLO`).
@@ -508,6 +521,55 @@ impl Writer {
     }
 }
 
+/// The integrator's checkpoint policy (§11), read by
+/// [`Shipper::checkpoint_bound`]. `Default`: no margin, never give a replica
+/// up for lag, nothing pinned, nothing excluded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Keep this many LSNs behind each protected replica's acked LSN. It does
+    /// not apply to a re-seed hold.
+    pub margin: u64,
+    /// A replica more than this many LSNs behind `wal.durable_lsn()` **and
+    /// not in a session** is no longer protected: the bound may pass it, and
+    /// it is then answered `RESEED_REQUIRED` when it returns (R6). `None`:
+    /// never give a replica up for lag. A replica that has not said `HELLO`
+    /// since this shipper started is never given up this way.
+    pub max_lag: Option<u64>,
+    /// Replicas never given up for lag: archive replicas (§11.1).
+    pub pinned: Vec<ReplicaId>,
+    /// Replicas the integrator has given up on outright (decommissioned,
+    /// known dead). An id in both lists is excluded.
+    pub excluded: Vec<ReplicaId>,
+}
+
+/// What [`Shipper::checkpoint_bound`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointBound {
+    /// Pass this to `wal.checkpoint`. Never above the `snapshot_lsn` given.
+    pub up_to: Lsn,
+    /// Replicas this bound does not protect (excluded, needing a re-seed, or
+    /// given up for lag), ascending. Each will be answered `RESEED_REQUIRED`
+    /// once the log has been checkpointed past it.
+    pub unprotected: Vec<ReplicaId>,
+    /// Replicas that pin the bound at 0 because no join from them has been
+    /// answered since this shipper started, ascending. One that never
+    /// arrives pins the log until it is listed in
+    /// [`RetentionPolicy::excluded`].
+    pub unseen: Vec<ReplicaId>,
+}
+
+/// §11 row 4: a replica is **seen** once a join from it has been answered
+/// Serve or `RESEED_REQUIRED`. A rejected join (§9 step 2) and every chunk
+/// answer leave it as it was. Called on the writer thread inside
+/// `Slot::answer`'s closure, next to [`Reseed::on_answer`].
+fn mark_seen(seen: &mut bool, req: &Request, ans: &Answer) {
+    if matches!(req, Request::Join { .. })
+        && matches!(ans, Answer::Serve { .. } | Answer::Reseed { .. })
+    {
+        *seen = true;
+    }
+}
+
 /// §10.2 re-seed state. Plain writer-thread state (it lives in the
 /// [`Shipper`], which the writer thread owns); never shared, never persisted
 /// (R7).
@@ -560,6 +622,10 @@ impl Reseed {
 pub struct Shipper {
     w: Writer,
     reseed: Reseed,
+    /// §11 row 4, per replica: a join from it was answered Serve or
+    /// `RESEED_REQUIRED` since this shipper started. Writer-thread state,
+    /// like `reseed`; never shared, never persisted (R7).
+    seen: Box<[bool]>,
     net: Arc<Net>,
     threads: Vec<JoinHandle<()>>,
     /// Where the next `poll` pass starts (round-robin, §9.1).
@@ -632,6 +698,7 @@ impl Shipper {
                 holds: vec![None; n].into_boxed_slice(),
                 needs_reseed: vec![false; n].into_boxed_slice(),
             },
+            seen: vec![false; n].into_boxed_slice(),
             net,
             threads,
             start: 0,
@@ -688,6 +755,26 @@ impl Shipper {
         let mut pass = Pass::default();
         let w = &mut self.w;
         let reseed = &mut self.reseed;
+        let seen = &mut self.seen;
+        let replicas = &self.net.replicas;
+        // The ONE place a request is answered: the decision, then the
+        // writer-thread bookkeeping that must be in place before the network
+        // thread can see the answer (§10.2 `Reseed::on_answer`, §11
+        // `mark_seen`). Both loops below go through it. A join is normally
+        // answered by the first loop, but one posted after that loop passed
+        // its replica is answered by the second — so the bookkeeping cannot
+        // live in the first loop only.
+        let mut answer = |id: ReplicaId, pass: &mut Pass| {
+            let r = &replicas[id];
+            r.slot
+                .answer(|req, buf| {
+                    let ans = w.decide(id, req, buf, wal, pass);
+                    reseed.on_answer(id, &r.acked, req, &ans);
+                    mark_seen(&mut seen[id], req, &ans);
+                    ans
+                })
+                .is_some()
+        };
         // Joins first: `SERVING` latency never includes a log read.
         // A replica is answered at most once per pass: the chunk request a
         // network thread posts right after its join was answered waits for the
@@ -695,16 +782,7 @@ impl Shipper {
         let mut joined = [0u64; ring::MAX_CONSUMERS / 64 + 1];
         for k in 0..n {
             let id = (start + k) % n;
-            let r = &self.net.replicas[id];
-            if r.slot.pending_join()
-                && r.slot
-                    .answer(|req, buf| {
-                        let ans = w.decide(id, req, buf, wal, &mut pass);
-                        reseed.on_answer(id, &r.acked, req, &ans);
-                        ans
-                    })
-                    .is_some()
-            {
+            if replicas[id].slot.pending_join() && answer(id, &mut pass) {
                 joined[id / 64] |= 1 << (id % 64);
             }
         }
@@ -713,12 +791,7 @@ impl Shipper {
             if joined[id / 64] & (1 << (id % 64)) != 0 {
                 continue;
             }
-            let r = &self.net.replicas[id];
-            r.slot.answer(|req, buf| {
-                let ans = w.decide(id, req, buf, wal, &mut pass);
-                reseed.on_answer(id, &r.acked, req, &ans);
-                ans
-            });
+            answer(id, &mut pass);
         }
         // A replica deferred by the cap is answered first next time.
         self.start = pass
@@ -754,8 +827,8 @@ impl Shipper {
 
     /// The minimum acked LSN over **all** configured replicas, whatever their
     /// state. For the checkpoint policy use
-    /// [`retention_floor`](Shipper::retention_floor) (§11), which also knows
-    /// about re-seeds. A replica that has not acked
+    /// [`checkpoint_bound`](Shipper::checkpoint_bound) (§11), which also knows
+    /// about re-seeds, unseen replicas and the lag policy. A replica that has not acked
     /// anything since this shipper started counts as `Lsn(0)` (most
     /// conservative; the primary persists no replica state, R7).
     #[must_use]
@@ -780,7 +853,7 @@ impl Shipper {
     ///
     /// **Call order (MUST):** call this before the next `checkpoint` after `s`
     /// is chosen, and from then on bound every `checkpoint` by
-    /// [`retention_floor`](Shipper::retention_floor).
+    /// [`checkpoint_bound`](Shipper::checkpoint_bound).
     ///
     /// The hold is released inside [`poll`](Shipper::poll) when a join from
     /// `id` with `HELLO.d == s` is answered Serve — and by nothing else: not a
@@ -833,8 +906,12 @@ impl Shipper {
         self.reseed.needs_reseed.get(id).copied()
     }
 
-    /// The replica term of the integrator's checkpoint policy (§11):
-    /// `up_to = min(latest durable snapshot LSN, retention_floor() − margin)`.
+    /// The lowest LSN any replica still depends on, with no policy applied
+    /// (§10.2). **For the checkpoint bound use
+    /// [`checkpoint_bound`](Shipper::checkpoint_bound)** (§11): it is defined
+    /// over the same state and adds what this value alone gets wrong as a
+    /// bound — a margin must not be subtracted from a hold, and this value
+    /// has no rule for a lagging, pinned or excluded replica.
     ///
     /// The minimum, over all configured replicas, of:
     /// - the replica's re-seed hold `s`, if it has one (§10.2) — even while
@@ -859,6 +936,105 @@ impl Shipper {
                 None => Some(Lsn(r.acked.load(Ordering::Acquire))),
             })
             .min()
+    }
+
+    /// The bound for the next `wal.checkpoint` (§11): `min(snapshot_lsn, the
+    /// smallest replica term)`. Read-only: it changes no state, never calls
+    /// `checkpoint`, and reads nothing from `wal` but `durable_lsn()`.
+    ///
+    /// `snapshot_lsn` is the integrator's latest **durable snapshot** LSN (the
+    /// WAL's own checkpoint rule, WAL §9); `up_to` never exceeds it.
+    ///
+    /// Each replica contributes one term — the first matching row:
+    ///
+    /// | # | Replica state | Term | Reported in |
+    /// |---|---|---|---|
+    /// | 1 | has a re-seed hold `s` ([`begin_reseed`](Shipper::begin_reseed)) | `s` exactly (no margin) | — |
+    /// | 2 | in `policy.excluded` | none | `unprotected` |
+    /// | 3 | needs a re-seed and has no hold | none | `unprotected` |
+    /// | 4 | not seen yet ([`replica_seen`](Shipper::replica_seen)) | `0` | `unseen` |
+    /// | 5 | in `policy.pinned` | `acked − margin` | — |
+    /// | 6 | `max_lag = Some(m)`, `durable − acked > m`, and not in a session | none | `unprotected` |
+    /// | 7 | otherwise | `acked − margin` | — |
+    ///
+    /// Subtractions saturate at 0; `acked` is
+    /// [`replica_acked_lsn`](Shipper::replica_acked_lsn); "in a session" means
+    /// [`replica_status`](Shipper::replica_status) is `Joining`, `CatchingUp`
+    /// or `Streaming` at the moment of the call. With no term at all,
+    /// `up_to = snapshot_lsn`.
+    ///
+    /// - A term of `a` keeps every record above `a`, and a replica that acked
+    ///   `a` next needs `a + 1`: it stays servable.
+    /// - **Row 4 is what makes a primary restart safe**: nothing is persisted
+    ///   (R7), so until a replica's first `HELLO` its `acked` is 0. It pins
+    ///   the log whatever `max_lag` says, and is named in `unseen`. A replica
+    ///   that never connects, or whose every `HELLO` is rejected (an un-wiped
+    ///   former primary, §12.2), pins it until it is listed in `excluded`.
+    /// - Row 6 reads a status a network thread publishes: a far-behind
+    ///   replica caught between two sessions can be given up. Pass
+    ///   `max_lag: None` for a grace period of your own.
+    ///
+    /// **Cadence (MUST):** call [`poll`](Shipper::poll) immediately before.
+    /// The bound reflects joins already answered; a `HELLO` still pending is
+    /// not in it.
+    ///
+    /// Errors: [`ReplError::UnknownReplica`] for an id in `pinned` or
+    /// `excluded` that is not a configured replica.
+    pub fn checkpoint_bound<O: DurabilityObserver>(
+        &self,
+        wal: &Wal<O>,
+        snapshot_lsn: Lsn,
+        policy: &RetentionPolicy,
+    ) -> Result<CheckpointBound> {
+        let n = self.net.replicas.len();
+        if let Some(&id) = policy
+            .pinned
+            .iter()
+            .chain(&policy.excluded)
+            .find(|&&id| id >= n)
+        {
+            return Err(ReplError::UnknownReplica { id });
+        }
+        let durable = wal.durable_lsn().0;
+        let mut bound = CheckpointBound {
+            up_to: snapshot_lsn,
+            unprotected: Vec::new(),
+            unseen: Vec::new(),
+        };
+        // Ascending ids: both lists come out sorted and without duplicates.
+        for (id, r) in self.net.replicas.iter().enumerate() {
+            let acked = r.acked.load(Ordering::Acquire);
+            let term = if let Some(s) = self.reseed.holds[id] {
+                s.0 // row 1
+            } else if policy.excluded.contains(&id) || self.reseed.needs_reseed[id] {
+                bound.unprotected.push(id); // rows 2, 3
+                continue;
+            } else if !self.seen[id] {
+                bound.unseen.push(id); // row 4
+                0
+            } else if !policy.pinned.contains(&id)
+                && policy
+                    .max_lag
+                    .is_some_and(|m| durable.saturating_sub(acked) > m)
+                && !ReplicaStatus::from_u8(r.status.load(Ordering::Acquire)).in_session()
+            {
+                bound.unprotected.push(id); // row 6
+                continue;
+            } else {
+                acked.saturating_sub(policy.margin) // rows 5, 7
+            };
+            bound.up_to = bound.up_to.min(Lsn(term));
+        }
+        Ok(bound)
+    }
+
+    /// Whether a join from replica `id` has been answered Serve or
+    /// `RESEED_REQUIRED` since this shipper started (§11 row 4); `None` for
+    /// an unknown id. A rejected join does not count. Set on the writer
+    /// thread inside [`poll`](Shipper::poll).
+    #[must_use]
+    pub fn replica_seen(&self, id: ReplicaId) -> Option<bool> {
+        self.seen.get(id).copied()
     }
 
     /// The highest durable LSN replica `id` has acked (`Lsn(0)` = none yet), or

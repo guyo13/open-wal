@@ -116,6 +116,7 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-01): #64 (replica RM5) MERGED to `main` as `61eea81` (squash), on the owner's instruction.** Next: RM6, the model / oracle test (§15.4). Kickoff H (`docs/kickoff_h_replica_rm6.md`) is drafted and under an independent critique pass before dispatch.
 - **LATEST (2026-12-01, RM5 review round 2): #64 (replica RM5) APPROVED at `984b6a4` — ready for the owner to merge.** (The agent was stopped by a usage limit from 2026-11-28 to 2026-12-01.)
   - **Required 1–3 verified by execution** (reviewer mutations in a separate worktree):
     1. Each session status has a deterministic row (`g1_i`): removing `Joining`, `CatchingUp` or `Streaming` from `in_session` fails 6 of 6 runs each (round 1: `Joining` removed passed 6 of 6).
