@@ -116,7 +116,13 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
-- **LATEST (2026-12-01): #64 (replica RM5) MERGED to `main` as `61eea81` (squash), on the owner's instruction.** Next: RM6, the model / oracle test (§15.4). Kickoff H (`docs/kickoff_h_replica_rm6.md`) is drafted and under an independent critique pass before dispatch.
+- **LATEST (2026-12-01): #64 (replica RM5) MERGED to `main` as `61eea81` (squash), on the owner's instruction.** Next: RM6, the model / oracle test (§15.4). Kickoff H (`docs/kickoff_h_replica_rm6.md`) DISPATCHED.
+  - **Critique pass 1** (independent, with experiments): 4 blockers and 10 majors in the draft, all fixed:
+    - a catch-up ceiling of `last_lsn` cannot be observed in the process-crash model ⇒ row dropped, stated as not claimed;
+    - "bounded checkpoints never strand" failed on a correct build (a replica stranded earlier by a raw checkpoint) ⇒ reworded as a bound on `oldest_lsn` at the checkpoint itself;
+    - the hold row was vacuous (the mutated code lists the replica as unprotected) ⇒ the oracle keeps its own holds;
+    - stopping a receiver with a live primary hangs ⇒ refuse and cut the proxy first;
+    - a receiver whose `run` returned is down; default timeouts stall `Settle`; R6 uses the frame's own `oldest`; release-on-capture needs a `Wait` and fires as the tripwire after a crash.
 - **LATEST (2026-12-01, RM5 review round 2): #64 (replica RM5) APPROVED at `984b6a4` — ready for the owner to merge.** (The agent was stopped by a usage limit from 2026-11-28 to 2026-12-01.)
   - **Required 1–3 verified by execution** (reviewer mutations in a separate worktree):
     1. Each session status has a deterministic row (`g1_i`): removing `Joining`, `CatchingUp` or `Streaming` from `in_session` fails 6 of 6 runs each (round 1: `Joining` removed passed 6 of 6).
