@@ -59,7 +59,8 @@ fn op_strategy(max: usize) -> impl Strategy<Value = Op> {
         2 => Just(Op::Poll),
         // More records than the 8-slot ring holds.
         3 => (9usize..=24).prop_map(Op::Burst),
-        3 => (0u64..=4).prop_map(Op::CheckpointBounded),
+        3 => (0u64..=4, prop_oneof![3 => Just(0u64), 2 => 0u64..=6])
+            .prop_map(|(m, b)| Op::CheckpointBounded(m, b)),
         2 => (0u64..=12).prop_map(Op::CheckpointRaw),
         1 => Just(Op::PrimaryCrash),
         2 => (0..REPLICAS).prop_map(Op::ReplicaRestart),
@@ -119,10 +120,21 @@ fn model_corpus_covers_every_mechanism() {
     for (name, v) in total.counters() {
         assert!(v > 0, "the corpus never exercised `{name}`: {total:?}");
     }
-    assert!(
-        total.noops * 2 < total.ops,
-        "no-ops are {} of {} ops: the generator is mostly idle",
+    // No-ops (precondition false) and idle ops (a `Commit` with nothing
+    // staged, a `Settle` already satisfied) together.
+    let dead = total.noops + total.idle;
+    eprintln!(
+        "model corpus: {} no-ops + {} idle of {} ops ({:.0}%)",
         total.noops,
+        total.idle,
+        total.ops,
+        100.0 * dead as f64 / total.ops as f64
+    );
+    assert!(
+        dead * 2 < total.ops,
+        "no-ops ({}) and idle ops ({}) are half or more of {} ops: the generator is mostly idle",
+        total.noops,
+        total.idle,
         total.ops
     );
 }
@@ -257,7 +269,7 @@ fn d09_bounded_checkpoint_with_converged_replicas() {
         Settle,
         ExpectFullBound(3),
         ExpectFullBound(0),
-        CheckpointBounded(0),
+        CheckpointBounded(0, 0),
         A,
         Commit,
         Settle,
@@ -287,12 +299,76 @@ fn d10_reseed_hold_pins_the_bounded_checkpoint() {
         Settle, // replica 0 only
         Wait(50),
         Poll,
-        CheckpointBounded(0),
+        CheckpointBounded(0, 0),
         Heal(1),
         Settle,
     ]);
     assert!(c.bounded_ckpt_with_hold > 0, "{c:?}");
     assert!(c.reseed_required_answers > 0, "{c:?}");
+}
+
+/// A stranded replica that has not been re-seeded is given up by the bound
+/// **and named**: `unprotected` lists it, and the other replica alone decides
+/// `up_to`. Review row R3.
+#[test]
+fn d17_stranded_replica_is_reported_unprotected() {
+    let c = directed(&[
+        A,
+        Commit,
+        Settle,
+        Partition(1),
+        Burst(20),
+        Burst(20),
+        Settle, // replica 0 only
+        CheckpointRaw(0),
+        Heal(1),
+        Settle, // replica 1 is answered RESEED_REQUIRED and goes down
+        Burst(20),
+        Settle,
+        Wait(50),
+        Poll,
+        CheckpointBounded(0, 0),
+        A,
+        Commit,
+        Settle,
+    ]);
+    assert!(c.reseed_required_answers > 0, "{c:?}");
+    assert!(c.bounded_ckpt_advanced > 0, "{c:?}");
+}
+
+/// A re-seed hold is released once the re-seeded replica is served, and the
+/// bound then recovers to `durable − margin`. Review row R5.
+#[test]
+fn d18_reseed_hold_is_released_and_the_bound_recovers() {
+    let c = directed(&[
+        A,
+        Commit,
+        Settle,
+        Reseed(0, Pick::Lowest),
+        Burst(20),
+        Settle,
+        ExpectFullBound(2),
+        ExpectFullBound(0),
+    ]);
+    assert!(c.reseeds_served > 0, "{c:?}");
+}
+
+/// The bound never passes the snapshot LSN it was given, even when every
+/// replica is far ahead of it.
+#[test]
+fn d19_bound_is_capped_by_the_snapshot_lsn() {
+    let c = directed(&[
+        Burst(20),
+        Burst(20),
+        Settle,
+        ExpectFullBound(0),
+        CheckpointBounded(0, 30),
+        CheckpointBounded(3, 0),
+        A,
+        Commit,
+        Settle,
+    ]);
+    assert!(c.bounded_ckpt_advanced > 0, "{c:?}");
 }
 
 /// A partitioned replica that was served before pins the bounded checkpoint
@@ -309,7 +385,7 @@ fn d11_absent_replica_pins_the_bounded_checkpoint() {
         Settle,
         Wait(50),
         Poll,
-        CheckpointBounded(0),
+        CheckpointBounded(0, 0),
         Heal(1),
         Settle,
     ]);

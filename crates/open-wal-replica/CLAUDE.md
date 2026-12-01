@@ -1061,8 +1061,47 @@ underspecified, flag it and propose a fix — do not silently diverge.
     17 receiver + 24 re-seed + 2 overflow + 11 shipper; 4 ignored as before); root 202/0; clippy
     normal and `--cfg loom`; fmt; MSRV 1.85; loom 12/12. **`actionlint` was not run on the new
     workflow** (not installed here; fetching it was not permitted in this session).
-- **Current milestone:** RM6 — implemented, PR open, **awaiting designer review + owner merge**.
-  RM7 is NOT started.
+- **RM6 review round 1 (2026-12-01, designer review of #65 at `8f0bd39`: needs work, harness
+  only; no defect in `src/`; the deviations above accepted).** Still no `src/` change.
+  1. **Proxy (`tests/common/mod.rs`, edit authorized by the review):** the `SessionLog` is
+     pushed only after the accept loop's second `refusing` check. Before, a connection accepted
+     just before `refuse()` could be counted by `session_count()` under `refuse()` and still go
+     live after `accept_again()`, so `Hold.from` skipped the re-seeded replica's `HELLO{s}`
+     session (the reviewer reproduced it 4 of 60 with a scheduling delay). No other change to
+     that file. Whole replica suite run three times after it: 168 passed each time.
+  2. **`up_to` itself is asserted**, after `observe`: a held replica (hold not passed by the
+     log) ⇒ `up_to ≤ s`; any other replica not already below the log ⇒ `up_to ≤ tap − margin`
+     (saturating). The passed-hold exemption applies here too (kept from the first version).
+  3. **`unprotected`, the other direction:** a replica whose latest proxied answer since the
+     last `PrimaryCrash` is `RESEED_REQUIRED`, with no executor hold, must be listed. Read
+     before the bound call. No failure on a correct build in any run below.
+  4. **A receiver told to re-seed must stop:** `Settle` no longer accepts "was told to
+     re-seed"; the replica must be down (its `run` returned), else `Settle` fails with
+     `replica i was answered RESEED_REQUIRED but its Receiver::run did not return`. Not a hard
+     assert at the moment the proxy logs the frame: a cut can drop the frame after the proxy
+     logged it, and the replica is then answered again.
+  5. **New directed scripts:** `d17` (a stranded replica is reported `unprotected`), `d18`
+     (re-seed, settle, `ExpectFullBound(2)`: the hold is released and the bound recovers;
+     `ExpectFullBound` no longer requires "no hold" up front), `d19` (snapshot cap).
+  - **Requested, done:** `CheckpointBounded(margin, behind)` passes `durable − behind` as the
+    snapshot LSN and asserts `up_to ≤` it; `Coverage.idle` counts a `Commit` with nothing
+    staged and a `Settle` already satisfied, and the corpus test asserts no-ops + idle are
+    under half (measured 324 + 1,141 of 5,916 = 25%, under a third, so no reweighting); spec
+    §15.4 "not claimed" extended; the workflow is stated as unexecuted and unlinted.
+  - **Mutation rows added (each applied, run, reverted; `src/` clean after each):**
+  | # | Mutation | Script | Result |
+  |---|---|---|---|
+  | R2 | rows 5/7 term is `acked + 1` | `d11` | FAIL 3/3: `§11 bound: replica 1 is durable to 1 and the margin is 0, but the bound is … up_to: Lsn(2) … (> durable − margin)` |
+  | R2 | margin ignored | `d19` | FAIL 3/3: `replica 0 is durable to 40 and the margin is 3, but the bound is … up_to: Lsn(40)` |
+  | R2 | a hold's term is `s + 1` | `d10` | FAIL 3/3: `§10.2 hold: replica 1 is being re-seeded at s = 41 but the bound is … up_to: Lsn(42) … (> s)` |
+  | R3 | `needs_reseed` never set | `d17` | FAIL 3/3: `replica 1 was answered RESEED_REQUIRED and has not been re-seeded, but is not listed as unprotected; bound = … up_to: Lsn(1)` |
+  | R4 | `ReseedRequired` not fatal in `Receiver::run` | `d03` | FAIL 2/2 (after the 20 s settle timeout): `replica 1 was answered RESEED_REQUIRED but its Receiver::run did not return within 20s` |
+  | R5 | the hold is never released | `d18` | FAIL 2/2 (after 20 s): `§11 bound: both replicas are converged at 21 but checkpoint_bound stays at … up_to: Lsn(1) … (want … Lsn(19))` |
+  | req. | `up_to` starts from `wal.durable_lsn()` instead of the argument | `d19` | FAIL 3/3: `checkpoint_bound returned … up_to: Lsn(40) … above the snapshot LSN 10 (durable 40)` |
+  The 17 first-push rows were re-run on the revised harness: all still fail on the same checks
+  (row 12 still passes, as intended).
+- **Current milestone:** RM6 — implemented, PR open, review round 1 addressed, **awaiting
+  designer re-review + owner merge**. RM7 is NOT started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.

@@ -1200,13 +1200,13 @@ RM7 (§15.5, §15.8).
 | `Commit` | `wal.commit`; the batch enters the oracle's `committed`; **then** `on_commit(w)`; `poll`. |
 | `Poll` | `shipper.poll(&wal)`. |
 | `Burst(n)` | `n` appends, then one `Commit` (more records than the ring holds). |
-| `CheckpointBounded(margin)` | `poll`, `checkpoint_bound(&wal, durable, {margin})`, `wal.checkpoint(up_to)`. |
+| `CheckpointBounded(margin, behind)` | `poll`, `checkpoint_bound(&wal, durable − behind, {margin})`, `wal.checkpoint(up_to)`. |
 | `CheckpointRaw(k)` | `wal.checkpoint(durable − k)`, ignoring the replicas (this strands a replica). |
 | `PrimaryCrash` | Drop the `Shipper` and the `Wal` without committing; reopen both; holds are forgotten. |
 | `ReplicaRestart(i)` | Stop replica `i` (proxy refuses, session cut, `run` returns); deep-check; start it with the same `installed`. |
 | `Partition(i)` / `Heal(i)` | The proxy refuses and cuts / forwards again. |
 | `Reseed(i, pick)` | Stop; deep-check; pick `s` in `[max(oldest − 1, d_i) ..= durable]`; `begin_reseed(&wal, i, s)`; start with `installed = Some(s)`. |
-| `Settle` | Poll until every reachable replica's tap equals `durable_lsn`, or it was answered `RESEED_REQUIRED`, or its `run` returned. |
+| `Settle` | Poll until every reachable replica's tap equals `durable_lsn` or its `run` has returned. A reachable replica answered `RESEED_REQUIRED` whose `run` does not return is a breach. |
 
 A receiver whose `run` has returned is **down** and comes back only through `Reseed`. An op
 whose precondition does not hold is a counted no-op. Every script ends with: heal both;
@@ -1230,9 +1230,15 @@ shipper counter is an oracle.
     while the session existed.
 - **At each `CheckpointBounded`** (`o0` / `o1` = `oldest_lsn` before / after; taps and holds
   read **after** the call):
-  - a replica with a hold `s` the log has not already passed (`s + 1 ≥ o0`): `o1 ≤ s + 1`;
-  - a replica not already below the log (`tap + 1 ≥ o0`): `o1 ≤ max(o0, tap + 1)`;
-  - `unprotected` names only replicas already below the log (`tap + 1 < o0`).
+  - `up_to ≤` the snapshot LSN passed (`durable − behind`);
+  - a replica with a hold `s` the log has not already passed (`s + 1 ≥ o0`): `up_to ≤ s`
+    and `o1 ≤ s + 1`;
+  - any other replica not already below the log (`tap + 1 ≥ o0`): `up_to ≤ tap − margin`
+    (saturating) and `o1 ≤ max(o0, tap + 1)`;
+  - `unprotected` names only replicas already below the log (`tap + 1 < o0`);
+  - conversely (read **before** the call): a replica whose latest proxied answer since the
+    last `PrimaryCrash` is `RESEED_REQUIRED`, and for which the executor has no hold, is
+    listed in `unprotected`.
 - **At each `Reseed`:** a log is set aside iff `d_i < s`; the receiver starts at `max(d_i, s)`.
 - **R2, R5 and R9 are checked when a receiver is stopped** (restart, re-seed, a `run` that
   returned, the end of every script) — **not after every step:** the log is exactly the dense
@@ -1254,8 +1260,10 @@ re-seeds that kept the log, primary crashes whose lost LSNs were committed again
 different bytes, replica restarts on a live session, resumed heals, bounded checkpoints that
 advanced `oldest_lsn`, bounded checkpoints under a hold, no-ops. One **directed script** per
 mechanism asserts its own counter; one asserts that with both replicas converged and no hold
-`checkpoint_bound` reaches exactly `durable − margin` with both lists empty. A fixed-seed
-**corpus test** asserts every counter is non-zero and no-ops are under half of all ops.
+`checkpoint_bound` reaches exactly `durable − margin` with both lists empty, and one that it
+does so again after a re-seed (the hold is released). A fixed-seed **corpus test** asserts
+every counter is non-zero and that no-ops plus idle ops (a `Commit` with nothing staged, a
+`Settle` already satisfied) are under half of all ops (measured: 25%).
 
 **Runs.** 24 random scripts (≤ 40 ops) per PR, `PROPTEST_CASES` overrides; the scheduled
 `replica-model.yml` runs 2,000. RM8 reuses the executor as a fuzz target.
@@ -1263,7 +1271,19 @@ mechanism asserts its own counter; one asserts that with both replicas converged
 **Not claimed:** a catch-up ceiling of `wal.last_lsn()` instead of `released`. In this crash
 model `released == durable` at every `poll` and staged records are not readable, so the
 difference cannot be observed; it needs on-disk records above `released` that are later lost
-(RM3's T8b, and RM7).
+(RM3's T8b, and RM7). Also not observed by this harness:
+- the `d == s` hold-release rule against a replica's **old incarnation** saying HELLO above
+  `s` (RM4's tests cover it; here every stopped replica restarts at or above `s`);
+- a **lower** HELLO from a wiped replica (no op wipes a replica; `durable_lsn` never goes
+  back here);
+- a **missing** ACK: ACK frames have no lower bound, and the replica's heartbeat answers
+  carry the same watermark, so they mask one;
+- the watermark in the **primary's** heartbeats;
+- wire-format errors both ends agree on: the proxy parses frames with the crate's own decoder;
+- `max_lag`, `pinned` and `excluded` (always `None` / empty here; RM5's G1 covers them).
+
+The scheduled `replica-model.yml` has **not been executed or linted** (`actionlint` was not
+available to the implementer or the reviewer): dispatch it once after merge.
 
 ### 15.5 Fault injection (core — the gate)
 - **Headline — replica-never-ahead under power loss (LazyFS on the primary).** Primary

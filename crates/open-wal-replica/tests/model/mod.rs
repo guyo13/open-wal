@@ -22,8 +22,10 @@
 //!   LSNs, every ACK ≤ the tap at forwarding time, frame parse + CRC, and no
 //!   `ERR` frame in either direction — no op here produces a legal `ERR`);
 //!   R6 in both directions on every proxied session that has a first frame.
-//! - At each `CheckpointBounded`: the bound's `unprotected` list, the tap
-//!   clause and the hold clause (see [`World::checkpoint_bounded`]).
+//! - At each `CheckpointBounded`: `up_to` against the snapshot LSN, the hold
+//!   clause and the tap clause (on `up_to` and on `oldest_lsn`), and the
+//!   bound's `unprotected` list in both directions (see
+//!   [`World::checkpoint_bounded`]).
 //! - At each `Reseed`: whether a log was set aside, and where the new log
 //!   starts.
 //! - **R2, R5 and R9 are checked only when a receiver is stopped** (a replica
@@ -81,8 +83,9 @@ pub enum Op {
     Poll,
     /// `n` appends, then one `Commit` (more records than the ring holds).
     Burst(usize),
-    /// `poll`, `checkpoint_bound(&wal, durable, {margin})`, `wal.checkpoint`.
-    CheckpointBounded(u64),
+    /// `CheckpointBounded(margin, behind)`: `poll`,
+    /// `checkpoint_bound(&wal, durable − behind, {margin})`, `wal.checkpoint`.
+    CheckpointBounded(u64, u64),
     /// `wal.checkpoint(durable − k)`, ignoring the replicas: this is how a
     /// replica gets stranded below `oldest_lsn`.
     CheckpointRaw(u64),
@@ -96,13 +99,13 @@ pub enum Op {
     Heal(usize),
     /// Re-seed replica `i` at a snapshot LSN chosen by [`Pick`].
     Reseed(usize, Pick),
-    /// Poll until every reachable replica has converged or been told to
-    /// re-seed.
+    /// Poll until every reachable replica has converged or gone down (a
+    /// replica answered `RESEED_REQUIRED` must stop: its `run` returns).
     Settle,
     /// Sleep (milliseconds). Directed scripts only.
     Wait(u64),
-    /// Directed scripts only. Requires both replicas up, reachable and
-    /// without a hold; polls until `checkpoint_bound(&wal, durable, {margin})`
+    /// Directed scripts only. Requires both replicas up and reachable (a
+    /// hold must have been released by then, or this times out); polls until `checkpoint_bound(&wal, durable, {margin})`
     /// is exactly `up_to == durable − margin` with both lists empty, and
     /// asserts it never exceeds that on the way. (A wait, not a single read:
     /// a replica's last ACK reaches the shipper after its tap moved.)
@@ -207,6 +210,9 @@ pub struct Coverage {
     pub ops: u64,
     /// Ops whose precondition did not hold.
     pub noops: u64,
+    /// Ops that ran but had nothing to do: a `Commit` with nothing staged, a
+    /// `Settle` that was already satisfied.
+    pub idle: u64,
     /// Catch-up episodes that began in a session already streaming, with no
     /// new session (a ring overflow served from the log in-session).
     pub in_session_catchups: u64,
@@ -239,6 +245,7 @@ impl Coverage {
         vec![
             ("ops", self.ops),
             ("noops", self.noops),
+            ("idle", self.idle),
             ("in_session_catchups", self.in_session_catchups),
             ("ring_only_sessions", self.ring_only_sessions),
             ("reseed_required_answers", self.reseed_required_answers),
@@ -260,6 +267,7 @@ impl Coverage {
     pub fn add(&mut self, other: &Coverage) {
         self.ops += other.ops;
         self.noops += other.noops;
+        self.idle += other.idle;
         self.in_session_catchups += other.in_session_catchups;
         self.ring_only_sessions += other.ring_only_sessions;
         self.reseed_required_answers += other.reseed_required_answers;
@@ -346,6 +354,9 @@ struct Rep {
     d: u64,
     /// The proxy's session count when the current receiver was started.
     start_session: usize,
+    /// The proxy's session count at the last `PrimaryCrash`: later sessions
+    /// were answered by the current shipper.
+    crash_session: usize,
     hold: Option<Hold>,
     stale: Vec<Stale>,
     // ---- R6 bookkeeping, one entry per proxy session ----
@@ -428,6 +439,7 @@ struct World<'a> {
     cov: Coverage,
     /// The op being executed (`ops.len()` during the end-of-script sequence).
     step: usize,
+    script_len: usize,
     // Dropped last: the directories outlive every handle.
     _tmp: tempfile::TempDir,
 }
@@ -493,6 +505,7 @@ impl<'a> World<'a> {
                 base: 1,
                 d: 0,
                 start_session: 0,
+                crash_session: 0,
                 hold: None,
                 stale: Vec::new(),
                 born: Vec::new(),
@@ -521,6 +534,7 @@ impl<'a> World<'a> {
             crashes_counted: BTreeSet::new(),
             cov: Coverage::default(),
             step: 0,
+            script_len: 0,
             _tmp: tmp,
         }
     }
@@ -581,6 +595,7 @@ impl<'a> World<'a> {
     // ------------------------------------------------------------------
 
     fn execute(&mut self, ops: &[Op]) {
+        self.script_len = ops.len();
         for (k, op) in ops.iter().enumerate() {
             self.step = k;
             self.cov.ops += 1;
@@ -605,7 +620,7 @@ impl<'a> World<'a> {
                 }
                 self.commit();
             }
-            Op::CheckpointBounded(margin) => self.checkpoint_bounded(margin),
+            Op::CheckpointBounded(margin, behind) => self.checkpoint_bounded(margin, behind),
             Op::CheckpointRaw(k) => {
                 let up_to = self.durable().saturating_sub(k);
                 self.wal
@@ -654,6 +669,9 @@ impl<'a> World<'a> {
             .staged
             .last()
             .map_or_else(|| self.max_committed(), |(l, _)| *l);
+        if self.staged.is_empty() && self.step < self.script_len {
+            self.cov.idle += 1;
+        }
         let w = self.wal.as_mut().unwrap().commit().expect("commit");
         assert_eq!(w.0, want, "commit returned an unexpected watermark");
         // The batch enters the oracle only now — after `commit` returned and
@@ -715,9 +733,11 @@ impl<'a> World<'a> {
     /// was cut). A replica answered `RESEED_REQUIRED` is not served again
     /// before its next join, so its tap is exactly the `d` that answer was
     /// given for.
-    fn checkpoint_bounded(&mut self, margin: u64) {
+    fn checkpoint_bounded(&mut self, margin: u64, behind: u64) {
         self.poll();
         let durable = self.durable();
+        // The integrator's latest durable snapshot: at or below `durable`.
+        let snapshot = durable.saturating_sub(behind);
         let policy = RetentionPolicy {
             margin,
             max_lag: None,
@@ -726,12 +746,35 @@ impl<'a> World<'a> {
         };
         let b: CheckpointBound = self
             .sh()
-            .checkpoint_bound(self.wal(), Lsn(durable), &policy)
+            .checkpoint_bound(self.wal(), Lsn(snapshot), &policy)
             .expect("checkpoint_bound");
         assert!(
-            b.up_to.0 <= durable,
-            "checkpoint_bound returned {b:?} above the snapshot LSN {durable}"
+            b.up_to.0 <= snapshot,
+            "§11 bound: checkpoint_bound returned {b:?} above the snapshot LSN {snapshot} \
+             (durable {durable})"
         );
+        // The converse of the `unprotected` clause below, judged from what
+        // was on the wire BEFORE the bound was computed: a replica whose
+        // latest answer from this shipper is RESEED_REQUIRED, and which the
+        // executor has not re-seeded since, is given up — and must be named.
+        // (It cannot be served again without a re-seed, and a re-seed sets
+        // the executor's hold.)
+        for (i, r) in self.reps.iter().enumerate() {
+            let told = matches!(
+                r.proxy()
+                    .sessions()
+                    .iter()
+                    .skip(r.crash_session)
+                    .rev()
+                    .find_map(|l| l.first),
+                Some(First::Reseed { .. })
+            );
+            assert!(
+                !told || r.hold.is_some() || b.unprotected.contains(&i),
+                "§11 bound: replica {i} was answered RESEED_REQUIRED and has not been \
+                 re-seeded, but is not listed as unprotected; bound = {b:?}"
+            );
+        }
         if self.reps.iter().any(|r| r.hold.is_some()) {
             self.cov.bounded_ckpt_with_hold += 1;
         }
@@ -779,13 +822,36 @@ impl<'a> World<'a> {
                  unprotected but is not below the log; bound = {b:?}"
             );
         }
+        // The same two clauses on `up_to` itself (`oldest_lsn` only moves at
+        // segment boundaries, so it cannot see an `up_to` that is off by a
+        // record or a margin that is ignored).
+        for (i, r) in self.reps.iter().enumerate() {
+            let t = r.tap.get();
+            match r.hold {
+                // A hold's term is `s` exactly (no margin).
+                Some(h) if h.s + 1 >= o0 => assert!(
+                    b.up_to.0 <= h.s,
+                    "§10.2 hold: replica {i} is being re-seeded at s = {} but the bound is \
+                     {b:?} (> s)",
+                    h.s
+                ),
+                // A hold the log already passed protects nothing.
+                Some(_) => {}
+                None if t + 1 >= o0 => assert!(
+                    b.up_to.0 <= t.saturating_sub(margin),
+                    "§11 bound: replica {i} is durable to {t} and the margin is {margin}, but \
+                     the bound is {b:?} (> durable − margin)"
+                ),
+                None => {}
+            }
+        }
     }
 
     fn expect_full_bound(&mut self, margin: u64) {
         for (i, r) in self.reps.iter().enumerate() {
             assert!(
-                r.up() && !r.partitioned && r.hold.is_none(),
-                "ExpectFullBound needs replica {i} up, reachable and without a hold"
+                r.up() && !r.partitioned,
+                "ExpectFullBound needs replica {i} up and reachable"
             );
         }
         let durable = self.durable();
@@ -858,6 +924,9 @@ impl<'a> World<'a> {
         self.epoch = self.epoch.wrapping_add(1);
         for r in &mut self.reps {
             r.hold = None; // holds are not persisted (R7)
+            // The old shipper's threads are joined: a session logged after
+            // this read was never answered by it.
+            r.crash_session = r.proxy().session_count();
             r.cu_prev = 0;
             r.streaming_mark = None;
         }
@@ -984,26 +1053,46 @@ impl<'a> World<'a> {
     }
 
     /// Poll until every replica that is up and not partitioned has its tap at
-    /// `wal.durable_lsn()`, or was told to re-seed, or went down.
+    /// `wal.durable_lsn()` or went down.
     fn settle(&mut self) {
         let deadline = Instant::now() + self.cfg.settle_timeout;
+        let mut first = true;
         loop {
             self.poll();
             self.check();
             let durable = self.durable();
+            // A replica answered RESEED_REQUIRED is not "settled" until its
+            // `run` has returned (`check` then marks it down). The frame can
+            // be lost to a cut after the proxy logged it; the replica is then
+            // answered again, so "reachable and told ⇒ eventually down" still
+            // holds — and a receiver that does not stop on RESEED_REQUIRED
+            // times out here.
             let done = self
                 .reps
                 .iter()
-                .all(|r| !r.up() || r.partitioned || r.tap.get() == durable || r.told_to_reseed());
+                .all(|r| !r.up() || r.partitioned || r.tap.get() == durable);
             if done {
+                if first {
+                    self.cov.idle += 1;
+                }
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "Settle timed out after {:?}: a reachable replica neither converged nor was \
-                 told to re-seed",
-                self.cfg.settle_timeout
-            );
+            first = false;
+            if Instant::now() >= deadline {
+                for (i, r) in self.reps.iter().enumerate() {
+                    assert!(
+                        !(r.up() && !r.partitioned && r.told_to_reseed()),
+                        "replica {i} was answered RESEED_REQUIRED but its Receiver::run did \
+                         not return within {:?}",
+                        self.cfg.settle_timeout
+                    );
+                }
+                panic!(
+                    "Settle timed out after {:?}: a reachable replica neither converged nor \
+                     was told to re-seed",
+                    self.cfg.settle_timeout
+                );
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
     }
