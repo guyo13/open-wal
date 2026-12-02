@@ -74,6 +74,15 @@ Backup needs no watermark and no coordination beyond retention:
    recovery — `Wal::open` on the copied directory truncates the torn tail and
    yields a consistent dense prefix.
 
+**Restoring** is copying the files back into a directory and calling
+`Wal::open` on it. Your copy tool does not need to sync anything: a copy leaves
+the files in the page cache, and `open` syncs every segment and fsyncs the
+directory before it reports `durable_lsn` — `open` is what makes the restored
+log durable. One thing it does not do is fsync the restored directory's *own*
+entry in its parent (it does that only for a directory it creates or starts a
+new log in), so if your restore procedure creates the directory, have it fsync
+the parent.
+
 A backup taken this way may include a few records that were never durable on
 the primary (the visibility gap above). For backup that is harmless: the
 restore is still an internally consistent log. Only if a backup must match an

@@ -212,7 +212,9 @@ EMPTY="$ROOT/empty/wal"
 mkdir -p "$EMPTY"
 SEG1="$(printf '%020d.wal' 1)"
 SEG19="$(printf '%020d.wal' 19)"
-[ -f "$MULTI/$SEG1" ] && [ -f "$MULTI/$SEG19" ] || die "fixture broken: $SEG1 / $SEG19 missing from the case-2 log"
+if [ ! -f "$MULTI/$SEG1" ] || [ ! -f "$MULTI/$SEG19" ]; then
+  die "fixture broken: $SEG1 / $SEG19 missing from the case-2 log"
+fi
 cp "$MULTI/$SEG1" "$EMPTY/$SEG1"
 head -c 64 "$MULTI/$SEG19" > "$EMPTY/$SEG19"
 truncate -s 4096 "$EMPTY/$SEG19"

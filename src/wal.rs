@@ -126,6 +126,12 @@ impl<O: DurabilityObserver> Wal<O> {
     /// by a crash mid-create (§8.4), recovers each segment's record run (§8.2 —
     /// torn-tail truncation + durable zeroing on the active segment, fatal mid-log
     /// corruption), and verifies cross-segment LSN continuity (§8.1).
+    ///
+    /// When it recovers an existing log it then syncs every retained segment and
+    /// fsyncs the directory **before** it reports `durable_lsn` (§8.1 step 5):
+    /// `open` never reports as durable anything it has not made durable. If one
+    /// of those syncs fails, `open` returns [`FsyncFailed`](WalError::FsyncFailed)
+    /// (or [`Io`](WalError::Io) for the directory) and no handle exists.
     pub fn open_with(
         dir: &Path,
         config: WalConfig,

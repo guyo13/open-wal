@@ -22,6 +22,7 @@ expected message`) is the first job of issue #58.
 | `seed/rm6_independent_review*.py` | #65, independent reviewer | `8f0bd39` | 26 across `shipper.rs`, `receiver.rs`, `wire.rs` (the `_strict` copy also carries the harness assert that was then adopted) |
 | `seed/rm7a_independent_review.py` | #66, replica RM7a, independent reviewer | `7dc20e8` | 13 against the multi-process harness; survivors at that head: heartbeat carries `last_lsn`, receiver contiguity removed, `acked + 1`, receiver `idle_timeout` off, shipper ACK timeout × 1000 |
 | `seed/m66b.py` | #66, round 2, designer | `73603dc` | 8 against the harness, all caught: no SIGSTOP (driver), receiver `idle_timeout` off, shipper ACK timeout × 1000, heartbeat `last_lsn`, receiver contiguity removed, bound ignores `acked`, release on capture, `pinned` ignored |
+| `seed/m_k.py` | kickoff K, WAL §8.1 step 5 (`open` syncs the recovered log) — implementing agent's rows | the kickoff-K PR head | 6 against `src/wal.rs`: no sync and no directory fsync at open (K1a–K1d, K2), active segment only (K1d, K2), first segment only (K1c, K2), empty active segment skipped (K2 case 3), no directory fsync (K2), sync error swallowed (K3). The row → test map is in the file header |
 
 ## Rows whose patches were not kept (the tables are the record)
 - **#62, WAL §8.4.1 parent-directory fsync:** 7 rows; table in root `CLAUDE.md` (kickoff F entry) and the PR.

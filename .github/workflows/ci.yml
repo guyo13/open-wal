@@ -201,6 +201,29 @@ jobs:
       - name: parent dir-fsync presence (created levels, cold start, none on reopen)
         run: scripts/m8/parent-dirfsync-presence.sh
 
+  open-sync-presence:
+    # §8.1 step 5 / §14.4i K2 (PRIMARY for the syscalls): when `open` recovers an
+    # existing log it must sync every retained segment and fsync the WAL directory
+    # before it reports `durable_lsn` (D1, D3). Straces an `open` that recovers and
+    # does nothing else, over a three-segment log and over a log whose active
+    # segment is empty: exactly one fdatasync on each `.wal`, exactly one fsync of
+    # the directory, no pwrite64 on any `.wal`; plus a cold-start control whose
+    # syncs must be what they were before the rule. The data half also has a
+    # behavioural power-loss test (K1, in the LazyFS gate); the directory fsync is
+    # guarded here only (LazyFS does not model metadata loss). Needs only strace +
+    # python3; a missing strace FAILS the script.
+    name: §8.1 open-sync presence (strace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install strace
+        run: sudo apt-get update -y && sudo apt-get install -y strace
+      - name: open-sync presence (one sync per recovered segment + one dir fsync; cold start unchanged)
+        run: scripts/m8/open-sync-presence.sh
+
   book:
     # User-facing documentation (book/). `mdbook build` catches broken SUMMARY
     # entries and malformed chapters; the *code* in the book is verified

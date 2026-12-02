@@ -5,10 +5,13 @@
 //! `expected_next_lsn`, and classifies the first invalid record it reaches
 //! (§8.2 step 5):
 //!
-//! - **sealed segment** (`!is_active`): a sealed segment was fully synced before
-//!   the next segment existed (§7.3), so it has **no torn tail** — any invalid
-//!   record before the sentinel is fatal [`Corruption`](WalError::Corruption).
-//!   No forward scan.
+//! - **sealed segment** (`!is_active`): every record of a sealed segment was
+//!   durable before anything was committed into a later segment, so it has
+//!   **no torn tail** — any invalid record before the sentinel is fatal
+//!   [`Corruption`](WalError::Corruption). No forward scan. (A roll with a
+//!   non-empty prefix syncs the segment it seals; an empty-prefix roll seals
+//!   without a sync of its own (§7.3), so there the claim rests on `open`
+//!   having synced every recovered segment before it returned — §8.1 step 5.)
 //! - **active segment**: a **bounded forward scan** (§8.2 step 5) decides
 //!   torn-tail vs mid-log corruption. If a structurally valid record with the
 //!   expected LSN exists within the bound, data after the gap was genuine and
@@ -196,9 +199,11 @@ fn classify(
     buf: &mut Vec<u8>,
 ) -> Result<SegmentRecovery> {
     if !ctx.is_active {
-        // A sealed segment is fully synced before the next segment exists
-        // (§7.3): it contains no torn tail, so any invalid record is fatal
-        // corruption (§8.2 step 5). No forward scan.
+        // Every record of a sealed segment was durable before anything was
+        // committed into a later one — by its own commit's sync, or, for bytes
+        // an empty-prefix roll sealed without a sync (§7.3), by the sync `open`
+        // does after recovery (§8.1 step 5). So it contains no torn tail and any
+        // invalid record is fatal corruption (§8.2 step 5). No forward scan.
         return Err(WalError::Corruption {
             segment: ctx.base_lsn,
             offset: x,
