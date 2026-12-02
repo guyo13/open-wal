@@ -207,7 +207,8 @@ jobs:
     # before it reports `durable_lsn` (D1, D3). Straces an `open` that recovers and
     # does nothing else, over a three-segment log and over a log whose active
     # segment is empty: exactly one fdatasync on each `.wal`, exactly one fsync of
-    # the directory, no pwrite64 on any `.wal`; plus a cold-start control whose
+    # the directory, no pwrite64 on any `.wal`; over a torn-tail log (the sync is
+    # unconditional) and the §8.4 discard path; plus a cold-start control whose
     # syncs must be what they were before the rule. The data half also has a
     # behavioural power-loss test (K1, in the LazyFS gate); the directory fsync is
     # guarded here only (LazyFS does not model metadata loss). Needs only strace +

@@ -9,6 +9,7 @@
 #   skip_empty_active  K2 (case 3, reopen-empty-active)
 #   no_dir_fsync       K2
 #   swallow            K3 (tests/fsync_fault_gate.rs via scripts/m8/fsync-fault.sh)
+#   skip_on_torn       K2 (case 4, reopen-torn) — added in review round 1; the reviewer's row
 import sys
 W='src/wal.rs'
 def sub(p,a,b,n=1):
@@ -40,5 +41,6 @@ M={
  'no_dir_fsync': lambda: sub(W,"    segment::sync_data_fully(active).map_err(|_| WalError::FsyncFailed)?;\n    fsync_dir(dir)\n",
                                "    segment::sync_data_fully(active).map_err(|_| WalError::FsyncFailed)?;\n    Ok(())\n"),
  'swallow': swallow,
+ 'skip_on_torn': lambda: sub(W,CALL,"        if tail_state == TailState::Clean {\n            sync_recovered_log(dir, bases, &active)?;\n        }\n"),
 }
 M[sys.argv[1]]()

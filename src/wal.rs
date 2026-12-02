@@ -805,8 +805,9 @@ fn containing_segment_idx(bases: &[Lsn], from: Lsn) -> usize {
 /// is synced again rather than special-cased. A sync changes no byte, so D7
 /// (idempotent recovery) and D12 (sealed-segment immutability) are unaffected.
 ///
-/// Errors: a data-sync failure is [`WalError::FsyncFailed`], a directory open or
-/// fsync failure is [`WalError::Io`]. No handle exists yet, so nothing is
+/// Errors: a data-sync failure is [`WalError::FsyncFailed`]; failing to reopen a
+/// sealed segment for its sync, or to open or fsync the directory, is
+/// [`WalError::Io`]. No handle exists yet, so nothing is
 /// poisoned and the caller's directory lock is released as `open` returns. After
 /// such a failure the durability of what was being synced is undetermined (§12).
 ///

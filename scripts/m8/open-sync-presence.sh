@@ -30,6 +30,16 @@
 #        that holds a valid header and no record (what a crash in `roll` leaves),
 #        opened with total = 18: the same assertions. The empty active segment
 #        must be synced too.
+#   4. REOPEN, TORN TAIL — the three-segment log with its last record corrupted,
+#        so recovery truncates and zeroes the active segment's tail (§8.2.1):
+#        the sync is UNCONDITIONAL — one fdatasync on each sealed segment, exactly
+#        two on the active segment (the zeroing's own and step 5's), one fsync of
+#        the directory, and pwrite64 on the active segment ONLY.
+#   5. REOPEN, DISCARD — the three-segment log plus a zero-length highest `.wal`
+#        (a crashed segment create, §8.4): the file is unlinked and what was a
+#        sealed segment becomes the active one. One fdatasync on each remaining
+#        segment, no pwrite64, and exactly TWO fsyncs of the directory (the
+#        discard's and step 5's).
 #
 # Needs only strace + python3 — no privileges, no specific filesystem — so it runs
 # per-PR (.github/workflows/ci.yml). A missing strace is a FAILURE, never a skip.
@@ -49,7 +59,12 @@ command -v python3 >/dev/null 2>&1 || die "python3 not installed — needed to c
 log "building power_pull_workload (shipping configuration)…"
 ( cd "$REPO_ROOT" && cargo build --quiet --bin power_pull_workload )
 BIN="$WORK/workload"
-cp "$REPO_ROOT/target/debug/power_pull_workload" "$BIN"
+# Ask cargo where it put the binary: with CARGO_TARGET_DIR set (or a configured
+# target-dir) "$REPO_ROOT/target" is missing or holds a stale build.
+TARGET_DIR="$(cd "$REPO_ROOT" && cargo metadata --format-version 1 --no-deps \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+[ -x "$TARGET_DIR/debug/power_pull_workload" ] || die "built binary not found at $TARGET_DIR/debug/power_pull_workload"
+cp "$TARGET_DIR/debug/power_pull_workload" "$BIN"
 
 ROOT="$(realpath "$WORK")/root"
 mkdir -p "$ROOT"
@@ -153,31 +168,60 @@ if case == "cold":
         fail(f"a cold start's syncs changed: (fdatasync of the segment, fsync of "
              f"dir, fsync of dir's parent) = {got}, expected (2, 1, 1) — create + "
              f"one commit, the cold-start dir fsync, the §8.4.1 parent fsync")
-elif case in ("reopen", "reopen-empty-active"):
-    want_segments = 3 if case == "reopen" else 2
+elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard"):
+    want_segments = 2 if case == "reopen-empty-active" else 3
     if len(on_disk) != want_segments:
-        fail(f"fixture broken: expected {want_segments} segments on disk, got {short(on_disk)}")
+        fail(f"fixture broken: expected {want_segments} segments on disk after the "
+             f"run, got {short(on_disk)}")
     if creates:
         fail(f"a .wal file was created ({short(creates)}) — not a pure reopen")
-    if opened != set(on_disk):
+    active = on_disk[-1]
+    if case == "reopen-discard":
+        # The zero-length highest file is opened, then unlinked (§8.4).
+        gone = opened - set(on_disk)
+        if len(gone) != 1 or not set(on_disk) <= opened:
+            fail(f"expected the open to open the three segments plus the one "
+                 f"discarded file: opened {short(opened)}, on disk {short(on_disk)}")
+    elif opened != set(on_disk):
         fail(f"the open did not open exactly the segments on disk: opened "
              f"{short(opened)}, on disk {short(on_disk)}")
-    if wal_pwrites:
+    if case == "reopen-torn":
+        # Anti-vacuity: recovery really zeroed a torn tail, on the active segment.
+        if active not in wal_pwrites:
+            fail("no pwrite64 on the active segment — the fixture did not produce a "
+                 "torn tail, so this case proves nothing about a torn-tail open")
+        sealed_writes = [p for p in wal_pwrites if p != active]
+        if sealed_writes:
+            fail(f"pwrite64 on a SEALED segment ({short(sealed_writes)}): only the "
+                 f"active segment may be written, and only to zero its torn tail (D12)")
+    elif wal_pwrites:
         fail(f"pwrite64 on a .wal during a clean reopen ({short(wal_pwrites)}): "
              f"recovering a clean log must not write (D7, D12)")
     if other_wal_sync:
         fail(f"unexpected fsync (not fdatasync) on a segment: {other_wal_sync}")
+    counts = {os.path.basename(s): wal_fdatasync.get(s, 0) for s in on_disk}
     for seg in on_disk:
         n = wal_fdatasync.get(seg, 0)
-        if n != 1:
-            role = "the ACTIVE segment" if seg == on_disk[-1] else "a SEALED segment"
-            empty = " (which holds no record)" if (case == "reopen-empty-active" and seg == on_disk[-1]) else ""
-            fail(f"expected exactly 1 fdatasync on {os.path.basename(seg)} — {role}"
-                 f"{empty} — before open returns, got {n}; per-segment counts: "
-                 f"{ {os.path.basename(s): wal_fdatasync.get(s, 0) for s in on_disk} }")
-    if dir_fsyncs != 1:
-        fail(f"expected exactly 1 fsync of the WAL directory when open recovers "
-             f"an existing log, got {dir_fsyncs}")
+        want = 2 if (case == "reopen-torn" and seg == active) else 1
+        if n != want:
+            role = "the ACTIVE segment" if seg == active else "a SEALED segment"
+            note = ""
+            if case == "reopen-empty-active" and seg == active:
+                note = " (which holds no record)"
+            elif case == "reopen-torn" and seg == active:
+                note = " (the torn-tail zeroing's sync plus the unconditional sync of step 5)"
+            elif case == "reopen-torn":
+                note = " (the sync is unconditional: a torn tail on the active segment does not excuse it)"
+            elif case == "reopen-discard" and seg == active:
+                note = " (sealed until the incomplete highest file was discarded)"
+            fail(f"expected exactly {want} fdatasync on {os.path.basename(seg)} — {role}"
+                 f"{note} — before open returns, got {n}; per-segment counts: {counts}")
+    want_dir = 2 if case == "reopen-discard" else 1
+    if dir_fsyncs != want_dir:
+        what = ("the discard's and step 5's" if case == "reopen-discard"
+                else "when open recovers an existing log")
+        fail(f"expected exactly {want_dir} fsync of the WAL directory ({what}), "
+             f"got {dir_fsyncs}")
     if parent_fsyncs:
         fail(f"a reopen issued {parent_fsyncs} fsync(s) of dir's PARENT; §8.4.1 rule 3 says none")
 else:
@@ -221,6 +265,28 @@ truncate -s 4096 "$EMPTY/$SEG19"
 trace_run reopen_empty "$EMPTY" 18 9
 check reopen-empty-active "$WORK/trace_reopen_empty.txt" "$EMPTY" || fail=1
 
+log "case 4 REOPEN, TORN TAIL: the three-segment log with its last record corrupted"
+# Segment 37 holds records 37..45 (nine of them); record 45 starts at
+# 64 + 8*224 = 1856. Overwrite 8 payload bytes of it: its CRC fails, nothing valid
+# follows, so recovery truncates at 1856 and zeroes [1856, EOF) (§8.2.1). The
+# open then reports 44, so total = 44 appends nothing.
+TORN="$ROOT/torn/wal"
+mkdir -p "$TORN"
+SEG37="$(printf '%020d.wal' 37)"
+[ -f "$MULTI/$SEG37" ] || die "fixture broken: $SEG37 missing from the case-2 log"
+cp "$MULTI/$SEG1" "$MULTI/$SEG19" "$MULTI/$SEG37" "$TORN/"
+printf '\377\377\377\377\377\377\377\377' | dd of="$TORN/$SEG37" bs=1 seek=1900 conv=notrunc status=none
+trace_run reopen_torn "$TORN" 44 9
+check reopen-torn "$WORK/trace_reopen_torn.txt" "$TORN" || fail=1
+
+log "case 5 REOPEN, DISCARD: the three-segment log plus a zero-length highest .wal"
+DISCARD="$ROOT/discard/wal"
+mkdir -p "$DISCARD"
+cp "$MULTI/$SEG1" "$MULTI/$SEG19" "$MULTI/$SEG37" "$DISCARD/"
+: > "$DISCARD/$(printf '%020d.wal' 46)"
+trace_run reopen_discard "$DISCARD" 45 9
+check reopen-discard "$WORK/trace_reopen_discard.txt" "$DISCARD" || fail=1
+
 [ "$fail" -eq 0 ] || die "§8.1 step 5 K2 (open syncs the recovered log) FAILED — see the case output above."
 
-log "PASS: a recovering open syncs every retained segment once and the directory once, writes nothing, and a cold start's syncs are unchanged."
+log "PASS: a recovering open syncs every retained segment and the directory — clean, empty-active, torn-tail and after a discard alike — and a cold start's syncs are unchanged."
