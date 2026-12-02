@@ -116,6 +116,17 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-02, WAL finding): `Wal::open` reports a recovered tail as durable without ever syncing it — a D1 / D2 / D9 violation, reproduced by the designer on LazyFS. NOT FIXED; waits on the owner's decision.**
+  - **Mechanism:** `open` issues no data sync on a clean tail (only `commit`, `segment::create` and torn-tail zeroing sync). After a process crash between `commit`'s `pwrite` and its `fdatasync`, the records sit in the page cache, recovery accepts them and reports them as `durable_lsn`.
+  - **Reproduction (4096-byte segments, 18 records fill segment 1):** 12 records committed; a third batch 13–18 written with its sync failed (the EIO shim, standing in for a kill before `fdatasync` returns); reopen ⇒ `durable = 18`, tail `Clean`; one more batch rolls with an empty prefix and `commit` returns `Ok(23)`; `clear-cache`; reopen ⇒ `ContiguityViolation` (segment 1 holds 1–12, segment 2 starts at 19).
+  - **Weaker form without the extra commit:** `open` said 18, after power loss it is 12.
+  - **Found by** the independent critique of the RM7b kickoff. On a real kernel the window is the page-cache writeback interval after the restart.
+  - **Proposed fix:** kickoff K (`docs/kickoff_k_wal_recovered_tail_sync.md`, DRAFT): `open` syncs the recovered active segment once before it reports `durable_lsn`; LazyFS tests K1a / K1b, a per-PR strace presence guard, four mutation rows.
+  - **RM7b kickoff J revised** (`docs/kickoff_j_replica_rm7b.md`, DRAFT, not dispatched): critique pass 1 found 4 blockers and 10 majors, all folded in. It now lists kickoff K as a prerequisite and adds cell A4 (process crash, restart, power loss).
+    - Rule 3 against the final recovered value hides an early ACK once the replica converges ⇒ a driver-written `powercut recovered=` marker per cut.
+    - The existing EIO shim counts the ledger's syncs and cannot aim at a segment ⇒ one new shim with a `.wal` path filter, `hold` / `eio` / `delay` modes and `nth` / `rolled-data` / `create` targets (a split batch issues three `.wal` syncs).
+    - The "re-seed while still connected" cell could not work (the kept log passes `s`, so the hold is never released by design) ⇒ split into E4a (hold survives old-incarnation joins) and E4b (release by `HELLO{s}`).
+    - Random power cuts mostly land with nothing unsynced ⇒ a `delay` mode and a minimum count of lossy cuts.
 - **LATEST (2026-12-02): #66 (replica RM7a) MERGED to `main` as `999ec5a` (squash), on the owner's instruction.** Next: RM7b (LazyFS power-loss headline, EIO split-batch failure, replica poison, a driven re-seed) on the same harness. Not yet run by anyone: the scheduled `replica-harness.yml` and `replica-model.yml` workflows.
 - **LATEST (2026-12-02, RM7a review round 2): #66 (replica RM7a) APPROVED at `73603dc` — ready for the owner to merge.**
   - **Verified by execution:** harness suite ×3 (33 passed, 1 ignored), the N2 build, bounce matrix 6 more runs incl. 3 under `taskset -c 0,1` (27/27 each), replica 168, root 202, clippy, fmt, CI 20/20; the library diff is still the six-line feature gate.

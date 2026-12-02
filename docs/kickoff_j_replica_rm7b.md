@@ -2,160 +2,212 @@
 
 RM7a built the multi-process harness (`crates/open-wal-replica-harness`, spec §15.8.1). RM7b
 uses it for the faults RM7a could not produce: **power loss** (LazyFS), a **failed
-`fdatasync`** (the EIO shim), a **poisoned replica**, and a **re-seed driven from outside**.
-It finishes §15.5.
+`fdatasync`**, a **poisoned replica**, and a **re-seed driven from outside**. It finishes
+§15.5.
+
+**Prerequisite:** kickoff K (the WAL syncs the recovered active segment before `open` reports
+`durable_lsn`) is on `main`. Check `docs/kickoff_k_wal_recovered_tail_sync.md` exists there
+and the rule is in root `CLAUDE.md`. If it is not, stop and say so: cell A4 below fails
+without it, and that failure is the WAL's, not the harness's.
 
 ## Read first
 1. `crates/open-wal-replica/CLAUDE.md`, root `CLAUDE.md` (prime directives; the M3 / M8
    entries on LazyFS, the EIO shim, verdicts and anti-vacuity).
 2. `docs/replica_design_v1.md` §4, §10–§11, §15.5, §15.8 and §15.8.1.
-3. The harness as merged: `crates/open-wal-replica-harness/` (driver, proxy, validator, the
-   node binaries, `tests/`).
+3. The harness as merged: `crates/open-wal-replica-harness/`.
 4. LazyFS tooling: `scripts/lazyfs-gate.sh`, `tests/lazyfs_gate.rs` (`clear_cache` and its log
    barrier), `.github/workflows/lazyfs.yml`.
-5. The EIO shim: `tests/fault/eio_preload.c`, `scripts/m8/fsync-fault.sh`,
-   `scripts/replica/poisoned-primary.sh`, `crates/open-wal-replica/tests/poisoned_primary.rs`.
+5. `tests/fault/eio_preload.c` (the model for the new shim; do not change it).
 6. `docs/mutation-rows/` on `claude/epic-hopper-2jb32q` (copy `seed/` and `README.md` over the
    ones on `main`; you add to them).
 
 ## Environment
-- LazyFS needs FUSE. `scripts/lazyfs-gate.sh deps|build|mount` sets it up. In agent
-  sandboxes the spdlog tarball download can be refused by the proxy while `git clone` works:
-  the workaround is in root `CLAUDE.md` (the Spec v7 status entry).
-- **If you cannot run LazyFS, stop and report it.** Do not mark the LazyFS cells done on a
-  build that never mounted it. CI's FUSE job is evidence only for what its log shows ran.
-- `clear-cache` is **global to the mount**. So: at most one node's WAL directory is on the
-  mount in any run, the other nodes and **every ledger, status, control and proxy file** are
-  on the ordinary filesystem, and the LazyFS runs are serial.
+- LazyFS needs FUSE. Use `scripts/lazyfs-gate.sh deps|build|mount|unmount|env` as
+  subcommands (the script cannot be sourced). The spdlog workaround for agent sandboxes is in
+  root `CLAUDE.md` (the Spec v7 status entry).
+- **`LAZYFS_WORK` / `TMPDIR` must not contain the characters `-o`:** LazyFS then ignores its
+  `--config-path` and the mount dies with a `toml::parse` error. The script's default
+  location is fine; an agent scratch directory under a path like `…-open-wal…` is not.
+- **If you cannot run LazyFS, stop and report it.** CI's FUSE job is evidence only for what
+  its log shows ran.
+- `clear-cache` is **global to the mount**: at most one node's WAL directory is on the mount
+  in any run; every other node and **every ledger, status, control, marker and proxy file**
+  is on the ordinary filesystem; LazyFS runs are serial (`--test-threads=1`), one mount, a
+  subdirectory per cell.
+- **Precondition check, once per LazyFS run (N11):** on the mount, a write without
+  `fdatasync` is gone after `clear-cache` and a synced write survives; and the node directory
+  really is on the FUSE mount. Otherwise every LazyFS cell is HARNESS-ERROR.
+- **A power cut** is: SIGKILL the node, **reap it**, `lazyfs::clear-cache`, wait for the log
+  barrier. `clear-cache` reverts to the last synced state; **torn writes are not modelled**.
+
+## Harness changes needed first
+- **One new preload shim in the harness crate** (`tests/fault/` at the root is untouched).
+  It considers only fds whose `/proc/self/fd` link ends in `.wal` and keeps a per-path count.
+  Modes: `hold` (write a marker, block forever), `eio` (return `EIO` without syncing),
+  `delay:<ms>` (sleep, then sync). Targets: `nth:<n>` (global `.wal` count),
+  `rolled-data:<m>` (the second `fdatasync` on a `.wal` path whose first was seen by this
+  process: the first data sync into a freshly rolled segment), `create:<m>` (a path's first).
+  The marker is written by tmp + rename and reports the path, per-path count, global count
+  and target kind. A split batch issues **three** `.wal` syncs: segment 1 data, segment 2
+  creation, segment 2 data.
+- **Control file:** append-only lines consumed in order, each acknowledged in status.
+  Commands: `quiesce`, `reseed <replica> now`, `end_reseed <replica>`.
+- **Status lines added:** `committing first=<a> last=<b>` before `commit` (on request);
+  `durable=` on the `commit_err` line; `reseed id= s=` / `reseed_err …` / `end_reseed id=`.
+- **`repl_replica --installed <s>`**; a per-node WAL directory override and per-node
+  environment on spawn (the primary has both; replicas need them).
+- **Proxy marker lines written by the driver** (add each new kind to the validator's reader,
+  which rejects unknown kinds): `powercut recovered=<c>`, `poison_armed`,
+  `reseed_installed s=<s>`.
+- **Splits are computed, not hoped for:** the payload length is a pure function, so a cell
+  computes offline which batch splits and at which LSN, and asserts the recovered value
+  equals it. A batch that starts exactly at a roll (empty prefix) is INCONCLUSIVE for a
+  split cell.
 
 ## A. Power loss on the primary (the §15.5 headline)
-The primary's WAL directory is on the LazyFS mount. A **power cut** is: SIGKILL the primary,
-then `lazyfs::clear-cache` (wait for the log barrier), in that order. The replicas keep
-running: they are other machines.
+The primary's WAL directory is on the mount. Replicas keep running: they are other machines.
+After **every** death of the node on the mount, `clear-cache` runs before that node starts
+again, except in A4.
 
-- **A1, deterministic: a commit in flight.** A new `LD_PRELOAD` shim in the harness crate
-  (**hold-in-fdatasync**): on the n-th `fdatasync` of a file whose path ends in `.wal`, write
-  a marker file (path, count) and block forever. Run the primary under it with replicas
-  `Streaming`. When the marker appears the batch is written into LazyFS's cache and not
-  synced. Power-cut. Restart the primary without the shim; heal; quiesce; validate.
-  - The driver must know, from files, the first and last LSN of the batch that was being
-    committed (add a status line before `commit` for runs that ask for it).
-  - **Anti-vacuity:** the primary's recovered `durable_lsn` is below that batch's last LSN
-    (the cut really lost it) and at or above the previous `BATCH.last_lsn`; otherwise
-    INCONCLUSIVE. No proxy file shows an ACK at or above the batch's first LSN before the
-    restart.
-  - Choose `n` so the held call is a record commit, not a segment's creation sync, and say
-    how the cell proves which it was.
-- **A2, split batch in flight.** Small segments so one batch spans two; hold the second
-  segment's `fdatasync`. After the cut the first segment's records are durable and the
-  second's are gone. Same asserts; the recovered `durable_lsn` is strictly inside the batch.
-- **A3, random.** 30 seeded power cuts at random times under load with small segments (so
-  rolls, splits and checkpoints are in flight), each followed by a restart; one validation at
-  the end, plus rule 1 after every restart (`START.durable` ≥ the last `BATCH.last_lsn`: WAL
-  D1 under power loss).
-- **Validator.** Rule 2's incarnation rule already does not assume the unledgered tail
-  survived; check that it holds when an incarnation's unsynced records vanish and the next
-  incarnation writes the same LSNs with different bytes.
+- **A1, a commit in flight.** Shim `hold`, target `nth:<n>` chosen (from the computed layout,
+  on a fresh directory) to be a data sync before the first roll; the marker's per-path count
+  ≥ 2 proves it was not a creation sync. Replicas `Streaming`. Marker ⇒ power cut ⇒ restart
+  without the shim ⇒ heal, quiesce, validate.
+  Anti-vacuity: the primary's recovered `durable_lsn == first − 1` of the announced batch;
+  no proxy file shows a value ≥ `first` before the restart.
+- **A2, a split batch in flight.** Target `rolled-data`. Recovered `durable_lsn ==` the
+  computed split LSN, with `first ≤ d < last`. Also run target `create` once and report what
+  it recovers to (the same LSN; the new file is discarded by WAL §8.4).
+- **A3, random.** 30 seeded power cuts under load, batch interval 0, the shim in `delay`
+  mode so commits are slow enough to be hit, small segments. One validation at the end, after
+  one more `clear-cache` following the final stop; rule 1 after every restart. Count
+  **lossy** cuts (recovered `durable_lsn` < the last announced `last`) and cuts with a roll in
+  flight; fewer than 10 lossy cuts of 30 is INCONCLUSIVE.
+- **A4, process crash, restart, then power loss (needs kickoff K).** Hold as in A1; SIGKILL
+  only (no `clear-cache`); restart: `START.durable` now includes the batch; let replicas
+  receive it (an ACK ≥ `last` in a proxy file); power-cut the primary; restart; validate.
+  With K the recovered `durable_lsn` is still ≥ that batch's last LSN. A second variant
+  commits one more batch that rolls with an empty prefix before the cut.
 
 ## B. Power loss on a replica
-The replica's WAL directory is on the mount; the primary is not.
-- **B1, deterministic:** the hold-in-fdatasync shim on the replica. Marker, power-cut,
-  restart, heal, quiesce, validate. Anti-vacuity: the replica's recovered `durable_lsn` is
-  below the highest `RECORD` LSN the proxy forwarded before the cut. Rule 3 is the point: no
-  `HELLO.d`, ACK or heartbeat value above what survived.
-- **B2, random:** 30 seeded replica power cuts while streaming, 30 while catching up.
+The replica's WAL directory is on the mount; the primary's is not.
+- **The marker.** After each replica power cut and before its restart: drain that link's
+  proxy; the **driver** opens the replica directory, reads the recovered `durable_lsn` = `c`,
+  and appends `powercut recovered=<c>` to the proxy file. **Rule 3 becomes:** every `HELLO.d`,
+  ACK and heartbeat value before marker *i* is ≤ `recovered_i`; values after the last marker
+  are checked against the final recovered value. (Checked only against the final value, an
+  early ACK is hidden once the replica converges.)
+- **B1, deterministic.** Shim `hold` on the replica. Anti-vacuity: the marker fired on a data
+  sync, and the replica's status `last=` before the cut is above the recovered `durable_lsn`.
+  The receiver is single-threaded, so nothing can be acked while it is held. This is the
+  first deterministic "replica mid-commit" point; RM7a reached it only statistically.
+- **B2, random.** 30 seeded replica power cuts while streaming and 30 while catching up,
+  `delay` mode, with the same lossy-cut count and INCONCLUSIVE rule.
 
 ## C. A failed `fdatasync` on the primary (split-batch commit failure)
-The EIO shim returns a fake error and drops nothing, so by itself the "lost" segment survives
-in the page cache. To make it really lost, **combine it with LazyFS**:
-- **C1:** primary on the mount, small segments, EIO on the second segment's `fdatasync` of a
-  split batch. Expect: the primary exits with its "commit failed" code, having written no
-  `BATCH` line and called no `on_commit` for that batch. Then `clear-cache`. Restart without
-  the shim; quiesce; validate. Anti-vacuity: the shim reports it injected; the recovered
-  `durable_lsn` is the first segment's last LSN. No proxy file shows an ACK inside the batch
-  before the restart.
-- **C2 (per PR, no LazyFS):** the same without `clear-cache`. The records of the failed
-  segment survive and are served after the restart; the run must still PASS (they are durable
-  now). This is the cell that keeps running where FUSE is absent.
+- **C1 (LazyFS).** Shim `eio`, target `rolled-data` on a computed split. Expect: the primary
+  exits with its "commit failed" code; no `BATCH` line and no `on_commit` for that batch; the
+  status `commit_err durable=` equals the split LSN. `clear-cache`. Restart without the shim;
+  quiesce; validate. No proxy file shows a value inside the batch before the restart.
+- **C2 (per PR, no LazyFS).** The same without `clear-cache`, target `rolled-data`: the
+  records of the failed segment were written, survive in the page cache, are recovered and
+  served after the restart; the run must PASS. Run target `create` too: there the records
+  were never written.
 
 ## D. A poisoned replica
-EIO on a replica's `fdatasync` (no LazyFS needed). Expect: the replica sends `ERR(Poisoned)`
-and exits with its "poisoned" code; restarted without the shim it is served again and
-converges.
-- Rule 7 gains a third allowed replica error: exactly one `ERR(Poisoned)` in a session the
-  driver marked (a driver-written line in the proxy file, as for `corrupt` / `dup` / `drop`),
-  and nowhere else.
-- Rule 3 must hold: nothing acked above what the replica recovers.
-- One more cell with the replica on LazyFS and `clear-cache` after its exit.
+Shim `eio` on a replica (target `nth`). Expect: one `ERR(Poisoned)`, the replica exits with
+its "poisoned" code; restarted without the shim it is served again and converges.
+- The driver calls `expect_poison()` on the proxy **when it arms the shim**, while the
+  session is live; that logs `poison_armed`. **Rule 7:** exactly one replica → primary
+  `ERR(Poisoned)` after each `poison_armed` and before that replica's next session; none
+  anywhere else. If the proxy shows the primary closed that session before the error,
+  INCONCLUSIVE.
+- One more cell with the replica on LazyFS and a `clear-cache` after its exit, using the
+  `powercut recovered=` marker.
 
 ## E. A driven re-seed
-- **Control.** A new primary control command, `reseed <replica> now`: the primary takes
-  `s = wal.durable_lsn()`, calls `begin_reseed(&wal, id, s)`, and reports
-  `reseed id=<id> s=<s>` (or the error) in its status file. Also `end_reseed <replica>`.
-- **Flow (E1).** `max_lag: Some(m)`, the replica not pinned. Partition it until it is given
-  up and a checkpoint has passed it (status shows `oldest > acked + 1`); heal; it is answered
-  `RESEED_REQUIRED` and exits with its "told to re-seed" code; the driver sends `reseed`,
-  reads `s`, starts the replica with `--installed s` (there is no snapshot to copy: payloads
-  are derived); it says `HELLO{s}`, is served from `s + 1`, converges.
-- **Validator, for a replica the run says was re-seeded at `s`:**
-  - rule 6 expects, instead of "nothing": `RESEED_REQUIRED` only in sessions before the
-    re-seed, exactly one `.stale.` directory, and `base == s + 1`;
-  - rule 2 runs on the set-aside log too (dense, derived payloads) and on the new log from
-    `s + 1`;
-  - rule 3 checks each proxy value against the log that was current when it was sent;
-  - rule 5 as usual.
-- **E2, primary restart mid re-seed.** SIGKILL the primary after `begin_reseed` and before
-  the replica's `HELLO{s}`; restart it (the hold is gone, R7). The replica must still be
-  served at `HELLO{s}`: an unseen replica pins the bound at 0. Assert no second
+- **Validator, for a replica the run says was re-seeded at `s`** (`reseeded_at` in its
+  input; `base` is no longer a constant): the driver appends `reseed_installed s=<s>` to the
+  proxy file after the old process is reaped and the link drained, before the start with
+  `--installed`. Sessions before the marker belong to `<dir>.stale.0`, sessions after to
+  `<dir>`.
+  - Rule 6: `RESEED_REQUIRED` only before the marker; exactly one `.stale.` directory;
+    `base == s + 1`.
+  - Rule 2 on both logs.
+  - Rule 3: values before the marker ≤ the set-aside log's `durable_lsn`; after it ≤ the new
+    log's.
+  - A new rule-6 clause for a run that says a hold was in force at the end:
+    the primary's `oldest_lsn ≤ s + 1`.
+- **E1, the flow.** `max_lag: Some(m)`, the replica not pinned. Partition it until status
+  shows `oldest > acked + 1`; heal; it is answered `RESEED_REQUIRED` and exits with its
+  "told to re-seed" code. `reseed`; read `s`. **Before starting it again, wait until at least
+  two checkpoints have run since and another replica's proxy shows an ACK ≥ `s` plus two
+  segments** (else INCONCLUSIVE): that is what makes the hold matter. Start with
+  `--installed s`; `HELLO{s}`; served; converges.
+- **E2, primary restart mid re-seed.** SIGKILL the primary after the status line
+  `reseed id= s=` and before the replica's `HELLO{s}`; restart it (the hold is gone, R7).
+  The replica must still be served: an unseen replica pins the bound at 0. No second
   `RESEED_REQUIRED`.
-- **E3, replica killed during its re-seed start.** 20 seeded SIGKILLs of the replica between
-  its start with `--installed s` and its first ACK, each followed by a start with the same
-  `--installed s`. Converges; exactly one `.stale.` directory at the end (the stateless rule
-  of §10.1).
-- **E4, re-seed while the old incarnation is still connected.** Send `reseed` for a replica
-  that is `Streaming` (never stranded), then restart it with `--installed s`. The hold must
-  be released only by the `HELLO{s}` join (RM4's `d == s` rule; a survivor of the RM6 model).
-  Assert from the status file that `retention_floor` / the bound stays at `s` until then, and
-  recovers after.
+- **E3, crash states of the replica's re-seed start.** Constructed, not only random: before a
+  start with `--installed s`, the driver itself renames the directory to `.stale.0` and
+  leaves the WAL directory (a) missing, (b) holding only `LOCK`, (c) holding a zero-length
+  `.wal`. Each must converge with exactly one `.stale.` directory. Plus 20 seeded SIGKILLs
+  between the start and the first ACK, reporting which state each kill left.
+- **E4a, the hold survives joins of the old incarnation.** Replica `Streaming`; `reseed`;
+  keep the workload and checkpoints running; cut its link at least once so it re-joins with
+  `HELLO.d ≠ s` (seen in the proxy file). Wait until every replica's proxy shows an ACK ≥ `s`
+  plus two segments and two checkpoints have run (else INCONCLUSIVE). Stop and validate with
+  "hold in force": `oldest_lsn ≤ s + 1`. In a continuation run: `end_reseed`, then status
+  shows `oldest > s + 1` (phase evidence only).
+- **E4b, release by `HELLO{s}`.** SIGTERM the replica and read its recovered `durable_lsn`
+  `d`; wait for the primary's durable > `d`; `reseed` (so `d < s`); start with
+  `--installed s` (set-aside); `HELLO{s}`; then status shows `oldest > s + 1`.
 
 ## Negative controls (each must FAIL; the table, with messages, goes in the PR)
 | # | Mis-build | Cell | Must fail |
 |---|---|---|---|
-| N6 | `repl_primary --inject-release-on-capture` | A1 | rule 2: a replica is durable above the primary's recovered `durable_lsn` |
-| N7 | feature `inject_ack_before_commit` (its own build, as N2) | B1 | rule 3 |
-| N8 | `repl_primary --inject-on-commit-after-failed-commit`: on a commit error, call `on_commit(wal.last_lsn())` before exiting | C1 | rule 2 (and an ACK inside the batch before the restart) |
-| N9 | `repl_primary --inject-no-reseed-hold`: `reseed` reports `s` without calling `begin_reseed` | E1, with the replica's start delayed until status shows `oldest > s + 1` (else INCONCLUSIVE) | rule 6: `RESEED_REQUIRED` after the re-seed |
-| N10 | validator sanity, hand-made: a set-aside log with a flipped byte; a proxy value above the set-aside log's durable LSN in a pre-re-seed session; `base != s + 1` | `repl_validate` tests | rules 2, 3, 6 |
-| N11 | LazyFS itself: a cell that writes without `fdatasync`, cuts, and reads back | the driver | the write is gone; if it is not, every LazyFS cell is HARNESS-ERROR |
+| N6 | `repl_primary --inject-release-on-capture` | A1; cut only after a proxy value ≥ `first` (deadline ⇒ INCONCLUSIVE); **validate without restarting the primary** | rule 2: `durable_r >` the primary's recovered `durable_lsn` |
+| N7 | feature `inject_ack_before_commit` (its own build, as N2) | B1 | rule 3, on the `powercut recovered=` marker |
+| N8 | `repl_primary --inject-on-commit-after-failed-commit`: on a commit error call `on_commit(wal.last_lsn())`, then stop at a new hold point `after_failed_commit` | C1; wait for the replica's ACK inside the batch; power cut; validate without a restart | rule 2 |
+| N9 | `repl_primary --inject-no-reseed-hold`: `reseed` reports `s` without calling `begin_reseed` | E1 (its wait is the same) | rule 6: `RESEED_REQUIRED` after the marker |
+| N10 | validator sanity, hand-made: a set-aside log with a flipped byte; a pre-marker proxy value above the set-aside log's durable LSN; `base != s + 1`; a pre-`powercut` value above `recovered` | `repl_validate` tests | rules 2, 3, 6, 3 |
 
 Library mutation rows to show as well (apply, run the named cell, revert; add them to
-`docs/mutation-rows/seed/`): hold released on any Serve (E4); `open_seeded` keeps a stale log
-(E1); receiver does not exit on `RESEED_REQUIRED` (E1); receiver sends no `ERR(Poisoned)` (D).
+`docs/mutation-rows/seed/`): hold released on any Serve (E4a); `open_seeded` keeps a stale
+log (E1); the receiver sends no `ERR(Poisoned)` (D); the receiver answers a
+`RESEED_REQUIRED` frame with a protocol error and re-joins (E1: more than one
+`RESEED_REQUIRED` before the marker, judged at the phase deadline as FAIL); **the WAL fix of
+kickoff K reverted** (A4).
 
-**Not claimed, to be stated in the spec:** a catch-up ceiling above `released` on a poisoned
-primary (the writer never polls again in these binaries; RM3's T8b covers it in-process).
+**Not claimed; list these in §15.5:** torn writes; a failed directory fsync (a raw syscall the
+shim cannot see); rename / set-aside durability under power loss (LazyFS does not model
+metadata); both nodes losing power together; a failed `write` as the cause of poison; a power
+cut during a re-seed; a catch-up ceiling above `released` on a poisoned primary (RM3's T8b
+covers it in-process).
 
 ## Where it runs
-- **Per PR, hosted runner, no FUSE** (the existing harness job): C2, D, E1–E4, N9, N10.
-- **The FUSE job** (`lazyfs.yml`, blocking): A1–A3, B1–B2, C1, D on LazyFS, N6, N7, N8, N11,
-  through a script `scripts/replica/harness-lazyfs.sh` that reuses `lazyfs-gate.sh` for
-  build / mount / unmount. A LazyFS test run without the mount environment must print
-  "NOT EXERCISED" and the script must fail, never pass.
-- Shims are compiled by the tests or the script with `cc`; no `cc` is HARNESS-ERROR.
+- **Per PR, hosted runner, no FUSE** (the existing harness job): C2, D, E1–E4b, N9, N10.
+- **The FUSE job** (`lazyfs.yml`, blocking): A1–A4, B1–B2, C1, D on LazyFS, N6, N7, N8, the
+  precondition check, through `scripts/replica/harness-lazyfs.sh`, which calls
+  `scripts/lazyfs-gate.sh build|mount|unmount` and `eval "$(scripts/lazyfs-gate.sh env)"`.
+  Add `crates/open-wal-replica/**`, `crates/open-wal-replica-harness/**` and
+  `scripts/replica/**` to that workflow's `paths`, and raise its timeout to 40 minutes.
+  A LazyFS test run without the mount environment prints "NOT EXERCISED" and the script
+  fails; it never passes.
+- Shims are compiled with `cc` by the tests or the script; no `cc` is HARNESS-ERROR.
 
 ## Guardrails
-- Root `src/` and `crates/open-wal-replica/src/` untouched (the N2 feature already exists).
+- Root `src/` and `crates/open-wal-replica/src/` untouched.
 - Existing tests untouched; RM7a's cells and rules keep passing unchanged except where this
   kickoff extends a rule.
-- No sleeps as synchronization; a missed deadline is INCONCLUSIVE; a real bug is FAIL (the
-  triage rule of RM7a).
+- No sleeps as synchronization; a missed deadline is INCONCLUSIVE; a real bug is FAIL.
 - A flaky cell is a harness bug: run each new test file 10 times (LazyFS files 5 times)
   before pushing; report every non-PASS.
 
 ## Docs
-- Spec §15.5 (what is now covered, cell by cell, and what is still not claimed), §15.8.1
-  (the hold shim, the `reseed` control, the re-seed-aware rules, where each cell runs), §14
-  (RM7b, kickoff J).
+- Spec §15.5 (what is now covered, cell by cell; the "not claimed" list), §15.8.1 (the shim,
+  the control lines, the marker lines, the re-seed-aware and power-cut-aware rules, where each
+  cell runs), §14 (RM7b, kickoff J).
 - `crates/open-wal-replica/CLAUDE.md` status entry; the harness `README.md`.
 
 ## Before pushing, run
@@ -165,7 +217,7 @@ all three crates; MSRV check for the harness; `shellcheck` on new scripts; `acti
 changed workflows if available, else say so.
 
 ## Definition of done
-A–E green with every anti-vacuity condition observed; N6–N11 and the four mutation rows
+A–E green with every anti-vacuity condition observed; N6–N10 and the five mutation rows
 shown; spec and status updated. Open a PR against `main` titled "open-wal-replica RM7b: power
 loss, failed commits, replica poison, driven re-seed (§15.5)". Report CI only after observing
 it, including the FUSE job's log lines that show the LazyFS cells ran. The designer reviews
