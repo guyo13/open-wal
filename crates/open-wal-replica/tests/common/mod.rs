@@ -445,11 +445,6 @@ impl Proxy {
                 };
                 let _ = p.set_nodelay(true);
                 let _ = r.set_nodelay(true);
-                let session = {
-                    let mut s = inn.sessions.lock().unwrap();
-                    s.push(SessionLog::default());
-                    s.len() - 1
-                };
                 inn.conns
                     .lock()
                     .unwrap()
@@ -464,6 +459,16 @@ impl Proxy {
                     let _ = r.shutdown(Shutdown::Both);
                     continue;
                 }
+                // RM6: the session is logged only now, after the second
+                // check. Logged earlier, a connection accepted just before a
+                // `refuse()` could be counted by `session_count()` while the
+                // proxy "refused" and still go live after `accept_again()` —
+                // a session older than a count read under `refuse()`.
+                let session = {
+                    let mut s = inn.sessions.lock().unwrap();
+                    s.push(SessionLog::default());
+                    s.len() - 1
+                };
                 let (p2, r2) = (p.try_clone().unwrap(), r.try_clone().unwrap());
                 let (a, b) = (Arc::clone(&inn), Arc::clone(&inn));
                 std::thread::spawn(move || pump(&a, session, p, r, true));

@@ -116,6 +116,9 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-02): #65 (replica RM6) MERGED to `main` as `898809d` (squash), on the owner's instruction.**
+  - **Owner request: keep the mutation cases for the future mutation-testing harness (issue #58).** The reviewer's patches are now checked in under `docs/mutation-rows/` (raw scripts for #56, #59, #63, #65 and the RM6 independent review; an index of rows whose patches were not kept; the mutations known to survive the RM6 model). From RM7 on, every review adds its patches there.
+  - **Next:** RM7, the §15.8 multi-process harness and fault injection (§15.5).
 - **LATEST (2026-12-01, RM6 review round 2): #65 (replica RM6) APPROVED at `6e09496` — ready for the owner to merge.**
   - **Verified by execution:** replica 168 passed ×3, root 202, clippy, fmt; 2,000 random scripts clean (92 s); the model binary 20/20 and 20/20 pinned; CI 14/14; no `src/` change.
   - **Seven reviewer mutations** (separate worktree, whole model binary each) all fail a directed script and the random test: `acked + 1`, margin ignored, hold term `s + 1`, `needs_reseed` never set, `run` not returning on `RESEED_REQUIRED`, hold never released, bound capped at `durable`. In round 1 five of them passed everything.
