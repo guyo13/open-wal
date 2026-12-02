@@ -116,6 +116,18 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-02, RM7a review round 1): #66 (replica RM7a, multi-process harness) reviewed at `7dc20e8` — needs work, harness only; no defect found in the library.**
+  - **Verified:** root and replica tests unchanged; the only library change is the six-line feature-gated N2 block. Harness suite ×3 (28 passed, 1 ignored), the N2 build, bounce matrix 11 runs incl. 3 under `taskset -c 0,1` (27/27 each), replica 168, root 202, clippy, fmt, CI 20/20. The agent's ten deviations are accepted. N1–N5 were not re-derived by the reviewer in this round.
+  - **Independent review** (13 own mutations, repeat runs): no blocker, no non-PASS on the unmodified build.
+  - **Required 1–6:**
+    1. Pause cells assume the pause had an effect: with SIGSTOP a no-op, 6 of 9 still PASS ⇒ assert the session ended and restarted, from the proxy file.
+    2. Neither the receiver's `idle_timeout` nor the shipper's ACK timeout is tested (both can be disabled and every pause cell passes) ⇒ a proxy blackhole fault and two cells.
+    3. A heartbeat answered with `last_lsn` passes ⇒ a cell with a long batch window and a quiet primary.
+    4. Receiver contiguity (R3) removed passes ⇒ proxy duplicate / drop of a `RECORD`.
+    5. A stranded replica is reported INCONCLUSIVE, not FAIL ⇒ validate on a phase deadline.
+    6. The validator can read a proxy file still being written ⇒ drain first.
+  - Reviewer mutation patches saved as `docs/mutation-rows/seed/rm7a_independent_review.py`.
+  - The agent (`session_0179ehu8xup8ivtjsYjR1YqE`) has the follow-up.
 - **LATEST (2026-12-02): #65 (replica RM6) MERGED to `main` as `898809d` (squash), on the owner's instruction.**
   - **Owner request: keep the mutation cases for the future mutation-testing harness (issue #58).** The reviewer's patches are now checked in under `docs/mutation-rows/` (raw scripts for #56, #59, #63, #65 and the RM6 independent review; an index of rows whose patches were not kept; the mutations known to survive the RM6 model). From RM7 on, every review adds its patches there.
   - **RM7 split, RM7a DISPATCHED** (`docs/kickoff_i_replica_rm7a.md`): RM7a = the multi-process harness (new unpublished crate `crates/open-wal-replica-harness`), bounce matrix, SIGKILL matrices, wire corruption, partitions, five negative controls. RM7b (later) = the same harness on LazyFS and under the EIO shim, replica poison, a driven re-seed.

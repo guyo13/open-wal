@@ -19,6 +19,7 @@ expected message`) is the first job of issue #58.
 | `seed/m65.py` | #65, replica RM6, round 1 | `8f0bd39` | 6: release on capture, R6 both ways, kept stale log, hold and ack ignored by the bound |
 | `seed/m65b.py` | #65, round 2 | `6e09496` | 7: `acked + 1`, margin ignored, hold `s + 1`, `needs_reseed` never set, `run` ignores `RESEED_REQUIRED`, hold never released, bound capped at `durable` |
 | `seed/rm6_independent_review*.py` | #65, independent reviewer | `8f0bd39` | 26 across `shipper.rs`, `receiver.rs`, `wire.rs` (the `_strict` copy also carries the harness assert that was then adopted) |
+| `seed/rm7a_independent_review.py` | #66, replica RM7a, independent reviewer | `7dc20e8` | 13 against the multi-process harness; survivors at that head: heartbeat carries `last_lsn`, receiver contiguity removed, `acked + 1`, receiver `idle_timeout` off, shipper ACK timeout × 1000 |
 
 ## Rows whose patches were not kept (the tables are the record)
 - **#62, WAL §8.4.1 parent-directory fsync:** 7 rows; table in root `CLAUDE.md` (kickoff F entry) and the PR.
