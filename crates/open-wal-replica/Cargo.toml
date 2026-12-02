@@ -27,6 +27,16 @@ crc32c = "0.6"
 # `--cfg loom`, and the library is compiled as a regular (non-test) dependency of
 # `tests/loom_ring.rs`, where dev-dependencies are not visible to it. The cfg is
 # never set in a normal build, so this adds nothing to ordinary dependents.
+[features]
+# Test-only NEGATIVE CONTROL N2 for the multi-process harness (kickoff I, RM7a;
+# modelled on the WAL's `inject_no_dir_fsync`): build the receiver to send
+# `ACK{last_lsn}` right after each `append`, BEFORE `commit` — an R4 violation.
+# The harness's validator (rule 3) must FAIL such a build
+# (`cargo test -p open-wal-replica-harness --features inject_ack_before_commit
+# --test n2`). Off by default and compiled out otherwise. NEVER enable in a real
+# build.
+inject_ack_before_commit = []
+
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
 

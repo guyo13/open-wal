@@ -275,7 +275,8 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM4** | re-seed (§10): `Receiver::open_seeded` (stale-log set-aside + `options().seed(..)` cold start) and the primary's re-seed hold (`begin_reseed` / `end_reseed` / `replica_needs_reseed` / `retention_floor`) | §15.3 re-seed, kickoff E E1–E10 + all mutation rows |
 | **RM5** | checkpoint bound (§11): `RetentionPolicy` / `CheckpointBound` / `Shipper::checkpoint_bound` / `replica_seen`; promotion and former-primary rejection proven by scenario tests (§12); the operator runbook (`book/src/replication.md`) | §15.3 archive / promotion / former-primary, kickoff G G1–G6 + all mutation rows |
 | **RM6** | model/oracle harness: `tests/model/mod.rs` (proptest-free executor, reused by RM8's fuzz target) + `tests/model_oracle.rs` | §15.4, kickoff H directed scripts + corpus test + all mutation rows |
-| **RM7** | fault injection: LazyFS replica-never-ahead headline + negative control, split-batch, SIGKILL matrices, wire corruption, partition | §15.5 |
+| **RM7a** | the §15.8 multi-process harness (`crates/open-wal-replica-harness`: `repl_primary` / `repl_replica` / `repl_validate`, fault proxy, driver, validator) and the process-level faults: bounce matrix, SIGKILL matrices, wire corruption, partition, mid-frame cut, archive under a lag policy | §15.5 (process part), §15.8, kickoff I runs A–E + negative controls N1–N5 |
+| **RM7b** | the same harness on LazyFS (replica-never-ahead power-loss headline + negative control), under the EIO shim (split-batch commit failure, replica poison), and a driven re-seed | §15.5 (rest) |
 | **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
 
 ### The RM2 gate (do not skip)
@@ -308,8 +309,15 @@ durability half of R1 is proven by the RM7 LazyFS headline (§15.7.6) — never 
   `e9_target_*` tests of `tests/reseed.rs` and checks the order of `open_seeded`'s directory
   syscalls (needs `strace` + `python3`; exits 77 — not a pass — without strace). CI: the
   `replica — §10.1 directory ops (strace, E9)` job in `ci.yml`, per-PR, blocking.
-- Fault injection (RM7) needs the same LazyFS/FUSE Linux environment as the WAL's §14.4. If
-  unavailable, say so and leave the gate open — never fake or skip it.
+- **RM7a extra:** the multi-process harness is its own crate, `crates/open-wal-replica-harness`
+  (see its `README.md`): `cargo test -p open-wal-replica-harness`, plus the N2 build
+  `cargo test -p open-wal-replica-harness --features inject_ack_before_commit --test n2`. The
+  `inject_ack_before_commit` feature of **this** crate exists only for that control (a receiver
+  that ACKs right after `append`): off by default, compiled out otherwise, **never enable it in
+  a real build**. CI: `replica — multi-process harness (§15.8, RM7a)` (per-PR, blocking) and the
+  scheduled `replica-harness.yml`.
+- Fault injection on a filesystem (RM7b) needs the same LazyFS/FUSE Linux environment as the
+  WAL's §14.4. If unavailable, say so and leave the gate open — never fake or skip it.
 
 ---
 
@@ -1100,8 +1108,153 @@ underspecified, flag it and propose a fix — do not silently diverge.
   | req. | `up_to` starts from `wal.durable_lsn()` instead of the argument | `d19` | FAIL 3/3: `checkpoint_bound returned … up_to: Lsn(40) … above the snapshot LSN 10 (durable 40)` |
   The 17 first-push rows were re-run on the revised harness: all still fail on the same checks
   (row 12 still passes, as intended).
-- **Current milestone:** RM6 — implemented, PR open, review round 1 addressed, **awaiting
-  designer re-review + owner merge**. RM7 is NOT started.
+- **RM7a — LANDED on a PR branch (2026-12-02; kickoff `docs/kickoff_i_replica_rm7a.md`, contract
+  spec §15.5 and §15.8 / §15.8.1). Awaiting designer review + owner merge; RM7b not started.**
+  Root `src/` untouched. The only change under this crate's `src/` is the N2 gate: the
+  off-by-default `inject_ack_before_commit` feature (`Cargo.toml`) and one `#[cfg(feature)]`
+  block in `receiver.rs` (after `append`, send `ACK{got}`). No existing test edited.
+  - **New crate `crates/open-wal-replica-harness`** (`publish = false`, workspace member, not a
+    default member; deps `open-wal`, `open-wal-replica`, `libc`):
+    - `repl_primary`: per batch `append` + `capture`, `commit`, ledger `BATCH` (fdatasynced),
+      `on_commit`, `poll`; `START` before the first append; status file; quiesce via a control
+      file; `--die-at` / `--hold-at` at `after_append`, `after_commit_before_ledger`,
+      `after_ledger_before_on_commit`, `after_on_commit`, `at_cutover`;
+      `--inject-release-on-capture` (N1); distinct exit codes.
+    - `repl_replica`: `Receiver::open_seeded(dir, cfg, None, …)`, its own accept loop over
+      `serve_connection` (same fatal results as `run`), port 0 on every start, SIGTERM watcher
+      (read-side shutdown of the live stream, then a self-connect), `--die-at on_durable:<n>` in
+      its own test-only observer.
+    - `proxy`: frame-by-frame forwarder, one per link; its file is the ACK ledger; wire checks
+      (`SERVING.from == HELLO.d + 1`, dense `RECORD`s); partition / heal / delay / throttle /
+      mid-frame cut / payload corruption / set upstream.
+    - `driver`: children's output to files, SIGKILL-and-reap on drop, parent-death signal set
+      by the child; every wait is on a file or a process with a deadline; phases observed from
+      the status file; `Stop::Inconclusive` / `Stop::Harness`; an evidence JSON per run.
+    - `validate` + `repl_validate`: rules 1–7 (spec §15.8.1), PASS 0 / FAIL 1 / INCONCLUSIVE 2
+      / HARNESS-ERROR 4.
+  - **Runs (all green here):** A bounce matrix, 27 cells, every phase observed, **48.4–49.0 s
+    per pass** on this 4-CPU sandbox; B: 10 `--die-at` runs (5 points × counts 2 and 45), 30
+    random primary SIGKILLs while streaming, 30 aimed at a checkpoint (2 KiB segments,
+    checkpoint every 40 commits; coverage note: 8, 8, 9 and 11 of 30 kills in four runs landed
+    inside or right after a checkpoint), `on_durable:1` and `:80`, 30 random replica SIGKILLs while streaming, 30
+    with the replica `CatchingUp` in the last status line before the kill; C wire corruption; D
+    partition (6 refused reconnects, longer than the backoff cap), mid-frame cut on both links,
+    slow link; E pinned archive under `max_lag: Some(200)`; F one 40 s randomized schedule (90
+    faults) — F is `#[ignore]`d and runs in the scheduled `replica-harness.yml`.
+  - **Stability:** the bounce matrix (with N5) run **10 times, and 5 times under
+    `taskset -c 0,1`: 15 of 15 runs, 27 of 27 cells PASS each time; no non-PASS verdict.**
+  - **Negative controls (each run, with the message observed):**
+  | # | Mis-build | Run | Result |
+  |---|---|---|---|
+  | N1 | `repl_primary --inject-release-on-capture` | held at `after_append:60` (LSN 480), replicas Streaming, ACK 480 seen on the wire, primary SIGKILLed, validated without a restart | FAIL rule 2: `replica r0: durable_r 480 > the primary's durable_lsn 472 (R1)` (same for `a1`). Correct build, same cell: no ACK ≥ 480 for the whole 2 s wait, then PASS |
+  | N2 | feature `inject_ack_before_commit` | one replica, `batch_records` 1 000 000, `batch_interval` 250 ms, 30 seeded SIGKILLs while streaming | **29 of 30** FAIL rule 3 in the final gate run (kill delay up to 400 ms; the 30th kill left no ACK above durable and PASSed), 30 of 30 in an earlier run with delays up to 100 ms; e.g. `replica r0: ACK (session 0) = 1 > its recovered durable_lsn 0 (R4)`. Required: ≥ 25. Normal build, same scenario ×5: PASS |
+  | N3 | run E with the archive not in `pinned` | checkpoints 21 → 23 while the archive was partitioned and 1 544 behind; `oldest_lsn 1655 > acked[archive] + 1 = 297` before the heal | FAIL rules 4 and 6: `archive a1: was answered RESEED_REQUIRED 1 time(s)`, `replica a1: RESEED_REQUIRED in its proxy file (1 time(s))` |
+  | N4 | hand-made directories | a replica one record ahead; one flipped byte; a deleted middle segment; an ACK one above durable; a ledger hole | FAIL rules 2, 2, 2, 3, 1: `durable_r 121 > the primary's durable_lsn 120`; `record 50 differs from the primary's record`; `recovery failed`; `ACK (session 0) = 97 > its recovered durable_lsn 96`; `batches are not dense: BATCH starts at 49, expected 41`. `repl_validate` exits 1 for each, 0 for the correct directories, 4 for a missing input |
+  | N5 | a catch-up cell with a 65 536-slot ring, no primary restart | the driver | INCONCLUSIVE: `mid_catch_up: the replica went straight to Streaming (the ring held its backlog)`; the validator did not run |
+  - **Source mutations run against the harness** (`docs/mutation-rows/seed/m_rm7a.py`; each
+    applied, run, reverted; `git status` clean after):
+  | Mutation | Test | Result |
+  |---|---|---|
+  | `Shipper::capture` also releases | `n1_the_correct_build_ships_nothing_before_commit` | FAIL rule 2: `durable_r 480 > the primary's durable_lsn 472 (R1)` |
+  | the decoder skips the `RECORD` CRC | `c_wire_corruption_…` | FAIL rule 2: `replica r0: record 309 is not the payload of (seed, incarnation 1, lsn) (R9)` (this row survived RM6) |
+  | `pinned` not exempt from `max_lag` | `e_a_pinned_archive_…` | FAIL rules 4 and 6 (`RESEED_REQUIRED`) |
+  - **Where the harness differs from the kickoff's wording (flagged in the PR):**
+    1. `mid_catch_up`'s "no `Streaming` before the first `Connecting`" also accepts `Joining`
+       as the end of the session: the reconnect (10 ms backoff) can be faster than one status
+       sample, so `Connecting` is never written. Without this, primary-pause × catch-up was
+       INCONCLUSIVE on a correct run.
+    2. The validator has a **rule 7** for the proxy's wire checks and for replica `ERR`s (the
+       kickoff lists those checks under the proxy, without a rule number).
+    3. Rule 1 also requires each `START.durable` to be at or above every earlier ledgered LSN
+       (D1 at every restart, not only at the end) and checks the primary's own records against
+       the derived payloads.
+    4. N3 is validated as a non-quiesced run, so that it fails on exactly rules 4 and 6 (a
+       stranded archive cannot converge; rule 5 would fail too).
+    5. `at_cutover` is "`CatchingUp → Streaming` between two consecutive status samples" (one
+       sample per `poll`): the status a network thread publishes after an `Attached` answer
+       is not yet visible when that same `poll` returns.
+    6. Random kills are validated **once, at the end of the run**, not per kill: the ledger
+       and proxy files carry every incarnation and session, and a replica never truncates.
+       N2 is the exception (30 separate runs, so the count is per kill).
+    7. "Mid checkpoint" kills are aimed (one checkpoint period after the last one observed,
+       ± a seeded few ms). Whether a kill landed between two unlinks cannot be observed from
+       outside; the run reports how many recovered with `oldest_lsn` above the last value the
+       dead incarnation reported.
+    8. Each bounce cell also waits for 400 durable records before the phase and for progress
+       after the restart (durable + 400, every replica's `acked` risen), so a cell is not a
+       100 ms run.
+    9. The N2 normal-build test (`n2_control`) runs the N2 scenario 5 times and requires PASS;
+       its "feature is off" assertion is a compile-time `const` assert.
+  - **Gates run here (final head):** `cargo test -p open-wal-replica-harness` ×3 (28 passed, 1
+    ignored = run F, each time); the N2 invocation; `cargo test -p open-wal-replica` (168 passed, 4 ignored) and
+    root `cargo test` (202 passed); clippy `-D warnings` for all three crates (and the N2 feature
+    build, and `--cfg loom`); fmt; MSRV 1.85 `check --all-targets --locked` for the harness
+    and this crate; loom 12/12; `actionlint` on `ci.yml` and `replica-harness.yml` (clean);
+    `git diff origin/main -- src tests benches fuzz` empty. **`replica-harness.yml` itself has
+    not been executed** (scheduled / dispatch only); its test was run by hand for 40 s.
+  - **Not covered (RM7b):** power loss (the page cache survives every fault here), the EIO
+    split-batch failure, replica poison, a driven re-seed.
+- **RM7a review round 1 (2026-12-02, designer review of #66 at `7dc20e8`: needs work, harness
+  only; no defect found in the library; the nine deviations above accepted).** Still no `src/`
+  change beyond the N2 gate. All six required items and the requested ones landed on the same
+  branch:
+  1. **Pause cells show the pause did something**: `Cluster::pause` ends with `confirm_pause`
+     — from the proxy file, a session open at the SIGSTOP ended after it, and the replica said
+     HELLO in a later session; otherwise INCONCLUSIVE. (First attempt, "a `session` line after
+     the SIGCONT", was wrong: the proxy accepts the primary's reconnect into a stopped
+     replica's backlog during the pause. Six replica / archive pause cells were INCONCLUSIVE
+     on a correct build until the check became the later session's HELLO.)
+  2. **Both timeouts, isolated**: the proxy has a **blackhole** fault (frames read, the
+     replica's still logged, nothing forwarded, nothing closed; with primary → replica
+     blackholed the primary's close is not passed on) and logs `close s= side= t=`. Cells
+     `t_the_receiver_drops_a_silent_primary_within_idle_timeout` (measured: closed 1007 ms
+     into the silence, timeout 1000 ms) and
+     `t_the_shipper_drops_a_silent_replica_within_its_ack_timeout` (520 ms, timeout 500 ms),
+     each judged while the blackhole is still on. Not closed ⇒ FAIL (`Stop::Fail`, new);
+     closed before 0.8 × timeout ⇒ INCONCLUSIVE.
+  3. **R4 on heartbeat values**: `r4_heartbeats_answered_with_uncommitted_records_carry_durable`
+     — one replica, `batch_interval` 1.5 s, primary quiesced after the replica's first ACK,
+     three heartbeats answered, replica SIGKILLed inside the batch window, validated
+     unquiesced; anti-vacuity from the proxy file (no value ≥ the quiesced LSN in the window).
+  4. **R3**: the proxy can forward one `RECORD` twice or drop one; cells
+     `r3_a_duplicated_record_is_refused`, `r3_a_dropped_record_is_refused`. Rule 7 now
+     requires exactly one `ERR(Contiguity)` in such a session (and exactly one `ERR(WireCrc)`
+     in a corrupted one), and no replica `ERR` elsewhere.
+  5. **A real bug is FAIL, not INCONCLUSIVE**: whenever a step ends INCONCLUSIVE, `run`
+     kills the nodes and runs the validator unquiesced (`Cluster::triage`); a FAIL replaces
+     the verdict. N5 still ends INCONCLUSIVE (its triage validation passes).
+  6. **The proxies drain before validation** (`FaultProxy::drain`: every session's pumps
+     finished and logged; a pump still blocked after 5 s is cut and the run notes it).
+  - **Requested, done:** rule 7's exact-one check lives in the validator; rule 6 gained the
+    retention clause for `max_lag: None` runs (primary's final `oldest_lsn` ≤ the highest
+    value in each replica's proxy file + 1; `repl_validate --max-lag-none`); spec §15.8.1
+    says rule 4's `oldest_lsn` clause cannot fail in RM7a and has a "not claimed" list; new
+    rows in `docs/mutation-rows/seed/m_rm7a.py`. The randomized schedule also draws
+    duplicate / drop / blackhole.
+  - **Mutation rows (each applied, run, reverted; `git status` clean after):**
+  | Mutation | Test | Result |
+  |---|---|---|
+  | (harness) SIGSTOP is a no-op | the 9 pause cells | all 9 **INCONCLUSIVE**: `link r0: the paused node's session to end after the stop: not observed within 5s` |
+  | receiver `idle_timeout` not applied while idle | `t_the_receiver_drops_…` | FAIL: `receiver idle_timeout: the replica did not close session 0 within 4s of silence (timeout 1000 ms)` |
+  | shipper ACK timeout × 1000 | `t_the_shipper_drops_…` | FAIL: `shipper ACK timeout: the primary did not close session 0 within 2.5s of silence (timeout 500 ms)` |
+  | heartbeat answered with `last_lsn` | `r4_heartbeats_…` | FAIL rule 3: `replica r0: replica heartbeat (session 0) = 1256 > its recovered durable_lsn 1209 (R4)` |
+  | both receiver `Contiguity` checks removed | `r3_…` (both) | FAIL rules 2 and 7: `record 305 is not the payload of (seed, incarnation 1, lsn) (R9)`, `8 records differ in all` (duplicate) / `3935 records differ in all` (drop) |
+  | `checkpoint_bound` ignores `acked` | the 3 SIGKILL catch-up cells | FAIL rules 4 and 6 (was INCONCLUSIVE): `RESEED_REQUIRED in its proxy file`, `the primary's oldest_lsn is 4881, past the highest LSN this replica ever reported (416) + 1, with max_lag: None`; reason `(after an inconclusive step: CatchingUp after the heal: not observed within 5s)` |
+  | decoder skips the `RECORD` CRC (re-run) | `c_wire_corruption_…` | FAIL rules 2 and 7 (`… answered 0 ERR(WireCrc), expected exactly 1`) |
+  | shipper records `acked + 1` | the 9 streaming cells | **PASSES 9 of 9 — not claimed** (segment granularity; spec §15.8.1 "not claimed"; the RM6 model's `d11` pins it) |
+  - **Finding (spec §15.8.1 integrator note):** the shipper ends a session when the replica
+    sends nothing for `max(3 × heartbeat, io_timeout)`, and a busy primary sends no heartbeat
+    for the replica to answer. A receiver `batch_interval` at or above that timeout churns
+    sessions under load (each ends with a commit and an ACK; nothing is lost). The heartbeat
+    cell first showed it (ACKs every ~0.5 s with a 1.5 s `batch_interval`); the cell now runs
+    with `io_timeout` 4 s.
+  - **Gates after the round:** bounce matrix 10 runs + 5 under `taskset -c 0,1`: 15 of 15,
+    27/27 PASS (48.7–49.9 s); `--test link` 10 runs + 5 pinned: 15 of 15, 9/9; harness suite
+    ×3 (33 passed, 1 ignored); N2 30 of 30; replica 168; root 202; clippy (all three crates,
+    N2 build, `--cfg loom`); fmt; MSRV 1.85 (harness, replica); loom 12/12; root `src tests
+    benches fuzz` diff empty.
+- **Current milestone:** RM7a — implemented, PR open, review round 1 addressed, **awaiting
+  designer re-review + owner merge**. RM7b is NOT started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.

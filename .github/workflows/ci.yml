@@ -250,6 +250,56 @@ jobs:
       - name: check
         run: cargo check -p open-wal-replica --all-targets --locked
 
+  replica-harness:
+    # RM7a (replica spec §15.5, §15.8; kickoff I): the multi-process harness.
+    # Real `repl_primary` / `repl_replica` processes behind a loopback fault
+    # proxy, an end-of-run validator on the stopped directories. Per-PR and
+    # BLOCKING: the bounce matrix (target x fault x phase, every phase
+    # observed), the SIGKILL matrices, wire corruption, partition, mid-frame
+    # cut, the archive under a lag policy, and the negative controls N1, N3,
+    # N4, N5. N2 is its own build (a receiver that ACKs before commit) and its
+    # own step. No root, no tc, no iptables, no FUSE. INCONCLUSIVE is never
+    # PASS: a cell whose phase was not observed fails the job.
+    # NOT covered here (RM7b): power loss (LazyFS), the EIO split-batch
+    # failure, replica poison, a driven re-seed.
+    name: replica — multi-process harness (§15.8, RM7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy -p open-wal-replica-harness --all-targets -- -D warnings
+      - name: clippy (N2 build)
+        run: cargo clippy -p open-wal-replica-harness --all-targets --features inject_ack_before_commit -- -D warnings
+      - name: test (runs A–E, N1, N3, N4, N5)
+        run: cargo test -p open-wal-replica-harness -- --nocapture
+      - name: N2 — ACK before commit must FAIL rule 3
+        run: cargo test -p open-wal-replica-harness --features inject_ack_before_commit --test n2 -- --nocapture
+      - name: Upload evidence (and the directories of any failed run)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-harness-evidence
+          path: target/tmp/rm7a
+          if-no-files-found: warn
+          retention-days: 14
+
+  replica-harness-msrv:
+    name: replica — harness MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85.0
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: cargo check -p open-wal-replica-harness --all-targets --locked
+
   replica-loom:
     # RM2 GATE (§15.7): loom model-checks the shipper ring — L1 visibility,
     # L2 never-ahead, L3 slot reuse, L4 eviction, L5 no lost wakeup, L6 SPMC —

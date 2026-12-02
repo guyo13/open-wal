@@ -18,6 +18,7 @@ expected message`) is the first job of issue #58.
 | `seed/m63.py` | #63, replica RM4 (re-seed) | `4a05ead` | 17: `open_seeded` keep / set-aside, fsync order, hold, `needs_reseed` |
 | `seed/m65.py` | #65, replica RM6, round 1 | `8f0bd39` | 6: release on capture, R6 both ways, kept stale log, hold and ack ignored by the bound |
 | `seed/m65b.py` | #65, round 2 | `6e09496` | 7: `acked + 1`, margin ignored, hold `s + 1`, `needs_reseed` never set, `run` ignores `RESEED_REQUIRED`, hold never released, bound capped at `durable` |
+| `seed/m_rm7a.py` | RM7a, multi-process harness (implementing agent's rows) | the RM7a PR head | controls N1–N5 (a flag, a feature, a configuration, hand-made files, a cell: recorded as commands) and source rows run against the harness: `capture` also releases, the decoder skips the `RECORD` CRC, `pinned` not exempt from `max_lag`; review round 1: receiver `idle_timeout` off, shipper ACK timeout × 1000, heartbeat answered with `last_lsn`, both receiver `Contiguity` checks removed, `checkpoint_bound` ignores `acked`, shipper `acked + 1` (survives most runs; not claimed), and one harness row (SIGSTOP a no-op ⇒ INCONCLUSIVE) |
 | `seed/rm6_independent_review*.py` | #65, independent reviewer | `8f0bd39` | 26 across `shipper.rs`, `receiver.rs`, `wire.rs` (the `_strict` copy also carries the harness assert that was then adopted) |
 | `seed/rm7a_independent_review.py` | #66, replica RM7a, independent reviewer | `7dc20e8` | 13 against the multi-process harness; survivors at that head: heartbeat carries `last_lsn`, receiver contiguity removed, `acked + 1`, receiver `idle_timeout` off, shipper ACK timeout × 1000 |
 | `seed/m66b.py` | #66, round 2, designer | `73603dc` | 8 against the harness, all caught: no SIGSTOP (driver), receiver `idle_timeout` off, shipper ACK timeout × 1000, heartbeat `last_lsn`, receiver contiguity removed, bound ignores `acked`, release on capture, `pinned` ignored |
@@ -39,7 +40,7 @@ them up:
 | hold released on any Serve | the model never re-seeds with the old incarnation connected | RM4 `e6_hold_release` |
 | `acked` not lowered on a lower HELLO | the model never wipes a replica | RM2 `acked_drops_when_a_wiped_replica_says_hello` |
 | primary heartbeat carries a wrong watermark | the receiver ignores the field | not built |
-| frame decoder skips the record CRC | the proxy uses the crate's own decoder; nothing corrupts the wire | RM7 wire corruption; RM8 decoder fuzz |
+| frame decoder skips the record CRC | the proxy uses the crate's own decoder; nothing corrupts the wire | **RM7a run C** (`seed/m_rm7a.py` `decoder_skips_record_crc`: validator rule 2); RM8 decoder fuzz |
 | receiver silently ignores a duplicate LSN | equivalent unless the primary also misbehaves | RM2 P2 (fake primary) |
 | reader position used without the cursor check | equivalent (falls back to `reader_from`) | RM3 T18 |
 

@@ -425,6 +425,12 @@ impl<O: DurabilityObserver> Receiver<O> {
                     if got != lsn {
                         return Err(ReplError::Contiguity { expected: lsn, got });
                     }
+                    // NEGATIVE CONTROL N2 (test-only feature, off by default,
+                    // compiled out otherwise): ACK before commit. Never correct.
+                    #[cfg(feature = "inject_ack_before_commit")]
+                    {
+                        let _ = self.send(stream, &Frame::Ack { durable_lsn: got });
+                    }
                     pending += 1;
                     batch_deadline.get_or_insert_with(|| Instant::now() + self.cfg.batch_interval);
                     if pending >= self.cfg.batch_records {

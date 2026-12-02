@@ -1,0 +1,26 @@
+[package]
+name = "open-wal-replica-harness"
+version = "0.0.0"
+edition = "2024"
+# Same MSRV as `open-wal` and `open-wal-replica`. Verified in CI with
+# `cargo +1.85.0 check -p open-wal-replica-harness --all-targets --locked`.
+rust-version = "1.85"
+description = "Test-only multi-process harness for open-wal-replica (replica spec §15.5, §15.8)."
+license = "BSD-3-Clause"
+repository = "https://github.com/guyo13/open-wal"
+# Test-only: node binaries, fault proxy, driver and validator. Never published,
+# never a default workspace member (root `cargo test` builds only `open-wal`).
+publish = false
+
+[dependencies]
+open-wal = { path = "../.." }
+open-wal-replica = { path = "../open-wal-replica" }
+# Signals (`kill`, `signal`), the parent-death signal (`prctl`) and `setrlimit`.
+# The only dependency beyond the two crates under test.
+libc = "0.2"
+
+[features]
+# NEGATIVE CONTROL N2 (kickoff I): build `open-wal-replica` with a receiver that
+# ACKs right after each `append`, before `commit`. Only `--test n2` is run with
+# it. NEVER enable otherwise.
+inject_ack_before_commit = ["open-wal-replica/inject_ack_before_commit"]
