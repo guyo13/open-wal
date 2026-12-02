@@ -1194,8 +1194,67 @@ underspecified, flag it and propose a fix — do not silently diverge.
     not been executed** (scheduled / dispatch only); its test was run by hand for 40 s.
   - **Not covered (RM7b):** power loss (the page cache survives every fault here), the EIO
     split-batch failure, replica poison, a driven re-seed.
-- **Current milestone:** RM7a — implemented, PR open, **awaiting designer review + owner
-  merge**. RM7b is NOT started.
+- **RM7a review round 1 (2026-12-02, designer review of #66 at `7dc20e8`: needs work, harness
+  only; no defect found in the library; the nine deviations above accepted).** Still no `src/`
+  change beyond the N2 gate. All six required items and the requested ones landed on the same
+  branch:
+  1. **Pause cells show the pause did something**: `Cluster::pause` ends with `confirm_pause`
+     — from the proxy file, a session open at the SIGSTOP ended after it, and the replica said
+     HELLO in a later session; otherwise INCONCLUSIVE. (First attempt, "a `session` line after
+     the SIGCONT", was wrong: the proxy accepts the primary's reconnect into a stopped
+     replica's backlog during the pause. Six replica / archive pause cells were INCONCLUSIVE
+     on a correct build until the check became the later session's HELLO.)
+  2. **Both timeouts, isolated**: the proxy has a **blackhole** fault (frames read, the
+     replica's still logged, nothing forwarded, nothing closed; with primary → replica
+     blackholed the primary's close is not passed on) and logs `close s= side= t=`. Cells
+     `t_the_receiver_drops_a_silent_primary_within_idle_timeout` (measured: closed 1007 ms
+     into the silence, timeout 1000 ms) and
+     `t_the_shipper_drops_a_silent_replica_within_its_ack_timeout` (520 ms, timeout 500 ms),
+     each judged while the blackhole is still on. Not closed ⇒ FAIL (`Stop::Fail`, new);
+     closed before 0.8 × timeout ⇒ INCONCLUSIVE.
+  3. **R4 on heartbeat values**: `r4_heartbeats_answered_with_uncommitted_records_carry_durable`
+     — one replica, `batch_interval` 1.5 s, primary quiesced after the replica's first ACK,
+     three heartbeats answered, replica SIGKILLed inside the batch window, validated
+     unquiesced; anti-vacuity from the proxy file (no value ≥ the quiesced LSN in the window).
+  4. **R3**: the proxy can forward one `RECORD` twice or drop one; cells
+     `r3_a_duplicated_record_is_refused`, `r3_a_dropped_record_is_refused`. Rule 7 now
+     requires exactly one `ERR(Contiguity)` in such a session (and exactly one `ERR(WireCrc)`
+     in a corrupted one), and no replica `ERR` elsewhere.
+  5. **A real bug is FAIL, not INCONCLUSIVE**: whenever a step ends INCONCLUSIVE, `run`
+     kills the nodes and runs the validator unquiesced (`Cluster::triage`); a FAIL replaces
+     the verdict. N5 still ends INCONCLUSIVE (its triage validation passes).
+  6. **The proxies drain before validation** (`FaultProxy::drain`: every session's pumps
+     finished and logged; a pump still blocked after 5 s is cut and the run notes it).
+  - **Requested, done:** rule 7's exact-one check lives in the validator; rule 6 gained the
+    retention clause for `max_lag: None` runs (primary's final `oldest_lsn` ≤ the highest
+    value in each replica's proxy file + 1; `repl_validate --max-lag-none`); spec §15.8.1
+    says rule 4's `oldest_lsn` clause cannot fail in RM7a and has a "not claimed" list; new
+    rows in `docs/mutation-rows/seed/m_rm7a.py`. The randomized schedule also draws
+    duplicate / drop / blackhole.
+  - **Mutation rows (each applied, run, reverted; `git status` clean after):**
+  | Mutation | Test | Result |
+  |---|---|---|
+  | (harness) SIGSTOP is a no-op | the 9 pause cells | all 9 **INCONCLUSIVE**: `link r0: the paused node's session to end after the stop: not observed within 5s` |
+  | receiver `idle_timeout` not applied while idle | `t_the_receiver_drops_…` | FAIL: `receiver idle_timeout: the replica did not close session 0 within 4s of silence (timeout 1000 ms)` |
+  | shipper ACK timeout × 1000 | `t_the_shipper_drops_…` | FAIL: `shipper ACK timeout: the primary did not close session 0 within 2.5s of silence (timeout 500 ms)` |
+  | heartbeat answered with `last_lsn` | `r4_heartbeats_…` | FAIL rule 3: `replica r0: replica heartbeat (session 0) = 1256 > its recovered durable_lsn 1209 (R4)` |
+  | both receiver `Contiguity` checks removed | `r3_…` (both) | FAIL rules 2 and 7: `record 305 is not the payload of (seed, incarnation 1, lsn) (R9)`, `8 records differ in all` (duplicate) / `3935 records differ in all` (drop) |
+  | `checkpoint_bound` ignores `acked` | the 3 SIGKILL catch-up cells | FAIL rules 4 and 6 (was INCONCLUSIVE): `RESEED_REQUIRED in its proxy file`, `the primary's oldest_lsn is 4881, past the highest LSN this replica ever reported (416) + 1, with max_lag: None`; reason `(after an inconclusive step: CatchingUp after the heal: not observed within 5s)` |
+  | decoder skips the `RECORD` CRC (re-run) | `c_wire_corruption_…` | FAIL rules 2 and 7 (`… answered 0 ERR(WireCrc), expected exactly 1`) |
+  | shipper records `acked + 1` | the 9 streaming cells | **PASSES 9 of 9 — not claimed** (segment granularity; spec §15.8.1 "not claimed"; the RM6 model's `d11` pins it) |
+  - **Finding (spec §15.8.1 integrator note):** the shipper ends a session when the replica
+    sends nothing for `max(3 × heartbeat, io_timeout)`, and a busy primary sends no heartbeat
+    for the replica to answer. A receiver `batch_interval` at or above that timeout churns
+    sessions under load (each ends with a commit and an ACK; nothing is lost). The heartbeat
+    cell first showed it (ACKs every ~0.5 s with a 1.5 s `batch_interval`); the cell now runs
+    with `io_timeout` 4 s.
+  - **Gates after the round:** bounce matrix 10 runs + 5 under `taskset -c 0,1`: 15 of 15,
+    27/27 PASS (48.7–49.9 s); `--test link` 10 runs + 5 pinned: 15 of 15, 9/9; harness suite
+    ×3 (33 passed, 1 ignored); N2 30 of 30; replica 168; root 202; clippy (all three crates,
+    N2 build, `--cfg loom`); fmt; MSRV 1.85 (harness, replica); loom 12/12; root `src tests
+    benches fuzz` diff empty.
+- **Current milestone:** RM7a — implemented, PR open, review round 1 addressed, **awaiting
+  designer re-review + owner merge**. RM7b is NOT started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.
