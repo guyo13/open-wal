@@ -1,0 +1,79 @@
+name: Replica harness — randomized schedules (RM7a)
+
+# Randomized fault schedules on the multi-process replica harness
+# (docs/replica_design_v1.md §15.8; crates/open-wal-replica-harness,
+# tests/schedule.rs), off the per-PR path. The per-PR job
+# `replica — multi-process harness (§15.8, RM7a)` in ci.yml already runs the
+# bounce matrix, the SIGKILL matrices, the link faults and the negative
+# controls. Scheduled + manual only.
+#
+# WHAT THIS IS: real primary / replica processes, a seeded sequence of node
+# faults (SIGTERM, SIGKILL, pause) and link faults (partition, mid-frame cut,
+# payload corruption, slow link), then heal, quiesce and one validation of
+# the stopped directories (rules 1–7).
+#
+# WHAT THIS IS NOT: a power-loss test (the page cache survives every fault
+# here; LazyFS is RM7b), and not the RM8 soak (hours, with resource monitors).
+#
+# A non-PASS verdict is a failure of this job: FAIL is a real bug, and
+# INCONCLUSIVE / HARNESS-ERROR is a harness bug. The schedule reproduces from
+# the seed the run prints.
+on:
+  schedule:
+    # 08:17 UTC daily — offset from bench (03:17), fuzz (04:17), soak (05:17),
+    # loom-deep (06:17) and the replica model (07:17).
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "RM7A_SCHEDULE_SECS (length of one schedule)"
+        required: false
+        default: "180"
+      runs:
+        description: "RM7A_SCHEDULE_RUNS (schedules, consecutive seeds)"
+        required: false
+        default: "3"
+      seed:
+        description: "RM7A_SEED (base seed; empty = the built-in default)"
+        required: false
+        default: ""
+
+concurrency:
+  group: replica-harness-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  schedules:
+    name: replica — harness randomized schedules
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Banner
+        run: |
+          echo "::notice::Replica harness schedules (§15.8): process faults and link faults only — not power loss (RM7b), not the soak (RM8)."
+      - name: Randomized schedules
+        env:
+          RM7A_SCHEDULE_SECS: ${{ inputs.seconds || '180' }}
+          RM7A_SCHEDULE_RUNS: ${{ inputs.runs || '3' }}
+          RM7A_SEED: ${{ inputs.seed }}
+        run: >-
+          cargo test -p open-wal-replica-harness --test schedule --
+          --ignored --nocapture
+      - name: Upload evidence (and the directories of any failed run)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-harness-schedules
+          path: target/tmp/rm7a
+          if-no-files-found: warn
+          retention-days: 14

@@ -43,7 +43,7 @@ exclude = [
 # `fuzz/` is a cargo-fuzz crate that declares its own `[workspace]`; excluding it
 # keeps it standalone.
 [workspace]
-members = ["crates/open-wal-replica"]
+members = ["crates/open-wal-replica", "crates/open-wal-replica-harness"]
 exclude = ["fuzz"]
 
 [features]
