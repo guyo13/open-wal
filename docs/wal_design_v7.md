@@ -475,7 +475,8 @@ Runs in `open`, single-threaded, before any append.
    - **A cold start is unchanged:** segment creation syncs the new segment and the cold start fsyncs the directory (§7.4, §8.4), and §8.4.1 covers the directory's own entry.
    - **Changes no byte,** so D7 (idempotent recovery) and D12 (sealed-segment immutability) are unaffected.
    - **Errors.** A data-sync failure is returned as `FsyncFailed`, a directory-fsync failure as `Io`. No `Wal` handle exists yet, so nothing is poisoned and the directory lock is released; see §12 for what such a failure leaves undetermined.
-   - **Cost.** One data sync per retained segment and one directory fsync per `open` of an existing log. `open` is not latency-critical, and on an already-durable log the syncs have nothing to write.
+   - **Cost.** One data sync per retained segment and one directory fsync per `open` of an existing log. `open` is not latency-critical, and on an already-durable log the syncs have nothing to write. A clean-shutdown marker that would skip the step is deferred (§17 Decision 9).
+   - **Prior art (§18).** PostgreSQL fixed the same bug the same way (fsync the data directory at startup after a crash); KAFKA-10101 is the same class of bug; Rebello et al. (ATC '20) and RocksDB's lost-buffered-write work are the general statement that recovery must rely on on-disk state, not the page cache.
 
 ### 8.2 Intra-segment scan, tail handling, and corruption detection
 
@@ -635,7 +636,7 @@ A failed `fdatasync`/`F_FULLFSYNC` is dangerous: on Linux a failed `fsync` may a
 
 *(The v1 `PropagateError`/"remain usable" option is removed: it was incompatible with a dense-LSN log.)*
 
-**A sync failure inside `open` (§8.1 step 5, and the §8.2.1 zeroing sync).** `open` returns `Err` — `FsyncFailed` for a segment's data sync, `Io` for the directory fsync — and **no handle exists**, so there is nothing to poison; the directory lock is released and `open` may be called again. `open` never returns `Ok`, so no `durable_lsn` was reported and D1/D3 are not engaged. **Limit:** after such a failure the durability of what `open` tried to sync is **undetermined**. The kernel may have dropped the dirty pages and cleared the error (the *fsyncgate* behaviour above), so a later `open` in the same boot can read those pages' old or new contents, sync successfully, and report them durable without that proving they reached stable storage. The WAL cannot detect this. An integrator that sees `FsyncFailed` or `Io` from `open` should treat the storage as suspect (as for a poisoned handle) rather than retry until it succeeds.
+**A sync failure inside `open` (§8.1 step 5, and the §8.2.1 zeroing sync).** `open` returns `Err` — `FsyncFailed` for a segment's data sync, `Io` for the directory fsync — and **no handle exists**, so there is nothing to poison; the directory lock is released and `open` may be called again. `open` never returns `Ok`, so no `durable_lsn` was reported and D1/D3 are not engaged. **Limit:** after such a failure the durability of what `open` tried to sync is **undetermined**. The kernel may have dropped the dirty pages and cleared the error (the *fsyncgate* behaviour above), so a later `open` in the same boot can read those pages' old or new contents, sync successfully, and report them durable without that proving they reached stable storage. The WAL cannot detect this (Rebello et al., §18). An integrator that sees `FsyncFailed` or `Io` from `open` should treat the storage as suspect (as for a poisoned handle) rather than retry until it succeeds.
 
 **(v7.1) `LsnExhausted` is NOT a poison condition.** It means the log is *full*, not *broken*: no durability was lost and no LSN slot is in doubt. It MUST NOT set the poison flag and MUST NOT touch `last_lsn` or the staging buffer; `commit` of already-appended records, reads, and `checkpoint` keep working, and every further `append` returns `LsnExhausted` again. Poison remains reserved for durability failures.
 
@@ -1036,6 +1037,8 @@ Keep the runtime dependency set minimal.
 
 8. **Resumable reader position — RESOLVED (v7.2).** The WAL gains `Reader::position() -> Option<ReaderPos>`, `Wal::reader_at(pos)` and the non-poisoning `InvalidPosition` (§8.7): an opaque, `Copy`, borrow-free position so a consumer reading in bounded steps does not re-scan a segment prefix per step. Read-only and additive; no D-invariant is touched. *Rejected:* **`Wal::segment_bases()` with segment-aligned chunks** — it exposes the segment layout and still rescans a partial segment; **an owned or `'static` reader** — it would outlive `&mut Wal` calls and need interior synchronization, against §6.2.
 
+9. **Clean-shutdown marker to skip the open-time sync — DEFERRED (not adopted).** §8.1 step 5 syncs every retained segment and the directory on **every** `open` of an existing log, because the WAL has no record of whether the previous writer shut down cleanly. Prior art avoids the cost that way: PostgreSQL syncs its data directory at startup only after a crash, and Kafka skips log recovery when its clean-shutdown file is present (§18). A marker here would be an optimisation that adds crash states of its own (the marker must be removed durably before the first write of the next session and written durably only after the last sync; a stale marker would silently reintroduce the D1/D3 hole this rule closes). It is to be considered only if the measured cost of the sync matters. Measured when the rule landed (one sandbox, ext4 on a virtual disk, a log that was already durable; median `Wal::open`): 1 segment 1.33 / 1.12 ms before → 1.32 ms after; 72 segments 7.54 / 7.34 ms → 12.5 ms; 572 segments 56.3 / 59.3 ms → 88.7 ms — about 50–70 µs per segment.
+
 ---
 
 ## 18. References
@@ -1046,4 +1049,10 @@ Keep the runtime dependency set minimal.
 - RocksDB WAL format and recovery modes (`kTolerateCorruptedTailRecords`, `kAbsoluteConsistency`, `kPointInTimeRecovery`).
 - Apache Kafka log/segment design.
 - ARIES (Mohan et al.).
+- **Prior art for §8.1 step 5 (sync what recovery read before reporting it durable).** *(These pages could not be fetched from the environment the rule was written in, so they are listed without quotation; the one-line summaries are the designer's.)*
+  - PostgreSQL, "Recursively fsync PGDATA at startup after a crash" (patch by Abhijit Menon-Sen, 2014; committed 2015 as `2ce439f3`): <https://postgresql.org/message-id/attachment/90948/0001-Recursively-fsync-PGDATA-at-startup-after-a-crash.patch>. The same bug and the same fix: older unflushed writes must not be lost by a power failure that follows crash recovery.
+  - PostgreSQL, the cost of that fix and the `recovery_init_sync_method = syncfs` option (v14): <https://www.postgresql.org/message-id/CA%2BhUKGJyjpuqYq60%3DzhoMWL5cCJKR_V9FaJtoZUv6nJCdtkPVA%40mail.gmail.com> and <https://www.postgresql.org/docs/15/runtime-config-error-handling.html>. See §17 Decision 9.
+  - Apache Kafka, KAFKA-10101 (recovery point set to the log end without flushing recovered segments): <https://issues.apache.org/jira/browse/KAFKA-10101>. The same class of bug.
+  - Rebello et al., *Can Applications Recover from fsync Failures?*, USENIX ATC 2020: <https://www.usenix.org/conference/atc20/presentation/rebello>. Recovery must rely on on-disk state, not the page cache, and a failed `fsync` can leave pages marked clean — the §12 limit on a sync failure inside `open`.
+  - RocksDB, "Verifying crash-recovery with lost buffered writes" (2022): <https://rocksdb.org/blog/2022/10/05/lost-buffered-write-recovery.html>.
 - Reference Rust implementations to read (not depend on): `walogs`, `qdrant/wal`, `zowens/commitlog`; and "Building Segmented Logs in Rust" by arindas.
