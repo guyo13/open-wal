@@ -93,6 +93,12 @@ fn e_a_pinned_archive_survives_a_lag_policy() {
             "after the heal the archive was answered '{}'",
             l.kind
         ));
+        if l.kind == "reseed" {
+            // A stranded archive cannot converge: validate what is there
+            // (rules 4 and 6 fail) rather than wait for a deadline.
+            c.kill_all();
+            return Ok(c.validate(false));
+        }
         c.finish()
     });
     expect_pass(&o);

@@ -29,22 +29,47 @@ fn c_wire_corruption_is_refused_and_the_replica_converges() {
         c.proxies[0].corrupt_nth_record(5);
         let l = c.wait_link(0, "a corrupted RECORD", mark, LONG, |l| l.kind == "corrupt")?;
         let (s, lsn) = (l.u64("s").unwrap(), l.u64("lsn").unwrap());
-        c.wait_link(0, "ERR(WireCrc) from the replica", mark, LONG, |l| {
-            l.kind == "err"
-                && l.get("dir") == Some("r2p")
-                && l.get("code") == Some("WireCrc")
-                && l.u64("s") == Some(s)
-        })?;
-        c.phases.push(format!(
-            "RECORD {lsn} corrupted in session {s}; ERR(WireCrc) seen there"
-        ));
-        c.wait_link(0, "a new served session", mark, LONG, |l| {
-            l.kind == "serving" && l.u64("s").is_some_and(|k| k > s)
-        })?;
+        // A bounded wait: a receiver that does not refuse the frame must not
+        // end the run INCONCLUSIVE — it goes on to the validator, which then
+        // finds the corrupt record stored (rule 2).
+        let refused = c
+            .wait_link(
+                0,
+                "ERR(WireCrc) from the replica",
+                mark,
+                Duration::from_secs(5),
+                |l| {
+                    l.kind == "err"
+                        && l.get("dir") == Some("r2p")
+                        && l.get("code") == Some("WireCrc")
+                        && l.u64("s") == Some(s)
+                },
+            )
+            .is_ok();
+        if refused {
+            c.phases.push(format!(
+                "RECORD {lsn} corrupted in session {s}; ERR(WireCrc) seen there"
+            ));
+            c.wait_link(0, "a new served session", mark, LONG, |l| {
+                l.kind == "serving" && l.u64("s").is_some_and(|k| k > s)
+            })?;
+        } else {
+            c.notes.push(format!(
+                "RECORD {lsn} was corrupted in session {s} and the replica sent no ERR(WireCrc)"
+            ));
+        }
         saw = (s, lsn);
         let before = status(c)?;
         c.wait_recovered(&before, 300)?;
         let report = c.finish()?;
+        if !refused {
+            if report.verdict == open_wal_replica_harness::validate::Verdict::Pass {
+                return Err(Stop::Inconclusive(
+                    "no ERR(WireCrc) was seen, yet the validator passed".into(),
+                ));
+            }
+            return Ok(report);
+        }
         // "In that session only", read back from the proxy file.
         c.refresh_link(0);
         let errs: Vec<u64> = c.link_lines[0]
