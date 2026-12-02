@@ -18,7 +18,7 @@ expected message`) is the first job of issue #58.
 | `seed/m63.py` | #63, replica RM4 (re-seed) | `4a05ead` | 17: `open_seeded` keep / set-aside, fsync order, hold, `needs_reseed` |
 | `seed/m65.py` | #65, replica RM6, round 1 | `8f0bd39` | 6: release on capture, R6 both ways, kept stale log, hold and ack ignored by the bound |
 | `seed/m65b.py` | #65, round 2 | `6e09496` | 7: `acked + 1`, margin ignored, hold `s + 1`, `needs_reseed` never set, `run` ignores `RESEED_REQUIRED`, hold never released, bound capped at `durable` |
-| `seed/m_rm7a.py` | RM7a, multi-process harness (implementing agent's rows) | the RM7a PR head | controls N1–N5 (a flag, a feature, a configuration, hand-made files, a cell: recorded as commands) and 3 source rows run against the harness: `capture` also releases, the decoder skips the `RECORD` CRC, `pinned` not exempt from `max_lag` |
+| `seed/m_rm7a.py` | RM7a, multi-process harness (implementing agent's rows) | the RM7a PR head | controls N1–N5 (a flag, a feature, a configuration, hand-made files, a cell: recorded as commands) and source rows run against the harness: `capture` also releases, the decoder skips the `RECORD` CRC, `pinned` not exempt from `max_lag`; review round 1: receiver `idle_timeout` off, shipper ACK timeout × 1000, heartbeat answered with `last_lsn`, both receiver `Contiguity` checks removed, `checkpoint_bound` ignores `acked`, shipper `acked + 1` (survives most runs; not claimed), and one harness row (SIGSTOP a no-op ⇒ INCONCLUSIVE) |
 | `seed/rm6_independent_review*.py` | #65, independent reviewer | `8f0bd39` | 26 across `shipper.rs`, `receiver.rs`, `wire.rs` (the `_strict` copy also carries the harness assert that was then adopted) |
 
 ## Rows whose patches were not kept (the tables are the record)

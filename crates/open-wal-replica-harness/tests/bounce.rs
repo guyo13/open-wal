@@ -208,6 +208,9 @@ fn n5_a_phase_that_did_not_happen_is_inconclusive() {
         o.describe()
     );
     assert!(o.reason.contains("mid_catch_up"), "reason: {}", o.reason);
-    assert!(o.report.is_none(), "N5: the validator must not have run");
+    // The triage validation ran (a deadline can hide a real bug) and did not
+    // fail; the cell is still INCONCLUSIVE, never PASS.
+    assert_eq!(o.triage, Some(Verdict::Pass), "{}", o.describe());
+    assert!(o.report.is_none());
     o.cleanup();
 }

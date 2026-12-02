@@ -1661,7 +1661,11 @@ Where this differs from the text above, this subsection is what exists.
   trust the replica's own account, and it survives any node being killed. The proxy also
   checks, per session, `SERVING.from == HELLO.d + 1` and dense `RECORD` LSNs. Controls: pass,
   partition (refuse + cut), heal, delay, throttle, cut in the middle of the next `RECORD`,
-  flip one payload byte of the n-th non-empty `RECORD` (original CRC kept), set upstream. The
+  flip one payload byte of the n-th non-empty `RECORD` (original CRC kept), forward the next
+  `RECORD` twice, drop the next `RECORD`, **blackhole** (stop forwarding in one or both
+  directions without closing anything; frames are still read, and the replica's are still
+  logged; with the primary → replica direction blackholed the primary's close is not passed
+  on either), set upstream. It also logs which side closed each session, and when. The
   replica binds port 0 on every start; the proxy's own address never changes.
 - **Quiesce.** The driver writes `quiesce` to the primary's control file; the primary stops
   appending, keeps polling and heartbeating, and reports `quiesced durable=D`. A run ends:
@@ -1708,16 +1712,53 @@ Where this differs from the text above, this subsection is what exists.
   - **rule 6 (new): nothing RM7a does not drive** — no `RESEED_REQUIRED` and no `ERR` from
     the primary in any proxy file, no `.stale.` directory, every base unchanged (RM7a runs
     never re-seed, and with `max_lag: None` a correct primary never strands a replica);
-  - **rule 7 (new): the wire** — no proxy check failed, and a replica `ERR` appears only as
-    `WireCrc` in a session where the proxy corrupted a frame.
+  - **rule 6 also (review round 1):** for runs with `max_lag: None`, the primary's final
+    `oldest_lsn` ≤ (the highest value in each replica's proxy file) + 1;
+  - **rule 7 (new): the wire** — no proxy check failed; exactly one `ERR(WireCrc)` from the
+    replica in a session where the proxy corrupted a frame; exactly one `ERR(Contiguity)` in
+    a session where it duplicated or dropped a `RECORD`; no replica `ERR` anywhere else;
+  - **rule 4's `oldest_lsn == starting LSN` clause cannot fail in RM7a** (no replica ever
+    checkpoints, and a re-seed is already rule 6): it is kept for RM7b and the soak. What
+    rule 4 decides today is "never told `RESEED_REQUIRED`" and "the log is dense".
+  The validator runs only after the proxies have drained (every session's pumps finished
+  and logged their last frames): the last ACKs before a kill are the ones most likely to
+  break R4.
   A missing or unreadable input is HARNESS-ERROR; a phase not observed or a missed deadline
-  is INCONCLUSIVE (from the driver); neither is ever PASS or FAIL.
+  is INCONCLUSIVE (from the driver); neither is ever PASS. **A real bug must be FAIL, not
+  INCONCLUSIVE:** whenever a step ends INCONCLUSIVE the driver kills the nodes and runs the
+  validator on what is there (unquiesced); if it fails, the run is FAIL with that report
+  (a stranded replica, for instance, shows up as a phase that never arrives).
+- **Cells added at review round 1** (`tests/link.rs`):
+  - a pause cell must show, from the proxy file, that a session open at the SIGSTOP ended
+    after it and that the replica said HELLO in a later session; otherwise INCONCLUSIVE;
+  - **the two timeouts, each isolated by a blackhole and judged while it is still on:** with
+    both directions silent the replica closes the session within its `idle_timeout`; with
+    only replica → primary silent the shipper closes it within `max(3 × heartbeat,
+    io_timeout)`. Closed too early is INCONCLUSIVE; not closed is FAIL;
+  - **heartbeat values (R4):** one replica with a 1.5 s `batch_interval`, the primary
+    quiesced (it still heartbeats), the replica SIGKILLed inside the batch window after it
+    answered three heartbeats, validated unquiesced (rule 3 on heartbeat values);
+  - **R3:** one `RECORD` duplicated, and one dropped: `ERR(Contiguity)`, nothing wrong
+    stored, served again, converges.
+- **Integrator note found while building that cell:** the shipper ends a session when the
+  replica sends nothing for `max(3 × heartbeat, io_timeout)`, and a primary that is busy
+  sending records sends no heartbeat for the replica to answer. A receiver `batch_interval`
+  at or above that timeout therefore churns sessions under load (each ends with a commit and
+  an ACK, so nothing is lost). Keep `batch_interval` well below the shipper's ACK timeout.
+- **Not claimed by RM7a:**
+  - release-on-capture *inside the library* is caught only by N1's cell (a hold between
+    `append` and `commit`); the random primary SIGKILLs do not catch it;
+  - a shipper that records `acked + 1`: rule 6's retention clause sees it only when a
+    checkpoint boundary falls exactly there (segment granularity); the mutation passes
+    most runs. The RM6 model pins that rule (`d11`);
+  - power loss, EIO, replica poison, a driven re-seed (RM7b).
 - **Negative controls as built:** N1 release on capture (`repl_primary
   --inject-release-on-capture`, held at `after_append`, validated without a restart ⇒ rule
   2); N2 ACK before commit (the off-by-default `inject_ack_before_commit` feature of
   `open-wal-replica`, 30 replica SIGKILLs ⇒ rule 3); N3 the archive left out of `pinned` ⇒
   rules 4 and 6; N4 hand-made directories ⇒ rules 2, 2, 2, 3, 1; N5 a catch-up cell in which
-  no catch-up happens ⇒ INCONCLUSIVE.
+  no catch-up happens ⇒ INCONCLUSIVE (its triage validation passes, and it stays
+  INCONCLUSIVE).
 - **Where it runs:** per PR, `replica — multi-process harness (§15.8, RM7a)` in `ci.yml`
   (blocking; N2 is its own step). Scheduled: `replica-harness.yml` (randomized schedules,
   nightly + dispatch).

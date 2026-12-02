@@ -15,7 +15,8 @@ Not published, not a default workspace member: every command needs
 
 Verdicts and exit codes, as in M8: `PASS 0`, `FAIL 1`, `INCONCLUSIVE 2`, `HARNESS-ERROR 4`.
 A phase that was not observed, a deadline, a node that did not start, a missing file: never
-PASS. Status files are for phase detection only; the oracle is the validator.
+PASS. Status files are for phase detection only; the oracle is the validator. When a step
+ends INCONCLUSIVE the driver still runs the validator on what is there: a real bug is FAIL.
 
 ## Run everything (per PR)
 
@@ -29,7 +30,7 @@ cargo test -p open-wal-replica-harness --features inject_ack_before_commit --tes
 |---|---|
 | `bounce` | A: the 27-cell bounce matrix (one test, serial); N5 |
 | `kill` | B: `--die-at` points, random SIGKILLs while streaming / checkpointing / catching up |
-| `link` | C: wire corruption; D: partition, mid-frame cut, slow link |
+| `link` | C: wire corruption; D: partition, mid-frame cut, slow link; R3: a duplicated / dropped `RECORD`; the two timeouts under a blackhole; R4 on heartbeat values |
 | `archive` | E: a pinned archive under `max_lag`; N3 |
 | `n1` | N1 (release on capture) and the same cell on the correct build |
 | `n2` (feature) / `n2_control` | N2 (ACK before commit) / the same scenario on the normal build |
@@ -75,7 +76,8 @@ echo $?   # 0 PASS, 1 FAIL, 4 HARNESS-ERROR
 ```
 
 Leave `--quiesced` out for a run that did not end healed and quiesced (rule 5 then does not
-apply). Note that the validator opens each WAL (recovery runs), so it needs write access.
+apply). Add `--max-lag-none` for a run whose primary had `max_lag: None` (rule 6's retention
+clause). Note that the validator opens each WAL (recovery runs), so it needs write access.
 
 ## Run the nodes by hand
 

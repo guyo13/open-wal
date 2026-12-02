@@ -7,7 +7,8 @@
 //! ```
 //!
 //! A seeded sequence of the harness's faults (node SIGTERM / SIGKILL / pause,
-//! link partition / mid-frame cut / corruption / slow link), one at a time,
+//! link partition / mid-frame cut / corruption / duplicate / drop / blackhole /
+//! slow link), one at a time,
 //! each followed by a restart where a node died and by observed progress.
 //! The run ends healed and quiesced and is validated once. The schedule is
 //! printed, written to the evidence file, and reproduces from the seed.
@@ -35,7 +36,7 @@ fn one_fault(c: &mut Cluster, rng: &mut Rng) -> Step<()> {
     } else {
         Target::Replica(i)
     };
-    match rng.below(9) {
+    match rng.below(12) {
         0 => match target {
             Target::Primary => {
                 c.stop_primary()?;
@@ -85,6 +86,39 @@ fn one_fault(c: &mut Cluster, rng: &mut Rng) -> Step<()> {
             c.step(format!("corrupt the {n}-th non-empty RECORD on link {i}"));
             c.proxies[i].corrupt_nth_record(n);
             c.wait_link(i, "a corrupted RECORD", mark, LONG, |l| l.kind == "corrupt")?;
+            c.wait_link(i, "ERR(WireCrc)", mark, LONG, |l| l.kind == "err")?;
+        }
+        8 | 9 => {
+            let mark = c.link_mark(i);
+            let dup = rng.below(2) == 0;
+            c.step(format!(
+                "{} one RECORD on link {i}",
+                if dup { "duplicate" } else { "drop" }
+            ));
+            if dup {
+                c.proxies[i].duplicate_next_record();
+            } else {
+                c.proxies[i].drop_next_record();
+            }
+            c.wait_link(i, "the fault applied", mark, LONG, |l| {
+                l.kind == "dup" || l.kind == "drop"
+            })?;
+            c.wait_link(i, "ERR(Contiguity)", mark, LONG, |l| l.kind == "err")?;
+        }
+        10 => {
+            let mark = c.link_mark(i);
+            let (p2r, r2p) = [(true, true), (false, true), (true, false)][rng.below(3) as usize];
+            let ms = 700 + rng.below(900);
+            c.step(format!(
+                "blackhole link {i} (p2r {p2r}, r2p {r2p}) for {ms} ms"
+            ));
+            c.proxies[i].blackhole(p2r, r2p);
+            // The duration of the fault, not synchronization.
+            std::thread::sleep(Duration::from_millis(ms));
+            c.proxies[i].end_blackhole();
+            c.wait_link(i, "a served session after the blackhole", mark, LONG, |l| {
+                l.kind == "serving" && l.u64("t").is_none()
+            })?;
         }
         _ => {
             let ms = 200 + rng.below(800);

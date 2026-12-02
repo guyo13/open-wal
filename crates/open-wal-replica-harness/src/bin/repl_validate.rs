@@ -3,7 +3,7 @@
 //! ```text
 //! repl_validate --primary-dir P --ledger L --seed S \
 //!     --replica name:dir:proxyfile [--replica …] [--archive name] \
-//!     [--segment-size N] [--max-record-size N] [--quiesced]
+//!     [--segment-size N] [--max-record-size N] [--quiesced] [--max-lag-none]
 //! ```
 //! Exit codes: `0` PASS, `1` FAIL, `4` HARNESS-ERROR (and `2` for bad
 //! arguments is avoided: bad arguments are HARNESS-ERROR too).
@@ -16,7 +16,7 @@ use open_wal_replica_harness::exit;
 use open_wal_replica_harness::validate::{Input, ReplicaInput, validate};
 
 fn run() -> Result<i32, String> {
-    let a = Args::parse(std::env::args().skip(1), &["quiesced"])?;
+    let a = Args::parse(std::env::args().skip(1), &["quiesced", "max-lag-none"])?;
     a.only(&[
         "primary-dir",
         "ledger",
@@ -26,6 +26,7 @@ fn run() -> Result<i32, String> {
         "segment-size",
         "max-record-size",
         "quiesced",
+        "max-lag-none",
     ])?;
     let archives = a.all("archive");
     let mut replicas = Vec::new();
@@ -57,6 +58,7 @@ fn run() -> Result<i32, String> {
             max_record_size: a.get("max-record-size", 512)?,
         },
         quiesced: a.flag("quiesced"),
+        never_gives_up: a.flag("max-lag-none"),
     };
     let report = validate(&input);
     print!("{}", report.summary());

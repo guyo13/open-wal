@@ -36,26 +36,67 @@ CONTROLS = {
         'INCONCLUSIVE, not PASS'),
 }
 
+R = REPL + 'receiver.rs'
+D = 'crates/open-wal-replica-harness/src/driver.rs'
+
+# name: (edits, cargo test arguments, extra environment)
 M = {
     # The src-level form of N1 (m65.py row 1a): Shipper::capture also releases.
     'capture_releases': (
         [(S, "        self.w.producer.capture(lsn, payload);\n    }",
              "        self.w.producer.capture(lsn, payload);\n        self.w.producer.release(lsn);\n    }")],
-        ['--test', 'n1', 'n1_the_correct_build_ships_nothing_before_commit']),
+        ['--test', 'n1', 'n1_the_correct_build_ships_nothing_before_commit'], {}),
     # "frame decoder skips the record CRC" (survives RM6; assigned to RM7 wire corruption).
     'decoder_skips_record_crc': (
         [(W, "            if u32_at(body, 8) != record_crc(lsn, payload) {",
              "            if false && u32_at(body, 8) != record_crc(lsn, payload) {")],
-        ['--test', 'link', 'c_wire_corruption']),
+        ['--test', 'link', 'c_wire_corruption'], {}),
     # The src-level form of N3 (RM5 row "pinned not exempt from max_lag").
     'pinned_not_exempt': (
         [(S, "            } else if !policy.pinned.contains(&id)\n                && policy",
              "            } else if policy")],
-        ['--test', 'archive', 'e_a_pinned_archive']),
+        ['--test', 'archive', 'e_a_pinned_archive'], {}),
+    # ---- review round 1 (PR #66) ------------------------------------------
+    # Required 2: the receiver's idle_timeout is never applied while idle.
+    'receiver_idle_timeout_off': (
+        [(R, "                None => self.cfg.idle_timeout,", "                None => None,")],
+        ['--test', 'link', 't_the_receiver_drops'], {}),
+    # Required 2: the shipper's ACK timeout x 1000.
+    'shipper_ack_timeout_x1000': (
+        [(S, "    (cfg.heartbeat * 3).max(cfg.io_timeout)\n", "    (cfg.heartbeat * 3).max(cfg.io_timeout) * 1000\n")],
+        ['--test', 'link', 't_the_shipper_drops'], {}),
+    # Required 3: a heartbeat is answered with last_lsn.
+    'heartbeat_answers_last_lsn': (
+        [(R, "                    let durable_lsn = self.wal.durable_lsn();\n                    self.send(stream, &Frame::Heartbeat { durable_lsn })?;",
+             "                    let durable_lsn = self.wal.last_lsn();\n                    self.send(stream, &Frame::Heartbeat { durable_lsn })?;")],
+        ['--test', 'link', 'r4_heartbeats'], {}),
+    # Required 4: both receiver Contiguity checks removed.
+    'receiver_no_contiguity_checks': (
+        [(R, "                    if lsn != expected {", "                    if false && lsn != expected {"),
+         (R, "                    if got != lsn {", "                    if false && got != lsn {")],
+        ['--test', 'link', 'r3_'], {}),
+    # Required 1 (a HARNESS mutation): SIGSTOP is a no-op. Pause cells must
+    # then be INCONCLUSIVE, not PASS.
+    'harness_sigstop_noop': (
+        [(D, "        n.signal(libc::SIGSTOP);\n", "")],
+        ['--test', 'bounce', 'bounce_matrix'], {'RM7A_CELL': 'pause'}),
+    # Required 5: checkpoint_bound ignores acked. The catch-up cells used to
+    # end INCONCLUSIVE; they must FAIL (rule 6).
+    'bound_ignores_acked': (
+        [(S, "                acked.saturating_sub(policy.margin) // rows 5, 7",
+             "                { let _ = acked; u64::MAX } // rows 5, 7")],
+        ['--test', 'bounce', 'bounce_matrix'], {'RM7A_CELL': 'sigkill-catchup'}),
+    # Requested: the shipper records acked + 1 (rule 6's retention clause;
+    # segment granularity, so NOT claimed to fail every time).
+    'shipper_acked_plus_1': (
+        [(S, "r.acked.fetch_max(durable_lsn.0, Ordering::AcqRel);",
+             "r.acked.fetch_max(durable_lsn.0 + 1, Ordering::AcqRel);")],
+        ['--test', 'bounce', 'bounce_matrix'], {'RM7A_CELL': 'streaming'}),
 }
 
 def main():
-    for name, (eds, test) in M.items():
+    import os
+    for name, (eds, test, extra) in M.items():
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue
         orig = {}
@@ -65,12 +106,15 @@ def main():
                 assert o.count(a) == 1, (name, f, o.count(a))
                 open(f, 'w').write(o.replace(a, b))
             r = subprocess.run(['cargo', 'test', '-p', 'open-wal-replica-harness'] + test + ['--', '--nocapture'],
-                               capture_output=True, text=True, timeout=1800)
+                               capture_output=True, text=True, timeout=1800, env=dict(os.environ, **extra))
             out = r.stdout + r.stderr
             verdicts = re.findall(r"^run '([^']*)' seed \d+ => (\S+)", out, re.M)
             fails = sorted(set(re.findall(r'^  rule (\d): FAIL', out, re.M)))
-            first = re.findall(r'^    - ([^\n]*)', out, re.M)[:2]
-            print('###', name, 'rc', r.returncode, verdicts, 'rules', fails, first, flush=True)
+            first = sorted(set(re.findall(r'^    - ([^\n]*)', out, re.M)))[:3]
+            reasons = sorted(set(re.findall(r'^  reason: ([^\n]*)', out, re.M)))[:3]
+            err = re.search(r'^error(\[|:)[^\n]*', out, re.M)
+            print('###', name, 'rc', r.returncode, sorted(set(verdicts)), 'rules', fails, first, reasons,
+                  err.group(0) if err else '', flush=True)
         finally:
             for f, o in orig.items():
                 open(f, 'w').write(o)

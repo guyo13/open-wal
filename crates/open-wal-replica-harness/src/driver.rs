@@ -43,6 +43,9 @@ pub enum Stop {
     Inconclusive(String),
     /// The harness failed: a node did not start, a file is missing.
     Harness(String),
+    /// A property the cell itself checks (not a validator rule) was violated:
+    /// FAIL.
+    Fail(String),
 }
 
 /// The result of one driver step.
@@ -688,7 +691,10 @@ impl Cluster {
         n.ok_or_else(|| Stop::Harness(format!("{t:?} is not running")))
     }
 
-    /// SIGSTOP `t` for `d`, then SIGCONT. Returns the time of the SIGSTOP.
+    /// SIGSTOP `t` for `d`, then SIGCONT, then show from the proxy files that
+    /// the pause ended the node's sessions
+    /// ([`confirm_pause`](Cluster::confirm_pause)). Returns the time of the
+    /// SIGSTOP.
     pub fn pause(&mut self, t: Target, d: Duration) -> Step<u64> {
         self.step(format!("pause {t:?} for {d:?}"));
         let n = self.node(t)?;
@@ -697,7 +703,67 @@ impl Cluster {
         // This sleep IS the fault: how long the node stays stopped.
         std::thread::sleep(d);
         n.signal(libc::SIGCONT);
+        self.confirm_pause(t, at)?;
         Ok(at)
+    }
+
+    /// Show from the proxy files that a pause did something: on every link
+    /// the paused node is an end of, a session that was open at the SIGSTOP
+    /// (`t_stop`) ended after it, and the replica said HELLO in a later
+    /// session (which can only happen after the SIGCONT). Otherwise the cell
+    /// is INCONCLUSIVE.
+    pub fn confirm_pause(&mut self, t: Target, t_stop: u64) -> Step<()> {
+        let links: Vec<usize> = match t {
+            Target::Primary => (0..self.replicas.len()).collect(),
+            Target::Replica(i) => vec![i],
+        };
+        for i in links {
+            let name = self.cfg.replicas[i].name.clone();
+            self.refresh_link(i);
+            // The session open at the stop: the last one started before it.
+            let open = self.link_lines[i]
+                .iter()
+                .filter(|l| l.kind == "session" && l.u64("t").is_some_and(|x| x <= t_stop))
+                .filter_map(|l| l.u64("s"))
+                .next_back();
+            let Some(open) = open else {
+                return inconclusive(format!("pause: link {name} had no session at the stop"));
+            };
+            self.wait_link(
+                i,
+                "the paused node's session to end after the stop",
+                0,
+                Duration::from_secs(5),
+                |l| {
+                    (l.kind == "close" || l.kind == "end")
+                        && l.u64("s") == Some(open)
+                        && l.u64("t").is_some_and(|x| x >= t_stop)
+                },
+            )?;
+            let ended_before = self.link_lines[i].iter().any(|l| {
+                (l.kind == "close" || l.kind == "end")
+                    && l.u64("s") == Some(open)
+                    && l.u64("t").is_some_and(|x| x < t_stop)
+            });
+            if ended_before {
+                return inconclusive(format!(
+                    "pause: link {name}'s session had already ended before the stop"
+                ));
+            }
+            // A later session in which the replica said HELLO. A session
+            // number above `open` was connected after the stop; a paused
+            // primary cannot connect and a paused replica cannot say HELLO,
+            // so this line can only follow the continue. (The proxy may well
+            // have accepted the primary's reconnect into a stopped replica's
+            // backlog during the pause: that `session` line proves nothing.)
+            self.wait_link(i, "a later session's HELLO", 0, LONG, |l| {
+                l.kind == "hello" && l.u64("s").is_some_and(|s| s > open)
+            })?;
+            self.phases.push(format!(
+                "pause seen on link {name}: session {open} ended after the stop, HELLO in a later one"
+            ));
+        }
+        Ok(())
     }
 
     /// How long a pause of `t` must last to be seen by its peers: longer
@@ -1123,6 +1189,16 @@ impl Cluster {
             // The validator reads stopped directories only.
             self.kill_all();
         }
+        // The nodes are dead: let every proxy pump log its last frames (the
+        // last ACKs are the ones most likely to break R4) before the files
+        // are read.
+        for p in &self.proxies {
+            p.end_blackhole();
+            if !p.drain(Duration::from_secs(5)) {
+                self.notes
+                    .push("a proxy pump was still blocked at validation and was cut".into());
+            }
+        }
         self.step(format!("validate (quiesced: {quiesced})"));
         validate(&self.input(quiesced))
     }
@@ -1149,7 +1225,16 @@ impl Cluster {
             seed: self.cfg.seed,
             wal_config: self.cfg.wal,
             quiesced,
+            never_gives_up: self.cfg.primary.max_lag.is_none(),
         }
+    }
+
+    /// After a step ended INCONCLUSIVE: was it a real bug? Kill everything
+    /// and run the validator on what is there (unquiesced). Its FAIL replaces
+    /// the INCONCLUSIVE; anything else leaves it.
+    pub fn triage(&mut self) -> Report {
+        self.step("triage: a step was inconclusive; validating what is there");
+        self.validate(false)
     }
 }
 
@@ -1166,6 +1251,9 @@ pub struct Outcome {
     pub reason: String,
     /// The validator's report, if it ran.
     pub report: Option<Report>,
+    /// For an INCONCLUSIVE run: the verdict of the triage validation (which
+    /// did not FAIL, or the run would be FAIL).
+    pub triage: Option<Verdict>,
     /// The steps taken.
     pub schedule: Vec<String>,
     /// The phases observed.
@@ -1194,6 +1282,9 @@ impl Outcome {
         );
         if !self.reason.is_empty() {
             s.push_str(&format!("  reason: {}\n", self.reason));
+        }
+        if let Some(t) = self.triage {
+            s.push_str(&format!("  triage validation (unquiesced): {t}\n"));
         }
         s.push_str(&format!("  phases observed: {:?}\n", self.phases));
         for n in &self.notes {
@@ -1258,6 +1349,7 @@ pub fn run(
         verdict: Verdict::HarnessError,
         reason: String::new(),
         report: None,
+        triage: None,
         schedule: Vec::new(),
         phases: Vec::new(),
         notes: Vec::new(),
@@ -1265,7 +1357,7 @@ pub fn run(
         root: root.clone(),
     };
     match Cluster::new(bins, cfg) {
-        Err(Stop::Harness(e) | Stop::Inconclusive(e)) => out.reason = e,
+        Err(Stop::Harness(e) | Stop::Inconclusive(e) | Stop::Fail(e)) => out.reason = e,
         Ok(mut c) => {
             match body(&mut c) {
                 Ok(report) => {
@@ -1274,7 +1366,21 @@ pub fn run(
                     out.report = Some(report);
                 }
                 Err(Stop::Inconclusive(e)) => {
-                    out.verdict = Verdict::Inconclusive;
+                    // A real bug must be FAIL, not INCONCLUSIVE: a deadline
+                    // can be the symptom (a stranded replica, a dead node).
+                    let report = c.triage();
+                    if report.verdict == Verdict::Fail {
+                        out.verdict = Verdict::Fail;
+                        out.reason = format!("(after an inconclusive step: {e})");
+                        out.report = Some(report);
+                    } else {
+                        out.verdict = Verdict::Inconclusive;
+                        out.reason = e;
+                        out.triage = Some(report.verdict);
+                    }
+                }
+                Err(Stop::Fail(e)) => {
+                    out.verdict = Verdict::Fail;
                     out.reason = e;
                 }
                 Err(Stop::Harness(e)) => {

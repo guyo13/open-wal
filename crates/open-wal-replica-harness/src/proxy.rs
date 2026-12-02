@@ -15,8 +15,10 @@
 //! Lines (`<kind> key=value …`):
 //! `session s= t=`, `hello s= d=`, `serving s= from= oldest=`,
 //! `reseed s= oldest=`, `ack s= v=`, `hb s= v=`, `err s= dir=p2r|r2p code=`,
-//! `corrupt s= lsn=`, `cut s= lsn=`, `end s= records=`, `refused t=`,
-//! `partition t=`, `heal t=`, `violation s= what=`.
+//! `corrupt s= lsn=`, `cut s= lsn=`, `dup s= lsn=`, `drop s= lsn=`,
+//! `close s= side=primary|replica t=` (that side closed or reset its
+//! connection), `end s= records= t=`, `refused t=`, `partition t=`, `heal t=`,
+//! `blackhole dir=p2r|r2p|both t=`, `unblackhole t=`, `violation s= what=`.
 //!
 //! # Wire checks (per session)
 //! `SERVING.from == HELLO.d + 1`; `RECORD` LSNs dense from `SERVING.from`;
@@ -27,7 +29,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -47,6 +49,12 @@ struct Inner {
     /// `n > 0`: corrupt the n-th `RECORD` with a non-empty payload from now.
     corrupt_in: Mutex<u64>,
     cut_armed: AtomicBool,
+    dup_armed: AtomicBool,
+    drop_armed: AtomicBool,
+    /// Bit 1: drop primary → replica frames; bit 2: drop replica → primary.
+    blackhole: AtomicU8,
+    /// Sessions whose pumps are still running.
+    active: AtomicUsize,
     file: Mutex<File>,
     pairs: Mutex<Vec<(usize, TcpStream, TcpStream)>>,
     sessions: AtomicUsize,
@@ -86,6 +94,10 @@ impl FaultProxy {
             throttle_bps: AtomicU64::new(0),
             corrupt_in: Mutex::new(0),
             cut_armed: AtomicBool::new(false),
+            dup_armed: AtomicBool::new(false),
+            drop_armed: AtomicBool::new(false),
+            blackhole: AtomicU8::new(0),
+            active: AtomicUsize::new(0),
             file: Mutex::new(open_append(file, false)?),
             pairs: Mutex::new(Vec::new()),
             sessions: AtomicUsize::new(0),
@@ -157,6 +169,63 @@ impl FaultProxy {
         *self.inner.corrupt_in.lock().expect("corrupt") = n;
     }
 
+    /// Forward the next primary → replica `RECORD` twice.
+    pub fn duplicate_next_record(&self) {
+        self.inner.dup_armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Do not forward the next primary → replica `RECORD` (the one after it
+    /// is forwarded: the replica sees a gap).
+    pub fn drop_next_record(&self) {
+        self.inner.drop_armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Blackhole: stop forwarding without closing anything. Frames are still
+    /// read (and, from the replica, still logged — they are what the replica
+    /// claimed), then discarded. With `p2r` the primary's close is not passed
+    /// on to the replica either: the replica sees pure silence.
+    pub fn blackhole(&self, p2r: bool, r2p: bool) {
+        let dir = match (p2r, r2p) {
+            (true, true) => "both",
+            (true, false) => "p2r",
+            (false, true) => "r2p",
+            (false, false) => return,
+        };
+        self.inner
+            .log(&format!("blackhole dir={dir} t={}", now_ms()));
+        self.inner
+            .blackhole
+            .store(u8::from(p2r) | (u8::from(r2p) << 1), Ordering::SeqCst);
+    }
+
+    /// End a blackhole. Frames were discarded, so the sessions that lived
+    /// through it are no longer coherent streams: they are cut.
+    pub fn end_blackhole(&self) {
+        if self.inner.blackhole.swap(0, Ordering::SeqCst) != 0 {
+            self.inner.log(&format!("unblackhole t={}", now_ms()));
+            self.cut_all();
+        }
+    }
+
+    /// Wait until every session's pumps have finished and logged their last
+    /// frames (call it after the nodes are dead, before the validator reads
+    /// the proxy file). A pump that is still blocked after `deadline` is cut.
+    /// Returns whether the drain finished without cutting.
+    pub fn drain(&self, deadline: Duration) -> bool {
+        let end = std::time::Instant::now() + deadline;
+        let mut natural = true;
+        loop {
+            if self.inner.active.load(Ordering::SeqCst) == 0 {
+                return natural;
+            }
+            if natural && std::time::Instant::now() >= end {
+                natural = false;
+                self.cut_all();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Sessions established so far.
     #[must_use]
     pub fn sessions(&self) -> usize {
@@ -213,6 +282,7 @@ fn accept_loop(inner: &Arc<Inner>, listener: &TcpListener) {
             let _ = replica.shutdown(Shutdown::Both);
         }
         inner.log(&format!("session s={s} t={}", now_ms()));
+        inner.active.fetch_add(1, Ordering::SeqCst);
         let inner = Arc::clone(inner);
         std::thread::spawn(move || session(&inner, s, primary, replica));
     }
@@ -222,6 +292,12 @@ fn session(inner: &Arc<Inner>, s: usize, primary: TcpStream, replica: TcpStream)
     let hello: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let back = {
         let (Ok(from), Ok(to)) = (replica.try_clone(), primary.try_clone()) else {
+            inner
+                .pairs
+                .lock()
+                .expect("pairs")
+                .retain(|(id, _, _)| *id != s);
+            inner.active.fetch_sub(1, Ordering::SeqCst);
             return;
         };
         let inner = Arc::clone(inner);
@@ -235,7 +311,8 @@ fn session(inner: &Arc<Inner>, s: usize, primary: TcpStream, replica: TcpStream)
         .lock()
         .expect("pairs")
         .retain(|(id, _, _)| *id != s);
-    inner.log(&format!("end s={s} records={records}"));
+    inner.log(&format!("end s={s} records={records} t={}", now_ms()));
+    inner.active.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Read one whole frame into `buf`. `Ok(false)`: clean end of stream at a
@@ -294,21 +371,30 @@ fn pump_p2r(
         match read_frame(&mut from, &inner.limits, &mut buf) {
             Ok(true) => {}
             Ok(false) => {
+                inner.log(&format!("close s={s} side=primary t={}", now_ms()));
                 // The primary half-closed (or closed): pass the FIN on and let
-                // the other direction drain.
-                let _ = to.shutdown(Shutdown::Write);
+                // the other direction drain — unless this direction is
+                // blackholed (the replica must see silence, not a close).
+                if inner.blackhole.load(Ordering::SeqCst) & 1 == 0 {
+                    let _ = to.shutdown(Shutdown::Write);
+                }
                 return records;
             }
             Err(e) => {
                 if e.kind() == io::ErrorKind::InvalidData {
                     inner.violation(s, "p2r frame length");
                 }
-                close_both(&from, &to);
+                inner.log(&format!("close s={s} side=primary t={}", now_ms()));
+                if inner.blackhole.load(Ordering::SeqCst) & 1 == 0 {
+                    close_both(&from, &to);
+                }
                 return records;
             }
         }
         let mut corrupt_at: Option<usize> = None;
         let mut cut = false;
+        let mut dup = false;
+        let mut skip = false;
         match wire::decode_frame(&buf, &inner.limits) {
             Ok(Decoded::Frame(f, _)) => {
                 if !answered {
@@ -357,10 +443,18 @@ fn pump_p2r(
                                     }
                                 }
                             }
-                            if corrupt_at.is_none() && inner.cut_armed.swap(false, Ordering::SeqCst)
-                            {
+                            let holed = inner.blackhole.load(Ordering::SeqCst) & 1 != 0;
+                            if corrupt_at.is_some() || holed {
+                                // one fault per frame
+                            } else if inner.cut_armed.swap(false, Ordering::SeqCst) {
                                 cut = true;
                                 inner.log(&format!("cut s={s} lsn={}", lsn.0));
+                            } else if inner.dup_armed.swap(false, Ordering::SeqCst) {
+                                dup = true;
+                                inner.log(&format!("dup s={s} lsn={}", lsn.0));
+                            } else if inner.drop_armed.swap(false, Ordering::SeqCst) {
+                                skip = true;
+                                inner.log(&format!("drop s={s} lsn={}", lsn.0));
                             }
                         }
                         Frame::Heartbeat { .. } => {}
@@ -387,8 +481,11 @@ fn pump_p2r(
             close_both(&from, &to);
             return records;
         }
+        if skip || inner.blackhole.load(Ordering::SeqCst) & 1 != 0 {
+            continue;
+        }
         pace(inner, buf.len());
-        if to.write_all(&buf).is_err() {
+        if to.write_all(&buf).is_err() || (dup && to.write_all(&buf).is_err()) {
             close_both(&from, &to);
             return records;
         }
@@ -409,6 +506,7 @@ fn pump_r2p(
         match read_frame(&mut from, &inner.limits, &mut buf) {
             Ok(true) => {}
             Ok(false) => {
+                inner.log(&format!("close s={s} side=replica t={}", now_ms()));
                 let _ = to.shutdown(Shutdown::Write);
                 return;
             }
@@ -416,6 +514,7 @@ fn pump_r2p(
                 if e.kind() == io::ErrorKind::InvalidData {
                     inner.violation(s, "r2p frame length");
                 }
+                inner.log(&format!("close s={s} side=replica t={}", now_ms()));
                 close_both(&from, &to);
                 return;
             }
@@ -445,6 +544,9 @@ fn pump_r2p(
             }
         }
         first = false;
+        if inner.blackhole.load(Ordering::SeqCst) & 2 != 0 {
+            continue; // logged above, then discarded
+        }
         pace(inner, buf.len());
         if to.write_all(&buf).is_err() {
             close_both(&from, &to);

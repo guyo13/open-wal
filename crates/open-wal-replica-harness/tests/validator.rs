@@ -82,6 +82,7 @@ impl Case {
             seed: SEED,
             wal_config: CFG,
             quiesced,
+            never_gives_up: true,
         }
     }
 

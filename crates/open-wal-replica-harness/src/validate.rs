@@ -10,8 +10,8 @@
 //! | 3 | Ack honesty (R4): every `HELLO.d`, `ACK` and replica heartbeat in a proxy file is `≤` that replica's recovered `durable_lsn` |
 //! | 4 | Archive (§11.1): `oldest_lsn` is its starting LSN, the log is complete from there, and it was never told `RESEED_REQUIRED` |
 //! | 5 | Liveness (quiesced runs only): every replica's `durable_lsn` equals the primary's |
-//! | 6 | Nothing RM7a does not drive: no `RESEED_REQUIRED`, no `ERR` from the primary, no `.stale.` directory, every base unchanged |
-//! | 7 | Wire: no proxy `violation`; a replica `ERR` only as `WireCrc` in a session where the proxy corrupted a frame |
+//! | 6 | Nothing RM7a does not drive: no `RESEED_REQUIRED`, no `ERR` from the primary, no `.stale.` directory, every base unchanged; and, for runs with `max_lag: None`, the primary's final `oldest_lsn ≤` (the highest value in each replica's proxy file) `+ 1` |
+//! | 7 | Wire: no proxy `violation`; exactly one `ERR(WireCrc)` from the replica in a session where the proxy corrupted a frame, exactly one `ERR(Contiguity)` in a session where it duplicated or dropped a `RECORD`, and no replica `ERR` anywhere else |
 //!
 //! Verdicts are `PASS 0`, `FAIL 1`, `INCONCLUSIVE 2`, `HARNESS-ERROR 4`. The
 //! validator itself returns only PASS, FAIL or HARNESS-ERROR (a missing or
@@ -95,6 +95,9 @@ pub struct Input {
     pub wal_config: WalConfig,
     /// Whether the run ended quiesced (rule 5 applies).
     pub quiesced: bool,
+    /// Whether the primary ran with `max_lag: None` for the whole run (rule
+    /// 6's retention clause applies: it never gives a replica up).
+    pub never_gives_up: bool,
 }
 
 /// One rule's result.
@@ -254,6 +257,8 @@ struct Link {
     primary_errs: Vec<String>,
     violations: Vec<String>,
     corrupt_sessions: BTreeSet<u64>,
+    /// Sessions in which the proxy duplicated or dropped a `RECORD`.
+    broken_sessions: BTreeSet<u64>,
     replica_errs: Vec<(u64, String)>,
 }
 
@@ -265,6 +270,7 @@ fn read_link(path: &Path) -> Result<Link, String> {
         primary_errs: Vec::new(),
         violations: Vec::new(),
         corrupt_sessions: BTreeSet::new(),
+        broken_sessions: BTreeSet::new(),
         replica_errs: Vec::new(),
     };
     for (i, raw) in lines.iter().enumerate() {
@@ -302,7 +308,11 @@ fn read_link(path: &Path) -> Result<Link, String> {
             "corrupt" => {
                 l.corrupt_sessions.insert(s.ok_or_else(bad)?);
             }
-            "session" | "serving" | "cut" | "end" | "refused" | "partition" | "heal" => {}
+            "dup" | "drop" => {
+                l.broken_sessions.insert(s.ok_or_else(bad)?);
+            }
+            "session" | "serving" | "cut" | "end" | "close" | "refused" | "partition" | "heal"
+            | "blackhole" | "unblackhole" => {}
             _ => return Err(bad()),
         }
     }
@@ -740,15 +750,50 @@ pub fn validate(input: &Input) -> Report {
         for v in link.violations.iter().take(MAX_DETAIL) {
             rules.fail(7, format!("replica {name}: proxy wire check: {v}"));
         }
-        let mut per_session: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut crc: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut contiguity: BTreeMap<u64, usize> = BTreeMap::new();
         for (s, code) in &link.replica_errs {
             if code == "WireCrc" && link.corrupt_sessions.contains(s) {
-                *per_session.entry(*s).or_default() += 1;
+                *crc.entry(*s).or_default() += 1;
+            } else if code == "Contiguity" && link.broken_sessions.contains(s) {
+                *contiguity.entry(*s).or_default() += 1;
             } else {
                 rules.fail(
                     7,
-                    format!("replica {name}: ERR({code}) from the replica in session {s}, where the proxy corrupted nothing"),
+                    format!("replica {name}: ERR({code}) from the replica in session {s}, where the proxy did nothing that calls for it"),
                 );
+            }
+        }
+        for s in &link.corrupt_sessions {
+            let n = crc.get(s).copied().unwrap_or(0);
+            if n != 1 {
+                rules.fail(
+                    7,
+                    format!("replica {name}: the proxy corrupted a RECORD in session {s} and the replica answered {n} ERR(WireCrc), expected exactly 1"),
+                );
+            }
+        }
+        for s in &link.broken_sessions {
+            let n = contiguity.get(s).copied().unwrap_or(0);
+            if n != 1 {
+                rules.fail(
+                    7,
+                    format!("replica {name}: the proxy duplicated or dropped a RECORD in session {s} and the replica answered {n} ERR(Contiguity), expected exactly 1"),
+                );
+            }
+        }
+        // Rule 6, retention: a primary that never gives a replica up never
+        // checkpoints past what that replica acknowledged.
+        if input.never_gives_up {
+            if let Some(p) = &primary {
+                let top = link.acks.iter().map(|(_, v)| *v).max().unwrap_or(0);
+                let oldest = p.oldest_lsn().0;
+                if oldest > top.saturating_add(1) {
+                    rules.fail(
+                        6,
+                        format!("replica {name}: the primary's oldest_lsn is {oldest}, past the highest LSN this replica ever reported ({top}) + 1, with max_lag: None"),
+                    );
+                }
             }
         }
     }
