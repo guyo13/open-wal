@@ -116,6 +116,11 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-02, RM7a review round 2): #66 (replica RM7a) APPROVED at `73603dc` — ready for the owner to merge.**
+  - **Verified by execution:** harness suite ×3 (33 passed, 1 ignored), the N2 build, bounce matrix 6 more runs incl. 3 under `taskset -c 0,1` (27/27 each), replica 168, root 202, clippy, fmt, CI 20/20; the library diff is still the six-line feature gate.
+  - **Eight reviewer mutations** (own patches, `docs/mutation-rows/seed/m66b.py`) all fail: no SIGSTOP ⇒ INCONCLUSIVE; receiver `idle_timeout` off, shipper ACK timeout × 1000, heartbeat `last_lsn`, receiver contiguity removed ⇒ FAIL in `link` (all four survived round 1); bound ignores `acked` ⇒ FAIL rules 4 and 6 (was INCONCLUSIVE); release on capture ⇒ `n1`; `pinned` ignored ⇒ `archive`.
+  - **Not re-run:** N4, N5 beyond the suite; the scheduled workflow; the proxy-drain fix (read only).
+  - **Next:** owner merges #66; then RM7b (LazyFS power-loss headline, EIO split-batch failure, replica poison, a driven re-seed), on the same harness.
 - **LATEST (2026-12-02, RM7a review round 1): #66 (replica RM7a, multi-process harness) reviewed at `7dc20e8` — needs work, harness only; no defect found in the library.**
   - **Verified:** root and replica tests unchanged; the only library change is the six-line feature-gated N2 block. Harness suite ×3 (28 passed, 1 ignored), the N2 build, bounce matrix 11 runs incl. 3 under `taskset -c 0,1` (27/27 each), replica 168, root 202, clippy, fmt, CI 20/20. The agent's ten deviations are accepted. N1–N5 were not re-derived by the reviewer in this round.
   - **Independent review** (13 own mutations, repeat runs): no blocker, no non-PASS on the unmodified build.
