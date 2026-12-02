@@ -118,7 +118,15 @@ The entire value of this component is **correct behavior under crashes and fault
 
 - **LATEST (2026-12-02): #65 (replica RM6) MERGED to `main` as `898809d` (squash), on the owner's instruction.**
   - **Owner request: keep the mutation cases for the future mutation-testing harness (issue #58).** The reviewer's patches are now checked in under `docs/mutation-rows/` (raw scripts for #56, #59, #63, #65 and the RM6 independent review; an index of rows whose patches were not kept; the mutations known to survive the RM6 model). From RM7 on, every review adds its patches there.
-  - **Next:** RM7, the §15.8 multi-process harness and fault injection (§15.5).
+  - **RM7 split, RM7a DISPATCHED** (`docs/kickoff_i_replica_rm7a.md`): RM7a = the multi-process harness (new unpublished crate `crates/open-wal-replica-harness`), bounce matrix, SIGKILL matrices, wire corruption, partitions, five negative controls. RM7b (later) = the same harness on LazyFS and under the EIO shim, replica poison, a driven re-seed.
+  - **Critique pass 1** (independent): 5 blockers and 8 majors in the draft, all fixed:
+    - the ack ledger is not dense on a correct build (a kill between `commit` and the ledger write; partly written batches) ⇒ `START` lines per incarnation and an incarnation rule for unledgered LSNs;
+    - nothing stopped the workload while shipping continued, so liveness was undefined ⇒ a quiesce control;
+    - `Receiver::run` cannot be stopped by SIGTERM (confirmed by experiment) ⇒ the replica binary runs its own accept loop over `serve_connection`;
+    - the release-on-capture control was vacuous by timing ⇒ a hold point, wait for the replica's ACK, kill, validate without restart;
+    - ACK-before-commit had a window of microseconds under process crash ⇒ the test feature ACKs after each append;
+    - `pinned` is inert without `max_lag`; no re-seed can be driven from outside; "mid cutover" is not observable ⇒ an archive cell with a lag policy, no re-seed in RM7a, a "cutover storm" phase.
+  - **One allowed `src/` change in RM7a:** an off-by-default Cargo feature `inject_ack_before_commit` in the replica crate (negative control N2), modelled on the WAL's `inject_no_dir_fsync`.
 - **LATEST (2026-12-01, RM6 review round 2): #65 (replica RM6) APPROVED at `6e09496` — ready for the owner to merge.**
   - **Verified by execution:** replica 168 passed ×3, root 202, clippy, fmt; 2,000 random scripts clean (92 s); the model binary 20/20 and 20/20 pinned; CI 14/14; no `src/` change.
   - **Seven reviewer mutations** (separate worktree, whole model binary each) all fail a directed script and the random test: `acked + 1`, margin ignored, hold term `s + 1`, `needs_reseed` never set, `run` not returning on `RESEED_REQUIRED`, hold never released, bound capped at `durable`. In round 1 five of them passed everything.
