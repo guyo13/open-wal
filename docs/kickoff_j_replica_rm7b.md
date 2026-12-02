@@ -5,8 +5,9 @@ uses it for the faults RM7a could not produce: **power loss** (LazyFS), a **fail
 `fdatasync`**, a **poisoned replica**, and a **re-seed driven from outside**. It finishes
 §15.5.
 
-**Prerequisite:** kickoff K (the WAL syncs the recovered active segment before `open` reports
-`durable_lsn`) is on `main`. Check `docs/kickoff_k_wal_recovered_tail_sync.md` exists there
+**Prerequisite:** kickoff K (`open` syncs every recovered segment and the directory before it
+reports `durable_lsn`; note that an EIO shim armed before a node opens an existing log now
+sees those syncs first) is on `main`. Check `docs/kickoff_k_wal_recovered_tail_sync.md` exists there
 and the rule is in root `CLAUDE.md`. If it is not, stop and say so: cell A4 below fails
 without it, and that failure is the WAL's, not the harness's.
 
