@@ -137,6 +137,13 @@ the next exists (true only given this rule: an empty-prefix roll seals without a
 ## Docs
 - `docs/wal_design_v7.md`: a changelog entry (durability fix, no format or API change); the
   rule in §8.1 / §8.2; the spec text listed above; §14.4 rows for K1–K3; §14.12 / §14.13 rows.
+- **Prior art (added after dispatch, owner agreed):** cite in §18 and from the new rule:
+  PostgreSQL's "Recursively fsync PGDATA at startup after a crash" (2014 patch, committed 2015
+  as `2ce439f3`: the same bug and the same fix), the later cost complaints and the `syncfs`
+  option, KAFKA-10101 (the same class of bug), Rebello et al. ATC 2020 (recover from on-disk
+  state only; a failed fsync can mark pages clean), RocksDB's 2022 lost-buffered-writes crash
+  tests. Add a deferred entry: a clean-shutdown marker to skip the open-time sync (PostgreSQL
+  and Kafka both have one); deferred because it adds crash states and is only an optimisation.
 - Root `CLAUDE.md`: the fsync-discipline rule ("recovery: `open` syncs every retained segment
   and the directory before it reports `durable_lsn`"), the "no parent fsync" wording, and a
   LATEST status entry with the mutation table and the measured costs.
