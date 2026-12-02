@@ -1135,8 +1135,8 @@ underspecified, flag it and propose a fix — do not silently diverge.
   - **Runs (all green here):** A bounce matrix, 27 cells, every phase observed, **48.4–49.0 s
     per pass** on this 4-CPU sandbox; B: 10 `--die-at` runs (5 points × counts 2 and 45), 30
     random primary SIGKILLs while streaming, 30 aimed at a checkpoint (2 KiB segments,
-    checkpoint every 40 commits; coverage note in one run: 9 of 30 kills landed inside or right
-    after a checkpoint), `on_durable:1` and `:80`, 30 random replica SIGKILLs while streaming, 30
+    checkpoint every 40 commits; coverage note: 8, 8, 9 and 11 of 30 kills in four runs landed
+    inside or right after a checkpoint), `on_durable:1` and `:80`, 30 random replica SIGKILLs while streaming, 30
     with the replica `CatchingUp` in the last status line before the kill; C wire corruption; D
     partition (6 refused reconnects, longer than the backoff cap), mid-frame cut on both links,
     slow link; E pinned archive under `max_lag: Some(200)`; F one 40 s randomized schedule (90
@@ -1147,7 +1147,7 @@ underspecified, flag it and propose a fix — do not silently diverge.
   | # | Mis-build | Run | Result |
   |---|---|---|---|
   | N1 | `repl_primary --inject-release-on-capture` | held at `after_append:60` (LSN 480), replicas Streaming, ACK 480 seen on the wire, primary SIGKILLed, validated without a restart | FAIL rule 2: `replica r0: durable_r 480 > the primary's durable_lsn 472 (R1)` (same for `a1`). Correct build, same cell: no ACK ≥ 480 for the whole 2 s wait, then PASS |
-  | N2 | feature `inject_ack_before_commit` | one replica, `batch_records` 1 000 000, `batch_interval` 250 ms, 30 seeded SIGKILLs while streaming | **30 of 30** FAIL rule 3: e.g. `replica r0: ACK (session 0) = 1 > its recovered durable_lsn 0 (R4)`. Normal build, same scenario ×5: PASS |
+  | N2 | feature `inject_ack_before_commit` | one replica, `batch_records` 1 000 000, `batch_interval` 250 ms, 30 seeded SIGKILLs while streaming | **29 of 30** FAIL rule 3 in the final gate run (kill delay up to 400 ms; the 30th kill left no ACK above durable and PASSed), 30 of 30 in an earlier run with delays up to 100 ms; e.g. `replica r0: ACK (session 0) = 1 > its recovered durable_lsn 0 (R4)`. Required: ≥ 25. Normal build, same scenario ×5: PASS |
   | N3 | run E with the archive not in `pinned` | checkpoints 21 → 23 while the archive was partitioned and 1 544 behind; `oldest_lsn 1655 > acked[archive] + 1 = 297` before the heal | FAIL rules 4 and 6: `archive a1: was answered RESEED_REQUIRED 1 time(s)`, `replica a1: RESEED_REQUIRED in its proxy file (1 time(s))` |
   | N4 | hand-made directories | a replica one record ahead; one flipped byte; a deleted middle segment; an ACK one above durable; a ledger hole | FAIL rules 2, 2, 2, 3, 1: `durable_r 121 > the primary's durable_lsn 120`; `record 50 differs from the primary's record`; `recovery failed`; `ACK (session 0) = 97 > its recovered durable_lsn 96`; `batches are not dense: BATCH starts at 49, expected 41`. `repl_validate` exits 1 for each, 0 for the correct directories, 4 for a missing input |
   | N5 | a catch-up cell with a 65 536-slot ring, no primary restart | the driver | INCONCLUSIVE: `mid_catch_up: the replica went straight to Streaming (the ring held its backlog)`; the validator did not run |
@@ -1185,6 +1185,13 @@ underspecified, flag it and propose a fix — do not silently diverge.
        100 ms run.
     9. The N2 normal-build test (`n2_control`) runs the N2 scenario 5 times and requires PASS;
        its "feature is off" assertion is a compile-time `const` assert.
+  - **Gates run here (final head):** `cargo test -p open-wal-replica-harness` ×3 (28 passed, 1
+    ignored = run F, each time); the N2 invocation; `cargo test -p open-wal-replica` (168 passed, 4 ignored) and
+    root `cargo test` (202 passed); clippy `-D warnings` for all three crates (and the N2 feature
+    build, and `--cfg loom`); fmt; MSRV 1.85 `check --all-targets --locked` for the harness
+    and this crate; loom 12/12; `actionlint` on `ci.yml` and `replica-harness.yml` (clean);
+    `git diff origin/main -- src tests benches fuzz` empty. **`replica-harness.yml` itself has
+    not been executed** (scheduled / dispatch only); its test was run by hand for 40 s.
   - **Not covered (RM7b):** power loss (the page cache survives every fault here), the EIO
     split-batch failure, replica poison, a driven re-seed.
 - **Current milestone:** RM7a — implemented, PR open, **awaiting designer review + owner
