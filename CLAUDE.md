@@ -116,6 +116,12 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-02, kickoff K review round 1): #67 (`open` syncs the recovered log) reviewed at `417b2ee` — fix correct; needs one test.**
+  - **Verified by execution:** root 202 (205 with `fuzzing`), clippy (both), fmt; K1a–K1d on a local LazyFS mount with the eleven existing LazyFS tests; K2, the two other strace scripts, K3; replica 168, harness 33; CI 21/21. The `src/` diff is `sync_recovered_log` in `recover_all` plus comments and the `FsyncFailed` wording.
+  - **15 reviewer mutations** (`docs/mutation-rows/seed/m67.py`): 13 fail K1, K2 or K3. Two survive: directory fsynced before the data syncs (accepted, no order is specified), and **the sync skipped when recovery truncated a torn tail** (found by the independent reviewer, reproduced).
+  - **Required:** a K2 case with a torn tail in a three-segment log. **Requested:** a K2 discard-path case; the script's hard-coded `target/debug`; one spec line on `Io` from reopening a sealed segment.
+  - **Not re-run:** costs, fuzz smoke, MSRV, macOS.
+  - **Owner decisions still open:** F6 (parent fsync on a recovering `open`), the torn-write test kickoff (F2 / F3 / F4), F1's limit for a failed commit.
 - **LATEST (2026-12-02, audit): a crash-consistency audit of the WAL against the published bug catalogues found more holes of the same kind. NOTHING FIXED; owner decisions pending.** Report: `docs/research/crash_consistency_audit.md` (34 patterns × 11 filesystem sequences); experiments: `docs/research/audit_experiments.rs` (re-run by the designer: E1–E3 reproduce on fabricated file states).
   - **F2, stale records resurrected (D10 / D6):** recovery accepts a clean end (an all-zero header) without checking that the rest of the active segment is zero. If an unacknowledged multi-block batch persists without its first block, or a crash interrupts `zero_to_eof`, valid stale records stay beyond the tail; the next commit of the same size bridges to them. Reproduced: after `commit → Ok(4)` the live reader yields 13 records and a restart reports `durable = 13`. **Not shown:** that a real filesystem produces that disk state.
   - **F3, false `TornMidLog` (D9):** an unacknowledged batch that persists with a middle block missing is classified as mid-log corruption, and `open` fails. The format cannot tell that from corruption of acknowledged data. Reproduced on a fabricated state.
