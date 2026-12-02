@@ -1111,8 +1111,14 @@ replaces the never-used `SnapshotFailed`).
   promotion runbook + former-primary rejection (§12.2). No protocol change.
   *§15.3 promotion, rejoin-rejected, archive replica; kickoff G.*
 - **RM6** — model/oracle test (§15.4). *Kickoff H.*
-- **RM7** — fault injection: the LazyFS divergence headline + crash matrices (§15.5), built on
-  the §15.8 multi-process harness (the harness itself is an RM7 deliverable).
+- **RM7** — fault injection (§15.5), built on the §15.8 multi-process harness. Split in two:
+  - **RM7a** (kickoff I, `docs/kickoff_i_replica_rm7a.md`) — the harness itself (the
+    `open-wal-replica-harness` crate) and everything that needs real processes but no special
+    filesystem: the bounce matrix, the SIGKILL matrices, wire corruption, partition and
+    mid-frame cut, the archive under a lag policy, and negative controls N1–N5.
+  - **RM7b** (a later kickoff) — the same harness with the primary on LazyFS (the power-loss
+    headline), under the EIO shim (split-batch commit failure on the primary; replica poison),
+    and a driven re-seed.
 - **RM8** — hardening: fuzz the wire decoder; the soak = the §15.8 harness run for hours
   (primary + 2 replicas + 1 archive replica); CI.
 
@@ -1302,6 +1308,26 @@ available to the implementer or the reviewer): dispatch it once after merge.
   hold after every recovery; INCONCLUSIVE ≠ PASS (same discipline as M8).
 - **Wire corruption:** flip bytes on the socket ⇒ `WireCrc`, no append, converges after reconnect.
 - **Partition/backoff:** partition mid-stream; heal; converges; no duplicate at resume.
+
+**What RM7a covers, and what waits for RM7b (as built).**
+- **RM7a (done by the §15.8 harness, no special filesystem):** the SIGKILL matrices, wire
+  corruption, partition / backoff and a mid-frame cut; and the headline's **process-crash
+  form** (N1): a primary held between `append` + `capture` and `commit` ships nothing, while a
+  mis-built one that releases on capture leaves the replicas durable past the primary.
+  - *Primary:* every kill point (`after_append`, `after_commit_before_ledger`,
+    `after_ledger_before_on_commit`, `after_on_commit`, `at_cutover`) at an early and a late
+    count; 30 seeded random-time SIGKILLs while streaming ("mid-send"); 30 aimed at a
+    checkpoint of a log of many small segments ("mid checkpoint").
+  - *Replica:* `on_durable` (after its `fdatasync`, before the ACK) at an early and a late
+    count; 30 seeded random-time SIGKILLs while streaming and 30 while catching up.
+    **"Before / after `append`" and "mid-`commit`" on the replica are reached statistically by
+    the random kills, not by a hook:** those points are inside `Receiver`, and RM7a adds no
+    hook to `src/`.
+- **RM7b (not done; the page cache survives every RM7a fault):** the LazyFS power-loss
+  headline and its negative control; the EIO split-batch commit failure on the primary; the
+  replica-poison scenario (a failed replica `commit` ⇒ `ERR(Poisoned)`); a driven re-seed
+  (RM7a has no way to call `begin_reseed` from outside the primary, so its runs never
+  re-seed).
 
 ### 15.6 Definition of done
 Every R1–R9 has a passing test; §15.5 headline + negative control pass; §15.4 oracle
@@ -1612,6 +1638,89 @@ fd / RSS / disk monitors of WAL §14.10; a short run is never the soak gate.
 
 **Not covered here:** power loss (that is the LazyFS headline, §15.5, and H1), and promotion
 (a scenario test, §15.3; the harness may add it later).
+
+#### 15.8.1 As built (RM7a, kickoff I)
+
+Where this differs from the text above, this subsection is what exists.
+
+- **A crate of its own:** `crates/open-wal-replica-harness` (`publish = false`, a workspace
+  member but not a default one; depends on `open-wal` and `open-wal-replica` by path, plus
+  `libc`). Nothing test-only was added to the published crates' `src/bin`. It holds the
+  binaries `repl_primary`, `repl_replica`, `repl_validate`, a library (driver, fault proxy,
+  file readers, validator) and the tests that run them.
+- **The primary's ledger** is `START <incarnation> <recovered durable_lsn>` (written and
+  fsynced before the first append; the driver increments the incarnation at every start) and
+  `BATCH <incarnation> <first_lsn> <last_lsn>` (after `commit() → Ok`, fsynced, **before**
+  `on_commit`). The payload is a pure function of `(seed, incarnation, lsn)`; its length
+  varies and includes 0 and `max_record_size`.
+- **The proxy file replaces the replica's own ledger.** The fault proxy forwards frame by
+  frame (parsing the original bytes with the crate's `wire` module) and appends, before it
+  forwards: session starts, `HELLO.d`, the first answer (`SERVING{from, oldest}` /
+  `RESEED_REQUIRED`), every `ACK` and replica heartbeat, every `ERR` with its direction. That
+  file is the ACK ledger: it is written by the driver's process, so the validator does not
+  trust the replica's own account, and it survives any node being killed. The proxy also
+  checks, per session, `SERVING.from == HELLO.d + 1` and dense `RECORD` LSNs. Controls: pass,
+  partition (refuse + cut), heal, delay, throttle, cut in the middle of the next `RECORD`,
+  flip one payload byte of the n-th non-empty `RECORD` (original CRC kept), set upstream. The
+  replica binds port 0 on every start; the proxy's own address never changes.
+- **Quiesce.** The driver writes `quiesce` to the primary's control file; the primary stops
+  appending, keeps polling and heartbeating, and reports `quiesced durable=D`. A run ends:
+  heal everything, quiesce, wait until every link's proxy file shows an ACK or heartbeat equal
+  to `D`, SIGTERM all, validate.
+- **Kill and hold points** (`--die-at <point>:<n>` aborts at the n-th time the point is
+  reached; `--hold-at` reports `hold point=… lsn=…` and blocks there): `after_append`,
+  `after_commit_before_ledger`, `after_ledger_before_on_commit`, `after_on_commit`,
+  `at_cutover` (the loop saw a replica go `CatchingUp → Streaming` between two consecutive
+  status samples); on the replica `on_durable:<n>`, in the binary's own test-only
+  `DurabilityObserver`.
+- **Phases, observed from the primary's status file (never an oracle):**
+  - `streaming`: a status line shows the replica `Streaming`, and a later one shows it
+    `Streaming` with a higher `acked`;
+  - `mid_catch_up`: the replica is partitioned until it is 800 records behind a 32-slot ring,
+    then healed; observed = `CatchingUp` in the last status line before the fault and, for
+    faults that do not kill the primary, no `Streaming` line before its session ends (the
+    first `Connecting`, or `Joining` when the reconnect was faster than one status sample);
+  - **`cutover_storm` replaces "mid cutover"**, which is one `attach` inside one `poll` and
+    cannot be observed from outside: a 4-slot ring under 8-record batches, so every commit
+    evicts every replica; observed = `catch_up_events` rose by at least 5 within 2 s. For the
+    primary as target the `at_cutover` kill point is used as well (run B).
+- **The bounce matrix is target {primary, replica, archive} × fault {SIGTERM, SIGKILL, pause}
+  × phase {streaming, mid catch-up, cutover storm}: 27 cells, run serially.** It no longer
+  crosses every target with "mid checkpoint": that phase exists only on the primary and is
+  run B's "30 SIGKILLs aimed at a checkpoint". The matrix runs with `max_lag: None`, where
+  **`pinned` has no effect** (rows 5 and 7 of §11 give the same term); the archive's pin is
+  exercised by run E (`max_lag: Some(m)`, the archive partitioned beyond the lag across at
+  least two checkpoints) and its negative control N3.
+- **Matrix timing:** heartbeat 50 ms, `io_timeout` 500 ms, receiver `idle_timeout` 1 s,
+  reconnect backoff 10 ms → 200 ms. A pause lasts longer than `max(3 × heartbeat,
+  io_timeout)` for a replica and longer than `idle_timeout` for the primary.
+- **Validator rules as built.** Rules 1–5 are the ones above, with these precisions:
+  - rule 1 also checks the ledger's shape (every incarnation begins with `START`,
+    incarnations increase, the batches of one incarnation are dense and begin at its
+    `START.durable + 1`, no `START.durable` below an earlier ledgered LSN) and the primary's
+    own records against the derived payloads;
+  - rule 2 assigns every LSN one incarnation — the one whose `START.durable < lsn ≤` the next
+    incarnation's `START.durable` (the last incarnation owns everything above its `START`),
+    which covers ledgered batches, records written but never ledgered, and the tail after the
+    final line, without assuming that tail survived — and compares each replica record with
+    the derived payload and, where the primary still holds the LSN, with the primary's bytes;
+  - rule 3 covers `HELLO.d`, `ACK` and replica heartbeats;
+  - **rule 6 (new): nothing RM7a does not drive** — no `RESEED_REQUIRED` and no `ERR` from
+    the primary in any proxy file, no `.stale.` directory, every base unchanged (RM7a runs
+    never re-seed, and with `max_lag: None` a correct primary never strands a replica);
+  - **rule 7 (new): the wire** — no proxy check failed, and a replica `ERR` appears only as
+    `WireCrc` in a session where the proxy corrupted a frame.
+  A missing or unreadable input is HARNESS-ERROR; a phase not observed or a missed deadline
+  is INCONCLUSIVE (from the driver); neither is ever PASS or FAIL.
+- **Negative controls as built:** N1 release on capture (`repl_primary
+  --inject-release-on-capture`, held at `after_append`, validated without a restart ⇒ rule
+  2); N2 ACK before commit (the off-by-default `inject_ack_before_commit` feature of
+  `open-wal-replica`, 30 replica SIGKILLs ⇒ rule 3); N3 the archive left out of `pinned` ⇒
+  rules 4 and 6; N4 hand-made directories ⇒ rules 2, 2, 2, 3, 1; N5 a catch-up cell in which
+  no catch-up happens ⇒ INCONCLUSIVE.
+- **Where it runs:** per PR, `replica — multi-process harness (§15.8, RM7a)` in `ci.yml`
+  (blocking; N2 is its own step). Scheduled: `replica-harness.yml` (randomized schedules,
+  nightly + dispatch).
 
 ## 16. Deferred (explicit)
 - **Sync replication** (barrier gating client acks) — surface in §13; v2.

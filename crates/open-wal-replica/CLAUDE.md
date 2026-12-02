@@ -275,7 +275,8 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM4** | re-seed (§10): `Receiver::open_seeded` (stale-log set-aside + `options().seed(..)` cold start) and the primary's re-seed hold (`begin_reseed` / `end_reseed` / `replica_needs_reseed` / `retention_floor`) | §15.3 re-seed, kickoff E E1–E10 + all mutation rows |
 | **RM5** | checkpoint bound (§11): `RetentionPolicy` / `CheckpointBound` / `Shipper::checkpoint_bound` / `replica_seen`; promotion and former-primary rejection proven by scenario tests (§12); the operator runbook (`book/src/replication.md`) | §15.3 archive / promotion / former-primary, kickoff G G1–G6 + all mutation rows |
 | **RM6** | model/oracle harness: `tests/model/mod.rs` (proptest-free executor, reused by RM8's fuzz target) + `tests/model_oracle.rs` | §15.4, kickoff H directed scripts + corpus test + all mutation rows |
-| **RM7** | fault injection: LazyFS replica-never-ahead headline + negative control, split-batch, SIGKILL matrices, wire corruption, partition | §15.5 |
+| **RM7a** | the §15.8 multi-process harness (`crates/open-wal-replica-harness`: `repl_primary` / `repl_replica` / `repl_validate`, fault proxy, driver, validator) and the process-level faults: bounce matrix, SIGKILL matrices, wire corruption, partition, mid-frame cut, archive under a lag policy | §15.5 (process part), §15.8, kickoff I runs A–E + negative controls N1–N5 |
+| **RM7b** | the same harness on LazyFS (replica-never-ahead power-loss headline + negative control), under the EIO shim (split-batch commit failure, replica poison), and a driven re-seed | §15.5 (rest) |
 | **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
 
 ### The RM2 gate (do not skip)
@@ -308,8 +309,15 @@ durability half of R1 is proven by the RM7 LazyFS headline (§15.7.6) — never 
   `e9_target_*` tests of `tests/reseed.rs` and checks the order of `open_seeded`'s directory
   syscalls (needs `strace` + `python3`; exits 77 — not a pass — without strace). CI: the
   `replica — §10.1 directory ops (strace, E9)` job in `ci.yml`, per-PR, blocking.
-- Fault injection (RM7) needs the same LazyFS/FUSE Linux environment as the WAL's §14.4. If
-  unavailable, say so and leave the gate open — never fake or skip it.
+- **RM7a extra:** the multi-process harness is its own crate, `crates/open-wal-replica-harness`
+  (see its `README.md`): `cargo test -p open-wal-replica-harness`, plus the N2 build
+  `cargo test -p open-wal-replica-harness --features inject_ack_before_commit --test n2`. The
+  `inject_ack_before_commit` feature of **this** crate exists only for that control (a receiver
+  that ACKs right after `append`): off by default, compiled out otherwise, **never enable it in
+  a real build**. CI: `replica — multi-process harness (§15.8, RM7a)` (per-PR, blocking) and the
+  scheduled `replica-harness.yml`.
+- Fault injection on a filesystem (RM7b) needs the same LazyFS/FUSE Linux environment as the
+  WAL's §14.4. If unavailable, say so and leave the gate open — never fake or skip it.
 
 ---
 

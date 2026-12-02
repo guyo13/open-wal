@@ -1,0 +1,46 @@
+# Mutation rows — seed material for the mutation-testing harness (issue #58)
+
+A mutation row is a deliberate bug plus the test that must fail under it. Until issue #58 is
+built, rows are applied by hand: by the implementing agent (table in the PR), and again by the
+reviewer with separate patches. This directory keeps the **reviewer's** patches so the harness
+can start from them instead of re-deriving them.
+
+**Status of these files: raw.** They are the scripts as they ran. Each holds
+`(file, old text, new text)` substitutions that must match exactly once. They carry
+scratch-directory paths and were written against the head named below; text may have drifted
+since. Converting them to patch files plus a manifest (`mutation → test that must fail →
+expected message`) is the first job of issue #58.
+
+| File | PR / milestone | Written against | Rows |
+|---|---|---|---|
+| `seed/m56.py` | #56, WAL v7.2 (`reader_at`) | `a0c47bb^` | 9: `reader_at` rules, `position()` |
+| `seed/m59.py` | #59, replica RM3 (catch-up) | `fb67914` | 22: join steps, ceiling, slot handshake, ring ordering, reader position |
+| `seed/m63.py` | #63, replica RM4 (re-seed) | `4a05ead` | 17: `open_seeded` keep / set-aside, fsync order, hold, `needs_reseed` |
+| `seed/m65.py` | #65, replica RM6, round 1 | `8f0bd39` | 6: release on capture, R6 both ways, kept stale log, hold and ack ignored by the bound |
+| `seed/m65b.py` | #65, round 2 | `6e09496` | 7: `acked + 1`, margin ignored, hold `s + 1`, `needs_reseed` never set, `run` ignores `RESEED_REQUIRED`, hold never released, bound capped at `durable` |
+| `seed/m_rm7a.py` | RM7a, multi-process harness (implementing agent's rows) | the RM7a PR head | controls N1–N5 (a flag, a feature, a configuration, hand-made files, a cell: recorded as commands) and 3 source rows run against the harness: `capture` also releases, the decoder skips the `RECORD` CRC, `pinned` not exempt from `max_lag` |
+| `seed/rm6_independent_review*.py` | #65, independent reviewer | `8f0bd39` | 26 across `shipper.rs`, `receiver.rs`, `wire.rs` (the `_strict` copy also carries the harness assert that was then adopted) |
+
+## Rows whose patches were not kept (the tables are the record)
+- **#62, WAL §8.4.1 parent-directory fsync:** 7 rows; table in root `CLAUDE.md` (kickoff F entry) and the PR.
+- **#64, replica RM5 (`checkpoint_bound`):** 12 round-1 rows and 5 round-2 rows; described in root `CLAUDE.md` and the PR reviews.
+- **#53, replica RM0–RM2 (ring, loom):** the §15.7.5 rows L1–L6b and four ordering rows; spec §15.7 and the PR.
+- **Implementing agents' own rows:** in each PR description (#56, #59, #62, #63, #64, #65) and `crates/open-wal-replica/CLAUDE.md`.
+
+## Mutations known to survive the RM6 model harness (not claimed there)
+Recorded so the harness does not report them as regressions, and so later milestones can pick
+them up:
+
+| Mutation | Why it survives | Where it is or should be caught |
+|---|---|---|
+| catch-up ceiling = `wal.last_lsn()` | not observable in a process-crash model | RM3 T8b (EIO shim); RM7 |
+| receiver ACKs `w − 1`, or never sends ACK | heartbeats carry the true watermark | a wire-level ACK lower bound (not built) |
+| hold released on any Serve | the model never re-seeds with the old incarnation connected | RM4 `e6_hold_release` |
+| `acked` not lowered on a lower HELLO | the model never wipes a replica | RM2 `acked_drops_when_a_wiped_replica_says_hello` |
+| primary heartbeat carries a wrong watermark | the receiver ignores the field | not built |
+| frame decoder skips the record CRC | the proxy uses the crate's own decoder; nothing corrupts the wire | **RM7a run C** (`seed/m_rm7a.py` `decoder_skips_record_crc`: validator rule 2); RM8 decoder fuzz |
+| receiver silently ignores a duplicate LSN | equivalent unless the primary also misbehaves | RM2 P2 (fake primary) |
+| reader position used without the cursor check | equivalent (falls back to `reader_from`) | RM3 T18 |
+
+## Rule for new work
+Every review from RM7 on adds its reviewer patches here in the same commit as the ledger entry.

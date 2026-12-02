@@ -1,0 +1,454 @@
+//! The fault proxy: a loopback TCP forwarder for one primary → replica link.
+//!
+//! The primary dials the proxy's fixed listen address; the proxy dials the
+//! replica's current port (which changes on every replica start). It forwards
+//! **frame by frame**: each frame's original bytes are parsed with
+//! `open_wal_replica::wire`, and then the copy is forwarded, mutated or cut.
+//!
+//! # The proxy file is the ACK ledger
+//! Every session start, `HELLO.d`, first answer, `ACK`, replica heartbeat and
+//! `ERR` is appended to a per-link file **before** the frame is forwarded.
+//! The file is written by the driver's process, not by a node, so it survives
+//! any node being killed, and it does not depend on the receiver's own account
+//! of what it acknowledged.
+//!
+//! Lines (`<kind> key=value …`):
+//! `session s= t=`, `hello s= d=`, `serving s= from= oldest=`,
+//! `reseed s= oldest=`, `ack s= v=`, `hb s= v=`, `err s= dir=p2r|r2p code=`,
+//! `corrupt s= lsn=`, `cut s= lsn=`, `end s= records=`, `refused t=`,
+//! `partition t=`, `heal t=`, `violation s= what=`.
+//!
+//! # Wire checks (per session)
+//! `SERVING.from == HELLO.d + 1`; `RECORD` LSNs dense from `SERVING.from`;
+//! nothing unparseable. A breach is a `violation` line, which the validator
+//! fails on.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use open_wal_replica::wire::{self, Decoded, Frame, LEN_PREFIX, Limits, RECORD_FIXED};
+
+use crate::files::{append_line, open_append};
+use crate::proc::now_ms;
+
+struct Inner {
+    listen: SocketAddr,
+    upstream_port: AtomicU16,
+    refusing: AtomicBool,
+    stop: AtomicBool,
+    delay_us: AtomicU64,
+    throttle_bps: AtomicU64,
+    /// `n > 0`: corrupt the n-th `RECORD` with a non-empty payload from now.
+    corrupt_in: Mutex<u64>,
+    cut_armed: AtomicBool,
+    file: Mutex<File>,
+    pairs: Mutex<Vec<(usize, TcpStream, TcpStream)>>,
+    sessions: AtomicUsize,
+    limits: Limits,
+}
+
+impl Inner {
+    fn log(&self, line: &str) {
+        let mut f = self.file.lock().expect("proxy file");
+        // A proxy that cannot write its ledger must not forward silently.
+        append_line(&mut f, line).expect("write the proxy file");
+    }
+
+    fn violation(&self, s: usize, what: &str) {
+        self.log(&format!("violation s={s} what={}", what.replace(' ', "_")));
+    }
+}
+
+/// A fault proxy for one link. Dropping it stops it.
+pub struct FaultProxy {
+    inner: Arc<Inner>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl FaultProxy {
+    /// Listen on a fresh loopback port and log to `file` (appended). No
+    /// upstream is set: connections are refused until
+    /// [`set_upstream`](FaultProxy::set_upstream).
+    pub fn start(file: &Path, max_payload: u32) -> io::Result<FaultProxy> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let inner = Arc::new(Inner {
+            listen: listener.local_addr()?,
+            upstream_port: AtomicU16::new(0),
+            refusing: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            delay_us: AtomicU64::new(0),
+            throttle_bps: AtomicU64::new(0),
+            corrupt_in: Mutex::new(0),
+            cut_armed: AtomicBool::new(false),
+            file: Mutex::new(open_append(file, false)?),
+            pairs: Mutex::new(Vec::new()),
+            sessions: AtomicUsize::new(0),
+            limits: Limits::new(max_payload),
+        });
+        let i2 = Arc::clone(&inner);
+        let accept = std::thread::spawn(move || accept_loop(&i2, &listener));
+        Ok(FaultProxy {
+            inner,
+            accept: Some(accept),
+        })
+    }
+
+    /// The address the primary dials. It never changes.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.inner.listen
+    }
+
+    /// Point the proxy at the replica's current port.
+    pub fn set_upstream(&self, port: u16) {
+        self.inner.upstream_port.store(port, Ordering::Release);
+    }
+
+    /// Partition: refuse new connections and cut every live one.
+    pub fn partition(&self) {
+        self.inner.refusing.store(true, Ordering::SeqCst);
+        self.inner.log(&format!("partition t={}", now_ms()));
+        self.cut_all();
+    }
+
+    /// Heal a partition.
+    pub fn heal(&self) {
+        self.inner.log(&format!("heal t={}", now_ms()));
+        self.inner.refusing.store(false, Ordering::SeqCst);
+    }
+
+    /// Cut every live connection (new ones are still accepted).
+    pub fn cut_all(&self) {
+        for (_, a, b) in self.inner.pairs.lock().expect("pairs").iter() {
+            let _ = a.shutdown(Shutdown::Both);
+            let _ = b.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Delay every forwarded frame by `d` (zero: off).
+    pub fn set_delay(&self, d: Duration) {
+        self.inner
+            .delay_us
+            .store(d.as_micros() as u64, Ordering::Release);
+    }
+
+    /// Throttle each direction to `bytes_per_sec` (0: off).
+    pub fn set_throttle(&self, bytes_per_sec: u64) {
+        self.inner
+            .throttle_bps
+            .store(bytes_per_sec, Ordering::Release);
+    }
+
+    /// Cut the link in the middle of the next primary → replica `RECORD`:
+    /// half of the frame is forwarded, then both sides are closed.
+    pub fn cut_next_record(&self) {
+        self.inner.cut_armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Flip one payload byte of the `n`-th (`n ≥ 1`) `RECORD` with a non-empty
+    /// payload forwarded from now on, keeping its original CRC.
+    pub fn corrupt_nth_record(&self, n: u64) {
+        *self.inner.corrupt_in.lock().expect("corrupt") = n;
+    }
+
+    /// Sessions established so far.
+    #[must_use]
+    pub fn sessions(&self) -> usize {
+        self.inner.sessions.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FaultProxy {
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::SeqCst);
+        self.inner.refusing.store(true, Ordering::SeqCst);
+        self.cut_all();
+        let _ = TcpStream::connect(self.inner.listen);
+        if let Some(h) = self.accept.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn accept_loop(inner: &Arc<Inner>, listener: &TcpListener) {
+    loop {
+        let Ok((primary, _)) = listener.accept() else {
+            if inner.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            continue;
+        };
+        if inner.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if inner.refusing.load(Ordering::SeqCst) {
+            inner.log(&format!("refused t={}", now_ms()));
+            continue; // dropped: not even a HELLO passes
+        }
+        let port = inner.upstream_port.load(Ordering::Acquire);
+        if port == 0 {
+            continue;
+        }
+        let up = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(replica) = TcpStream::connect_timeout(&up, Duration::from_millis(200)) else {
+            continue; // the replica is down
+        };
+        let _ = primary.set_nodelay(true);
+        let _ = replica.set_nodelay(true);
+        let (Ok(p2), Ok(r2)) = (primary.try_clone(), replica.try_clone()) else {
+            continue;
+        };
+        let s = inner.sessions.fetch_add(1, Ordering::AcqRel);
+        inner.pairs.lock().expect("pairs").push((s, p2, r2));
+        // A partition that began after the first check must still cut this
+        // pair: either `cut_all` saw it in `pairs`, or we see the flag here.
+        if inner.refusing.load(Ordering::SeqCst) {
+            let _ = primary.shutdown(Shutdown::Both);
+            let _ = replica.shutdown(Shutdown::Both);
+        }
+        inner.log(&format!("session s={s} t={}", now_ms()));
+        let inner = Arc::clone(inner);
+        std::thread::spawn(move || session(&inner, s, primary, replica));
+    }
+}
+
+fn session(inner: &Arc<Inner>, s: usize, primary: TcpStream, replica: TcpStream) {
+    let hello: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let back = {
+        let (Ok(from), Ok(to)) = (replica.try_clone(), primary.try_clone()) else {
+            return;
+        };
+        let inner = Arc::clone(inner);
+        let hello = Arc::clone(&hello);
+        std::thread::spawn(move || pump_r2p(&inner, s, from, to, &hello))
+    };
+    let records = pump_p2r(inner, s, primary, replica, &hello);
+    let _ = back.join();
+    inner
+        .pairs
+        .lock()
+        .expect("pairs")
+        .retain(|(id, _, _)| *id != s);
+    inner.log(&format!("end s={s} records={records}"));
+}
+
+/// Read one whole frame into `buf`. `Ok(false)`: clean end of stream at a
+/// frame boundary. `Err`: transport error, a torn frame, or an invalid length.
+fn read_frame(from: &mut TcpStream, limits: &Limits, buf: &mut Vec<u8>) -> io::Result<bool> {
+    buf.clear();
+    buf.resize(LEN_PREFIX, 0);
+    let mut got = 0;
+    while got < LEN_PREFIX {
+        match from.read(&mut buf[got..]) {
+            Ok(0) if got == 0 => return Ok(false),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let total = match wire::frame_len(buf, limits) {
+        Ok(Some(t)) => t,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "frame length")),
+    };
+    buf.resize(total, 0);
+    from.read_exact(&mut buf[LEN_PREFIX..])?;
+    Ok(true)
+}
+
+fn pace(inner: &Inner, bytes: usize) {
+    let d = inner.delay_us.load(Ordering::Acquire);
+    if d > 0 {
+        std::thread::sleep(Duration::from_micros(d));
+    }
+    let bps = inner.throttle_bps.load(Ordering::Acquire);
+    if let Some(us) = (bytes as u64 * 1_000_000).checked_div(bps) {
+        std::thread::sleep(Duration::from_micros(us));
+    }
+}
+
+fn close_both(a: &TcpStream, b: &TcpStream) {
+    let _ = a.shutdown(Shutdown::Both);
+    let _ = b.shutdown(Shutdown::Both);
+}
+
+/// Primary → replica. Returns the number of `RECORD`s forwarded.
+fn pump_p2r(
+    inner: &Inner,
+    s: usize,
+    mut from: TcpStream,
+    mut to: TcpStream,
+    hello: &Mutex<Option<u64>>,
+) -> u64 {
+    let mut buf = Vec::new();
+    let mut answered = false;
+    let mut expect: Option<u64> = None;
+    let mut records = 0u64;
+    loop {
+        match read_frame(&mut from, &inner.limits, &mut buf) {
+            Ok(true) => {}
+            Ok(false) => {
+                // The primary half-closed (or closed): pass the FIN on and let
+                // the other direction drain.
+                let _ = to.shutdown(Shutdown::Write);
+                return records;
+            }
+            Err(e) => {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    inner.violation(s, "p2r frame length");
+                }
+                close_both(&from, &to);
+                return records;
+            }
+        }
+        let mut corrupt_at: Option<usize> = None;
+        let mut cut = false;
+        match wire::decode_frame(&buf, &inner.limits) {
+            Ok(Decoded::Frame(f, _)) => {
+                if !answered {
+                    answered = true;
+                    match f {
+                        Frame::Serving {
+                            from_lsn,
+                            primary_oldest,
+                        } => {
+                            inner.log(&format!(
+                                "serving s={s} from={} oldest={}",
+                                from_lsn.0, primary_oldest.0
+                            ));
+                            let d = *hello.lock().expect("hello");
+                            if d.and_then(|d| d.checked_add(1)) != Some(from_lsn.0) {
+                                inner.violation(s, "SERVING.from != HELLO.d + 1");
+                            }
+                            expect = Some(from_lsn.0);
+                        }
+                        Frame::ReseedRequired { primary_oldest } => {
+                            inner.log(&format!("reseed s={s} oldest={}", primary_oldest.0));
+                        }
+                        Frame::Err { code, .. } => {
+                            inner.log(&format!("err s={s} dir=p2r code={code:?}"));
+                        }
+                        _ => inner.violation(s, "first frame from the primary is not an answer"),
+                    }
+                } else {
+                    match f {
+                        Frame::Record { lsn, payload } => {
+                            match expect {
+                                Some(e) if e == lsn.0 => {}
+                                Some(_) => inner.violation(s, "RECORD LSNs are not dense"),
+                                None => inner.violation(s, "RECORD before SERVING"),
+                            }
+                            expect = lsn.0.checked_add(1);
+                            records += 1;
+                            if !payload.is_empty() {
+                                let mut c = inner.corrupt_in.lock().expect("corrupt");
+                                if *c > 0 {
+                                    *c -= 1;
+                                    if *c == 0 {
+                                        corrupt_at =
+                                            Some(LEN_PREFIX + 1 + RECORD_FIXED + payload.len() / 2);
+                                        inner.log(&format!("corrupt s={s} lsn={}", lsn.0));
+                                    }
+                                }
+                            }
+                            if corrupt_at.is_none() && inner.cut_armed.swap(false, Ordering::SeqCst)
+                            {
+                                cut = true;
+                                inner.log(&format!("cut s={s} lsn={}", lsn.0));
+                            }
+                        }
+                        Frame::Heartbeat { .. } => {}
+                        Frame::Err { code, .. } => {
+                            inner.log(&format!("err s={s} dir=p2r code={code:?}"));
+                        }
+                        _ => inner.violation(s, "unexpected frame from the primary"),
+                    }
+                }
+            }
+            _ => {
+                inner.violation(s, "unparseable frame from the primary");
+                close_both(&from, &to);
+                return records;
+            }
+        }
+        // The original bytes were parsed above; now mutate / cut the copy.
+        if let Some(at) = corrupt_at {
+            buf[at] ^= 0x01;
+        }
+        if cut {
+            let half = buf.len() / 2;
+            let _ = to.write_all(&buf[..half]);
+            close_both(&from, &to);
+            return records;
+        }
+        pace(inner, buf.len());
+        if to.write_all(&buf).is_err() {
+            close_both(&from, &to);
+            return records;
+        }
+    }
+}
+
+/// Replica → primary.
+fn pump_r2p(
+    inner: &Inner,
+    s: usize,
+    mut from: TcpStream,
+    mut to: TcpStream,
+    hello: &Mutex<Option<u64>>,
+) {
+    let mut buf = Vec::new();
+    let mut first = true;
+    loop {
+        match read_frame(&mut from, &inner.limits, &mut buf) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = to.shutdown(Shutdown::Write);
+                return;
+            }
+            Err(e) => {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    inner.violation(s, "r2p frame length");
+                }
+                close_both(&from, &to);
+                return;
+            }
+        }
+        match wire::decode_frame(&buf, &inner.limits) {
+            Ok(Decoded::Frame(f, _)) => match f {
+                Frame::Hello { durable_lsn, .. } if first => {
+                    *hello.lock().expect("hello") = Some(durable_lsn.0);
+                    inner.log(&format!("hello s={s} d={}", durable_lsn.0));
+                }
+                _ if first => inner.violation(s, "first frame from the replica is not HELLO"),
+                Frame::Ack { durable_lsn } => {
+                    inner.log(&format!("ack s={s} v={}", durable_lsn.0));
+                }
+                Frame::Heartbeat { durable_lsn } => {
+                    inner.log(&format!("hb s={s} v={}", durable_lsn.0));
+                }
+                Frame::Err { code, .. } => {
+                    inner.log(&format!("err s={s} dir=r2p code={code:?}"));
+                }
+                _ => inner.violation(s, "unexpected frame from the replica"),
+            },
+            _ => {
+                inner.violation(s, "unparseable frame from the replica");
+                close_both(&from, &to);
+                return;
+            }
+        }
+        first = false;
+        pace(inner, buf.len());
+        if to.write_all(&buf).is_err() {
+            close_both(&from, &to);
+            return;
+        }
+    }
+}
