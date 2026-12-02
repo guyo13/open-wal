@@ -129,7 +129,7 @@ The entire value of this component is **correct behavior under crashes and fault
   - **New tests:**
     - **K1** `tests/lazyfs_recovered_tail.rs` (4 LazyFS power-loss tests; in `scripts/lazyfs-gate.sh run`, which fails unless all four names appear as `ok`).
     - **K2** `scripts/m8/open-sync-presence.sh` (per-PR job `§8.1 open-sync presence (strace)`): three-segment reopen, empty-active reopen, cold-start control.
-    - **K3** `fsync_fault_gate.rs::open_sync_failure_fails_open_and_releases_the_lock` (`#[ignore]`; runs only through `scripts/m8/fsync-fault.sh`, which is not in CI).
+    - **K3** `fsync_fault_gate.rs::open_sync_failure_fails_open_and_releases_the_lock` (`#[ignore]`; runs only through `scripts/m8/fsync-fault.sh`; in CI that is the paths-filtered `H2 guard + H3 §12 poison gate (real)` job in `m8.yml`).
   - **Negative controls on unmodified `main` (before the fix):** K1a `left: Lsn(12) right: Lsn(18)`; K1b `open after power loss failed: ContiguityViolation`; K1c `left: Lsn(24) right: Lsn(30)`; K1d `open after power loss failed: BadSegmentHeader`.
   - **Mutation table (each applied, observed, reverted; patches in `docs/mutation-rows/seed/m_k.py`):**
     | Mutation | Failed | Message |
