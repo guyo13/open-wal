@@ -116,6 +116,13 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-02, kickoff K review round 2): #67 (`open` syncs the recovered log) APPROVED at `4b93e87` — ready for the owner to merge.**
+  - **Required 1 verified by execution:** K2's new torn-tail case fails under the reviewer's mutant (sync skipped after a torn-tail truncation, `m67.py R12`), which passed everything in round 1. The discard case, the target-directory fix and the spec line are done. The only `src/` change since round 1 is a doc comment.
+  - **Re-run on the head:** root 202, clippy, fmt, K2 (five cases), K3, the LazyFS gate (7 + 4 + K1a–K1d).
+  - **CI 20 of 21. macOS not exercised on this head:** the H4 Half A job was cancelled with no step run (no runner); it passed on `417b2ee`. The reviewer cannot re-run it (403); the owner can.
+  - **Not re-run in either round:** costs, fuzz smoke, MSRV.
+  - **Owner decisions still open:** F6 (parent fsync on a recovering `open`), the torn-write test kickoff (F2 / F3 / F4), F1's limit for a failed commit.
+  - **Next:** owner merges #67; then RM7b (kickoff J).
 - **LATEST (2026-12-02, kickoff K review round 1): #67 (`open` syncs the recovered log) reviewed at `417b2ee` — fix correct; needs one test.**
   - **Verified by execution:** root 202 (205 with `fuzzing`), clippy (both), fmt; K1a–K1d on a local LazyFS mount with the eleven existing LazyFS tests; K2, the two other strace scripts, K3; replica 168, harness 33; CI 21/21. The `src/` diff is `sync_recovered_log` in `recover_all` plus comments and the `FsyncFailed` wording.
   - **15 reviewer mutations** (`docs/mutation-rows/seed/m67.py`): 13 fail K1, K2 or K3. Two survive: directory fsynced before the data syncs (accepted, no order is specified), and **the sync skipped when recovery truncated a torn tail** (found by the independent reviewer, reproduced).
