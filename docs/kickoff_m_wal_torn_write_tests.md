@@ -21,8 +21,19 @@ file under `src/` except test-only code.** Copy this file into your branch (it i
   cannot tell this from corruption of acknowledged data.
 - The audit's experiments are in `docs/research/audit_experiments.rs` (E1–E3).
 
-**Not shown by anyone:** that a file system, real or simulated, produces those disk states
-from the WAL's own write sequence. That is the first question of this kickoff.
+**Reachability, pre-run by the critic of this kickoff (2026-12-03, LazyFS `045a0b3`, real `Wal`
+through the mount, `main` at `8587192`).** All three states arise from the WAL's own writes.
+Setup: 3 committed records, then an unacknowledged batch of 1024-byte frames at offset 3136,
+fault armed on the FIFO between the two commits.
+
+| Case | Fault | Result |
+|---|---|---|
+| F2 | `torn-op` `parts_bytes=1024,9216` `persist=2` (also `960,9280`) | `open` ⇒ `durable=3, Clean`; commit 1 ⇒ `Ok(4)`; live replay 13; reopen `durable=13` |
+| F3 | `torn-op` `parts_bytes=960,4096,5184` `persist=1,3` | `open` ⇒ `TornMidLog { segment: 1, offset: 3136 }` |
+| F2(b) | segment 262144, 80-record batch; `torn-op` `960,12288,68672` `persist=1,3`; remount; `torn-seq` `persist=1` armed before `open` | LazyFS dies inside `zero_to_eof` after the first 64 KiB of zeros; next `open` ⇒ `durable=3, Clean`; commit 64 ⇒ `Ok(67)`; reopen `durable=83` |
+
+Your job is to turn these into checked-in tests, not to rediscover them. Reproduce each one
+yourself; do not copy the numbers on trust (write shapes differ by kernel and libfuse).
 
 ## Read first
 1. Root `CLAUDE.md`: prime directives, D1–D12.
@@ -34,92 +45,143 @@ from the WAL's own write sequence. That is the first question of this kickoff.
 5. The LazyFS README at the commit the script pins: the `[[injection]]` config section and the
    FIFO fault list.
 
-## LazyFS facts (from its README at the pinned commit; verify each by execution)
-- `torn-op` splits one `write` to a file into parts (`parts=N` or `parts_bytes=[..]`) and
-  persists the parts listed in `persist`. `torn-seq` takes a run of consecutive `write`s to one
-  file with no `fsync` between them and persists the ones listed in `persist`. `occurrence`
-  selects which write (torn-op) or which run (torn-seq).
-- Both can be given in the config file as `[[injection]]` entries, or at run time on the FIFO:
-  `lazyfs::torn-op::file=...::persist=...::parts=...::occurrence=...` and
-  `lazyfs::torn-seq::op=write::file=...::persist=...::occurrence=...` (lists without brackets).
-- `file` is the absolute path **under LazyFS's root directory**, not under the mount.
-- **LazyFS kills itself after injecting either fault.** The test must then clean up the mount
-  (`fusermount -uz`), mount again on the same root with no fault, and run recovery there.
-- LazyFS does not implement `fallocate`, so `segment::create` takes the zero-fill fallback:
-  those are `write`s to the segment file and they count toward `occurrence`. Count the writes
-  your sequence issues (LazyFS's log, or `strace`) before you choose `occurrence`.
-- The kernel splits one large `pwrite` into several FUSE `write` requests. Measure the request
-  size on your mount. A batch larger than that arrives as a run of writes, which is what
-  `torn-seq` tears; a batch smaller than that is one write, which is what `torn-op` tears.
+## LazyFS facts (verified by execution or from `lazyfs/src` at the pinned commit)
+**Arming.**
+- **On the FIFO, never pass `occurrence`.** It is an unknown attribute there: the command is
+  dropped and the log still prints `configured successfully`. FIFO forms that work:
+  `lazyfs::torn-op::file=<path>::persist=1,3::parts_bytes=960,4096,5184` and
+  `lazyfs::torn-seq::op=write::file=<path>::persist=1`. A FIFO fault always has occurrence 1,
+  counted from the moment of arming. `occurrence` exists only in config-file `[[injection]]`.
+- Prefer FIFO arming at a sync point (after setup, just before the target `commit` or `open`).
+  Then the zero-fill writes of `segment::create` need not be counted.
+- `file` is matched by exact string against the path **under LazyFS's root directory**
+  (canonical form). A path that does not match arms nothing and reports nothing.
+- One torn-op and one torn-seq per file, and effectively one fault per mount: LazyFS kills
+  itself after injecting. The torn `pwrite` returns `ECONNABORTED`, later calls `ENOTCONN`; the
+  mount stays in the mount table until `fusermount3 -uz`. A mount cycle takes about 0.5 s.
+- Proof of injection is a `will persist` / `Going to persist the write` line plus
+  `Killing LazyFS pid` in the log. `configured successfully` proves nothing.
+
+**Counting.**
+- torn-op counts every write to that file since arming (or since mount, for config arming).
+  `fdatasync` does not reset it.
+- torn-seq counts **groups**: a run of at least two writes to the file between fsyncs. A single
+  write followed by a sync is not a group. It kills at the largest `persist` index; later
+  writes of the run never arrive. `persist` must be ascending.
+- `parts=N` puts the remainder bytes on the last persisted part. Use `parts_bytes`, and it must
+  sum to the request's actual size or LazyFS logs `Could not inject` and the occurrence is spent.
+- Unsynced data in other files, and earlier unsynced writes to the same file, are dropped.
+
+**Write shapes are not what the WAL issued.**
+- The FUSE request size is 1 MiB on the critic's mount (128 KiB with older libfuse). Do not
+  hard-code it.
+- The kernel also splits a write at the first page boundary when the first page touched is not
+  up to date: a 10240-byte `pwrite` at 3136 from a fresh process arrived as 960 + 9280; the same
+  write from the process that had just zero-filled the file arrived as one request.
+- Therefore: use a torn-specific config with `log_all_operations=true` (leave the existing
+  config untouched). For every case do a fault-free dry run of the same sequence in the same
+  process layout, read the `lfs_write(size=,off=)` lines, and derive `parts_bytes` / `persist`
+  from them. If the faulted run's write shape differs from the dry run, the case is
+  INCONCLUSIVE.
+- Part boundaries must fall on absolute 4096-byte file offsets (or 512; say which). Report any
+  case that fails only with finer tears.
+- LazyFS has no `fallocate`, so every byte of a segment is a previously written, synced block.
 
 ## Deliverables
 
 ### M1. Harness
-Extend `scripts/lazyfs-gate.sh` (or add `scripts/lazyfs-torn.sh` next to it; keep the existing
-`run` behaviour byte-for-byte) so one command does, per test case: mount with the fault armed,
-run a workload child that commits and records every `Ok(lsn)` **outside the mount** (a ledger
-file in a normal directory, appended and `fsync`ed after each `commit` returns), detect that
-LazyFS died, clean up, remount without a fault, run a verifier. The workload must tolerate its
-writes failing once the file system is gone; that is expected, not an error.
+A new script `scripts/lazyfs-torn.sh` and **new test files** (the existing `run` executes every
+ignored test of the three existing LazyFS files on one long-lived mount; leave it byte-for-byte
+alone). Per case: mount, set up, arm on the FIFO, run the faulted step, detect that LazyFS
+died, `fusermount3 -uz`, remount on the same root with no fault, verify. Kill your own LazyFS
+by pid; do not use `pkill -x lazyfs` (`cmd_unmount` does, and it kills every LazyFS on the
+machine). Acknowledgements go to a ledger outside the mount, written after each `commit`
+returns.
 
-Anti-vacuity, for every case, or the case is INCONCLUSIVE (never PASS):
-- LazyFS's log shows the fault was injected (quote the line in the test output).
-- The persisted file in LazyFS's root differs from what a fault-free run of the same sequence
-  leaves. Dump the non-zero byte ranges of the segment after the fault.
+Each case prints exactly one line:
+`TORN-VERDICT <case> PASS|VIOLATION(F2)|UNDECIDED(F3)|INCONCLUSIVE <detail>`.
+The script compares all lines against a checked-in manifest (case ⇒ expected verdict) and
+fails on any mismatch, any missing line and any INCONCLUSIVE. So a case expected to show F2
+turns the job red the day it stops showing it.
+
+Anti-vacuity, for every case, else INCONCLUSIVE:
+- the injection proof lines above;
+- **the intended on-disk state is asserted from a dump before recovery runs:** which header is
+  zero or torn, and where the first CRC-valid stale record sits relative to `write_offset` and
+  to `scan_bound`. "Differs from a fault-free run" is not enough: a hole that starts on a
+  record boundary is F2's state, one that starts inside a record is F3's, and one longer than
+  the scan bound is a correct truncation.
 
 ### M2. `torn-op` cases (spec §14.4b, D4 / D10)
-One batch written as a single FUSE write, torn into parts:
-- a prefix persists (the plain torn tail);
-- a suffix persists, the first part does not (**F2's state**);
-- first and last parts persist, a middle part does not (**F3's state**);
-- the same three on a segment whose tail was zeroed by an earlier recovery (so the blocks are
-  overwrites, not first writes).
+One batch arriving as one request (or with the page-boundary split accounted for):
+- a prefix persists (plain torn tail): expected PASS;
+- everything but the first part persists, the lost part starting on a record boundary
+  (**F2**): expected VIOLATION(F2);
+- first and last parts persist, the lost part starting inside a record and the next intact
+  record within the scan bound (**F3**): expected UNDECIDED(F3);
+- the same hole longer than the scan bound: expected PASS (truncation);
+- one variant where the torn commit follows a recovery in a new process. On LazyFS this
+  differs from the cases above only in write shape; say so.
 
 ### M3. `torn-seq` cases (D2 / D4)
-One batch large enough to arrive as at least four FUSE writes, with `persist` chosen to give:
-a prefix; everything but the first write; first and last only. And one case tearing the
-zeroing itself: recovery's `zero_to_eof` over a tail that holds stale valid records beyond the
-forward-scan bound, with only the first write of the zeroing persisted (**F2(b)**).
+- A batch larger than three times the measured request size (so `segment_size` well above
+  that), with `persist` giving: a prefix (PASS); all but the first request; first and last only.
+  State and assert the intended state for the last two as in M1.
+- **F2(b), tearing the zeroing:** a tail holding stale valid records beyond the scan bound
+  (needs a prior torn fault and a remount), more than 64 KiB from the tail to EOF, torn-seq
+  `persist=1` armed just before `open`: expected VIOLATION(F2).
 
 ### M4. What each case asserts
-The spec's expectation, written down before you run it:
-1. `open` succeeds (D9).
-2. `durable_lsn` ≥ the ledger's last `Ok` (D1, D3).
-3. Replay is dense, in order, and every record is byte-identical to what the workload appended
-   under that LSN (D2, D6).
-4. **No resurrection (D10):** after the recovering `open`, commit new records with **different
-   payloads of the same framed size**, reopen cleanly, and replay. Every LSN must hold the
-   payload this timeline committed under it, and `durable_lsn` must equal the last `Ok` of
-   this timeline. This step is what turns F2's state into a visible wrong result; without it
-   the case proves nothing about D10.
+1. `open` succeeds (D9). For F3 cases this is not asserted: see below.
+2. `durable_lsn` ≥ the ledger's last `Ok` (D1, D3) and ≤ the last LSN the workload appended.
+3. Replay is dense, in order, byte-identical to what was appended under each LSN (D2, D6).
+4. **No resurrection (D10).** Precondition, from the dump: a CRC-valid stale record exists
+   beyond `write_offset`; if not, the case is INCONCLUSIVE for D10. Then commit new records
+   **one at a time** (same framed size, different payload). After each commit, live
+   `reader_from(0)` must end at the LSN just committed; then reopen, and `durable_lsn` must
+   equal it. Continue until the write offset has passed the end of the old torn batch. (A new
+   batch as long as the torn one overwrites every stale record and passes on the buggy build.)
+   The expected payload per LSN is: the old payload up to the recovering `open`'s
+   `durable_lsn`, the new payload above it.
 5. A second reopen reports the same state (D7).
 
-Cases are expected to **fail** on unmodified `main` where F2 or F3 is reachable. That is the
-finding. Do not adjust an assertion so that it passes. For each failing case, land it marked
-`#[ignore = "audit F2 (or F3): fails on main, see docs/..."]` with the spec's expectation
-intact, and list it in the report. The gate script must print these as
-`KNOWN-FAILING (F2)` / `KNOWN-FAILING (F3)`, never as passed, and must fail if a case listed as
-known-failing passes (so the list cannot rot).
+A violation of step 4 is reported as `VIOLATION(F2)` with the LSN at which the reader or
+`durable_lsn` ran ahead. Do not adjust an assertion so that a case passes.
+
+**F3 cases are characterization only.** Spec §8.2 step 5 mandates `TornMidLog` for an invalid
+record followed by a valid continuation within the bound (D5); the audit says that fails D9
+when the batch was never acknowledged. Which one gives is an owner decision. Assert that the
+state was reached and that nothing acknowledged was lost on disk, and report the observed
+result (`TornMidLog { offset }` today) as `UNDECIDED(F3)`. No pass or fail claim.
 
 ### M5. Fabricated-state unit tests (no FUSE; run per PR)
-Port E1, E2 and E3 from `docs/research/audit_experiments.rs` into `tests/` as deterministic
-tests on fabricated segment files, with the same assertions as M4 and the same
-known-failing treatment. They are the per-PR anchor; the LazyFS cases answer reachability.
+Deterministic tests on fabricated segment files with M4's assertions (the audit's E1–E3 mostly
+print; write real assertions, and give E3 a bridging step):
+- F2: `#[should_panic(expected = "AUDIT-F2:")]` on a test named `known_failing_f2_…`, with
+  the spec's assertion intact and that tag only in its message. It runs per PR, stays green
+  while the defect exists, and goes red on a fix or on any other panic. Say this plainly in
+  the test's doc comment and in the spec row.
+- F2(b): the same, with a segment above 128 KiB and a 64 KiB zeroed prefix (`zero_to_eof`
+  writes 64 KiB chunks, so that is what a process crash leaves).
+- F3: a test that asserts the state and pins nothing about the verdict beyond "no panic, no
+  record surfaced that was not appended"; it prints the observed classification.
 
 ### M6. Report (in the PR description and as `docs/research/torn_write_reachability.md`)
-Per case: the fault line, the non-zero ranges it left, the observed result, PASS /
-KNOWN-FAILING / INCONCLUSIVE. Then answer plainly:
-- Does LazyFS produce F2's state from the WAL's own writes? F3's? F2(b)?
-- For each, whether the state needs an overwrite of previously written blocks or also arises
-  in a freshly created segment (on LazyFS every block is previously written, because of the
-  zero-fill; say that this limits what the result shows about `fallocate`d space on ext4/XFS).
-- What LazyFS's torn faults do **not** model.
+Per case: the armed fault, the dry-run and faulted write shapes, the non-zero ranges left, the
+verdict line. Then:
+- which states need sub-page tears and which arise with 4096-aligned ones;
+- what the result does and does not show about `fallocate`d space on ext4/XFS (on LazyFS
+  every block is pre-written);
+- what LazyFS's torn faults do not model: metadata and directory entries; unwritten extents;
+  reordering or tearing across files; more than one fault per mount; a tear that does not
+  coincide with the kill (no "all writes returned, sync in flight" state).
 
 ### M7. Spec and CI
-- Spec §14.4b and the D2 / D4 / D10 traceability rows: say exactly which tests now exist,
-  which are known-failing and why. Do not describe a known-failing case as coverage.
-- `lazyfs.yml` runs the new cases. A known-failing case does not turn the job red; an
-  unexpected pass or an INCONCLUSIVE does.
+- Spec §14.4b and the D2 / D4 / D10 traceability rows: which tests now exist and what each
+  verdict is. A VIOLATION or UNDECIDED case is not coverage of the invariant; say so in the row.
+- `lazyfs.yml`: add the new script and test files to its `paths:` lists and run the torn
+  command (job timeout is 20 minutes). The runner's kernel and libfuse differ from yours; the
+  dry-run rule is what keeps the cases valid there. Observe the job and say what it showed.
 
 ## Out of scope for Phase 1
 Any change to `recover_segment`, `classify`, `zero_to_eof`, the reader, or the format. If a
@@ -131,7 +193,7 @@ header was destroyed (fatal by D5), and the bytes do not say which.
 
 ## Gates
 `cargo test` (and `--features fuzzing`), clippy `-D warnings` (both), fmt, MSRV 1.85 check,
-`scripts/lazyfs-gate.sh all` (the existing 7 + 4 + 4 must still pass, by name), the new torn
+`scripts/lazyfs-gate.sh all` (the existing 7 + 4 + 4 must still pass; the script checks only the four K1 names, so read the per-test lines yourself), the new torn
 command, `shellcheck`, `actionlint`. If LazyFS cannot be built or mounted where you run, stop
 and report; do not mark anything done.
 
@@ -140,8 +202,8 @@ One PR against `main`: the harness, the tests, the report, the spec lines. Then 
 designer reviews (and re-runs the cases on a LazyFS mount), the owner merges.
 
 ## Guardrails
-- Never weaken a test to make it pass. An `#[ignore]` with the stated reason and the gate's
-  KNOWN-FAILING line is the only allowed treatment of a failing case.
+- Never weaken a test to make it pass. The manifest verdict (LazyFS cases) and the tagged
+  `should_panic` (M5) are the only allowed treatments of a case that shows F2.
 - INCONCLUSIVE is not PASS. A fault that was not injected is INCONCLUSIVE.
 - Do not edit existing tests. If one fails on unmodified `main`, report it first.
 - No model identifiers in commits, code or the PR.
