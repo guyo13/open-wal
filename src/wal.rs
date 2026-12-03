@@ -126,6 +126,12 @@ impl<O: DurabilityObserver> Wal<O> {
     /// by a crash mid-create (§8.4), recovers each segment's record run (§8.2 —
     /// torn-tail truncation + durable zeroing on the active segment, fatal mid-log
     /// corruption), and verifies cross-segment LSN continuity (§8.1).
+    ///
+    /// When it recovers an existing log it then syncs every retained segment and
+    /// fsyncs the directory **before** it reports `durable_lsn` (§8.1 step 5):
+    /// `open` never reports as durable anything it has not made durable. If one
+    /// of those syncs fails, `open` returns [`FsyncFailed`](WalError::FsyncFailed)
+    /// (or [`Io`](WalError::Io) for the directory) and no handle exists.
     pub fn open_with(
         dir: &Path,
         config: WalConfig,
@@ -409,8 +415,15 @@ impl<O: DurabilityObserver> Wal<O> {
             }
         }
 
+        let active = active.expect("bases is non-empty ⇒ an active segment was set");
+
+        // §8.1 step 5 (D1, D3): recovery only *read* these segments; nothing so
+        // far proves their bytes or their names reached stable storage. Make
+        // them durable before any `durable_lsn` is reported.
+        sync_recovered_log(dir, bases, &active)?;
+
         Ok(Recovered {
-            active: active.expect("bases is non-empty ⇒ an active segment was set"),
+            active,
             write_offset,
             last_lsn,
             oldest_lsn,
@@ -772,6 +785,47 @@ fn deletable_prefix_len(bases: &[Lsn], up_to: Lsn) -> usize {
 /// `bases` is sorted ascending and non-empty (the writer's invariant).
 fn containing_segment_idx(bases: &[Lsn], from: Lsn) -> usize {
     bases.partition_point(|&b| b <= from).saturating_sub(1)
+}
+
+/// §8.1 step 5 — **`open` never reports a `durable_lsn` that covers anything it
+/// has not made durable** (D1, D3). Called once recovery has accepted every
+/// segment of an existing log, before `open` returns:
+/// 1. `sync_data_fully` on **every retained segment**, sealed and active, in
+///    ascending base order — including an active segment that holds no record;
+/// 2. one `fsync` of the WAL directory, so every retained segment's name is
+///    durable.
+///
+/// Why it is needed: recovery accepts whatever it can *read*, and a read is
+/// served from the page cache. Records written by a process that died before
+/// its `fdatasync` returned, a log copied in by a restore (§15.6), a segment a
+/// crashed `roll` created but never fsynced the directory for, and a segment an
+/// empty-prefix roll sealed all look clean and may be on no stable storage.
+///
+/// Unconditional by design: a file that torn-tail zeroing (§8.2.1) just synced
+/// is synced again rather than special-cased. A sync changes no byte, so D7
+/// (idempotent recovery) and D12 (sealed-segment immutability) are unaffected.
+///
+/// Errors: a data-sync failure is [`WalError::FsyncFailed`]; failing to reopen a
+/// sealed segment for its sync, or to open or fsync the directory, is
+/// [`WalError::Io`]. No handle exists yet, so nothing is
+/// poisoned and the caller's directory lock is released as `open` returns. After
+/// such a failure the durability of what was being synced is undetermined (§12).
+///
+/// `bases` is non-empty and sorted ascending; `active` is the already-open file
+/// of its last element.
+fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
+    let (_, sealed) = bases.split_last().expect("bases is non-empty");
+    for &base in sealed {
+        // Opened the way recovery opened it a moment ago (read + write), so this
+        // adds no new way to fail and `F_FULLFSYNC` gets a writable descriptor.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(segment::filename_for(Lsn(base))))?;
+        segment::sync_data_fully(&file).map_err(|_| WalError::FsyncFailed)?;
+    }
+    segment::sync_data_fully(active).map_err(|_| WalError::FsyncFailed)?;
+    fsync_dir(dir)
 }
 
 /// `fsync` a directory so a newly-created filename within it is durable (§7.4).
@@ -1961,7 +2015,9 @@ mod tests {
     fn v7_crash_before_dir_fsync_recovers() {
         // Crash after the header is synced but before the dir-fsync: either the
         // dirent survived (a valid empty segment at N ⇒ adopted as the empty
-        // active segment, durable = N − 1, and authoritative over any seed) or
+        // active segment — the adoption is now followed by a sync of the segment
+        // and a directory fsync, §8.1 step 5, so its name is durable before
+        // anything is committed into it — durable = N − 1, and authoritative over any seed) or
         // it was lost (empty dir ⇒ cold start at the seed). Both are valid D9
         // outcomes; neither holds a durable record.
         let n = 64u64;

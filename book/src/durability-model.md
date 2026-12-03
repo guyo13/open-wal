@@ -117,6 +117,13 @@ truncates any torn tail and hands you an honest durable state to rebuild from.
 Treat a poisoned handle as "this process's writer is done", not as an error to
 swallow.
 
+`Wal::open` syncs too — it makes a recovered log durable before it reports
+`durable_lsn` (see [Recovery](recovery.md#what-open-does)) — and that sync can
+fail the same way. There is no handle to poison then: `open` just returns
+`FsyncFailed` (or `Io`), and the same caution applies. A later `open` that
+succeeds does not prove the earlier data reached the disk; treat the storage as
+suspect rather than retrying until it works.
+
 ## What this buys you
 
 Summing up the contract in user terms (the spec states these precisely as
