@@ -118,6 +118,17 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-03, kickoff M review round 1): #68 (torn-write tests) reviewed at `ad00611` — needs work, tests only. F2, F3 and F2(b) are reproduced on LazyFS by the agent, on the CI runner, and on the designer's own mount.**
+  - **Verified by execution:** no `src/` change, no existing test edited; root 207 (210 with `fuzzing`), clippy, fmt; `scripts/lazyfs-torn.sh run` on a local mount, 10 of 10 match the manifest (4 PASS, 5 `VIOLATION(F2)`, 1 `UNDECIDED(F3)`); CI 20/20.
+  - **Mutations:** designer 5 (`docs/mutation-rows/seed/m68.py`), independent reviewer 12 (`seed/pr68_independent_review.py`). With the F2 fix applied, both `should_panic` pins and five manifest entries go red, so a correct build can pass.
+  - **Required 1–3:**
+    1. `verify_m4` accepts a wrong fix (zero a bounded window, not to EOF): the per-commit reopen re-zeroes ahead of the write offset. **Kickoff error (designer).** ⇒ assert the remainder is zero from the image, and add a no-reopen pass.
+    2. `UNDECIDED(F3)` is printed whatever `open` returns ⇒ the observed class goes into the compared verdict.
+    3. The `AUDIT-F2:` tag covers any reader failure above the committed LSN ⇒ only when the stale payload is surfaced or `durable_lsn` runs ahead.
+  - **Requested:** a multi-chunk `zero_to_eof` control (first-chunk-only survives the whole default suite; predates the PR); spec wording; a bounds check in the analyzer.
+  - **For a later PR (found by the agent):** the three existing LazyFS test files send the FIFO command in two `write`s; LazyFS can read between them. It fails at the 30 s barrier, not as a false pass.
+  - **macOS:** the H4 Half A job on `8587192` was cancelled again with no runner. Not exercised on `main`.
+  - The agent (`session_0179ehu8vZfxUm55yQW6EieR`) has the follow-up.
 - **LATEST (2026-12-03): #67 (`open` syncs the recovered log, spec §8.1 step 5) MERGED to `main` as `8587192` (squash), on the owner's instruction.** macOS was not exercised on the merged head (the H4 Half A job was cancelled with no runner); check that job on `main`.
   - **Owner decisions (2026-12-03):**
     1. F6: a recovering `open` also fsyncs the directory's parent, as a follow-up PR (kickoff L).
