@@ -1,0 +1,26 @@
+# Expected verdict per LazyFS torn-write case (scripts/lazyfs-torn.sh).
+#
+#   <case> <verdict>
+#
+# The script fails on any case whose verdict differs from this file, on any
+# case that prints no verdict, on any INCONCLUSIVE, and on any case the test
+# binary knows that is missing here (or the reverse).
+#
+# VIOLATION(F2) and UNDECIDED(F3) are NOT passes. They pin a defect (audit F2:
+# D10 / D6) and an open contract question (audit F3: D9 against D5) so that the
+# job goes red the day the behaviour changes; on that day the entry is changed
+# to PASS in the same change that fixes it. A case listed as VIOLATION(F2) or
+# UNDECIDED(F3) is not coverage of the invariant it names.
+#
+# Never write INCONCLUSIVE or FAIL here.
+
+op-prefix                          PASS
+op-f2-first-block-lost             VIOLATION(F2)
+op-f3-middle-block-lost            UNDECIDED(F3)
+op-hole-beyond-scan-bound          PASS
+op-f2-after-recovery-new-process   VIOLATION(F2)
+seq-prefix                         PASS
+seq-all-but-first                  VIOLATION(F2)
+seq-first-and-last                 PASS
+seq-f2b-torn-zeroing               VIOLATION(F2)
+op-f2b-torn-zeroing-first-block    VIOLATION(F2)

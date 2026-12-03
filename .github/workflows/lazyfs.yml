@@ -1,7 +1,9 @@
 name: LazyFS gate
 
 # The M3 power-loss gate (`tests/lazyfs_gate.rs`, §14.4b + §14.4g) runs the WAL
-# against a real LazyFS/FUSE mount and injects `clear-cache` power losses. It is
+# against a real LazyFS/FUSE mount and injects `clear-cache` power losses; the
+# torn-write cases (`tests/lazyfs_torn.rs`, `scripts/lazyfs-torn.sh`) inject
+# `torn-op` / `torn-seq` and are judged against a checked-in manifest. It is
 # heavier than the main `ci.yml` (it builds + mounts a FUSE filesystem), so it
 # lives in its own workflow and only runs when the code it covers changes.
 #
@@ -21,8 +23,13 @@ on:
       - "tests/lazyfs_gate.rs"
       - "tests/lazyfs_v7.rs"
       - "tests/lazyfs_recovered_tail.rs"
+      - "tests/lazyfs_torn.rs"
+      - "tests/torn_common/**"
       - "src/options.rs"
+      - "src/reader.rs"
       - "scripts/lazyfs-gate.sh"
+      - "scripts/lazyfs-torn.sh"
+      - "scripts/lazyfs-torn.manifest"
       - ".github/workflows/lazyfs.yml"
       - "Cargo.toml"
   pull_request:
@@ -34,8 +41,13 @@ on:
       - "tests/lazyfs_gate.rs"
       - "tests/lazyfs_v7.rs"
       - "tests/lazyfs_recovered_tail.rs"
+      - "tests/lazyfs_torn.rs"
+      - "tests/torn_common/**"
       - "src/options.rs"
+      - "src/reader.rs"
       - "scripts/lazyfs-gate.sh"
+      - "scripts/lazyfs-torn.sh"
+      - "scripts/lazyfs-torn.manifest"
       - ".github/workflows/lazyfs.yml"
       - "Cargo.toml"
   workflow_dispatch:
@@ -111,3 +123,36 @@ jobs:
       - name: Unmount
         if: always()
         run: scripts/lazyfs-gate.sh unmount
+
+      # §14.4b torn-op / torn-seq. Every torn fault kills LazyFS, so the cases
+      # mount it themselves (after the clear-cache gate's mount is gone). The
+      # step FAILS on any verdict that differs from scripts/lazyfs-torn.manifest
+      # and on any INCONCLUSIVE. A green step does NOT mean every case passed:
+      # the manifest expects VIOLATION(F2) / UNDECIDED(F3) for the cases that
+      # pin audit findings F2 and F3 (docs/research/torn_write_reachability.md).
+      - name: Run the torn-write cases
+        id: torn
+        run: |
+          echo "TORN_WORK=$RUNNER_TEMP/lztorn" >> "$GITHUB_ENV"
+          TORN_WORK="$RUNNER_TEMP/lztorn" scripts/lazyfs-torn.sh run
+
+      - name: Torn-write report
+        if: always() && steps.torn.outcome != 'skipped'
+        run: |
+          cat "${TORN_WORK}/report.md" 2>/dev/null || echo "(no report)"
+          echo "==== verdicts ===="
+          cat "${TORN_WORK}/verdicts.txt" 2>/dev/null || echo "(no verdicts)"
+
+      - name: Torn-write logs (on failure)
+        if: failure() && steps.torn.outcome == 'failure'
+        run: |
+          cat "${TORN_WORK}/cargo.err" 2>/dev/null || true
+          for f in "${TORN_WORK}"/*/mount-*.out "${TORN_WORK}"/*/ledger-*.txt; do
+            [ -f "$f" ] || continue
+            echo "==== $f ===="; tail -n 40 "$f"
+          done
+          for f in "${TORN_WORK}"/*/lazyfs-*.log; do
+            [ -f "$f" ] || continue
+            echo "==== $f (faults and writes) ===="
+            grep -E "lazyfs.faults|lfs_write|Killing|Could not" "$f" | tail -n 60 || true
+          done

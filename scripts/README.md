@@ -77,6 +77,51 @@ the job to branch protection to make it a required check.)
 LazyFS is **Linux + FUSE only**. macOS/Windows can't run this gate; the rest of
 the suite (`cargo test`) is cross-platform and FUSE-free.
 
+## `lazyfs-torn.sh` — run the LazyFS torn-write cases
+
+The §14.4b `torn-op` / `torn-seq` cases (`tests/lazyfs_torn.rs`). They need the
+same LazyFS build as the gate above, but **not** its mount: every torn fault kills
+LazyFS, so each case mounts LazyFS itself, several times.
+
+```sh
+scripts/lazyfs-gate.sh deps        # once
+scripts/lazyfs-torn.sh all         # build LazyFS if needed, then run every case
+scripts/lazyfs-torn.sh run         # LazyFS already built
+scripts/lazyfs-torn.sh case op-f2-first-block-lost   # one case, prints its verdict line
+```
+
+Each case prints one line, `TORN-VERDICT <case> <verdict> <detail>`, and `run`
+compares every verdict with `scripts/lazyfs-torn.manifest`. It fails on a
+mismatch, on a missing line and on any `INCONCLUSIVE`.
+
+**A green run does not mean every case passed.** The manifest expects
+`VIOLATION(F2)` for the cases that reproduce audit finding F2 (stale records are
+resurrected; D10 / D6) and `UNDECIDED(F3)` for the one that reproduces F3 (`open`
+fails with `TornMidLog` after a power loss that lost nothing acknowledged). Those
+entries exist so the job turns red when the behaviour changes. See
+`docs/research/torn_write_reachability.md`.
+
+| Var | Default | Meaning |
+|---|---|---|
+| `LAZYFS_SRC` | `$TMPDIR/lazyfs-src` | The LazyFS checkout `lazyfs-gate.sh build` built. |
+| `TORN_WORK` | `$TMPDIR/open-wal-lztorn` | Mount point, per-case roots, LazyFS logs, ledgers, `report.md`. |
+| `LAZYFS_CACHE` | `0.25GB` | LazyFS page-cache size. |
+
+Things this harness handles, so you do not rediscover them:
+
+- **Never `occurrence` on the FIFO.** It is a config-file attribute only; on the
+  FIFO LazyFS logs `configured successfully` and drops the fault. `run` uses
+  exactly this as its self-test: a case armed that way must report `INCONCLUSIVE`.
+- **The FUSE requests are not the WAL's `pwrite`s.** The kernel splits by request
+  size (1 MiB here, 128 KiB with older libfuse) and at a first page that is not
+  up to date. Every fault is derived from a fault-free dry run of the same steps;
+  a faulted run whose write shape differs is `INCONCLUSIVE`.
+- **`file=` is the path under LazyFS's root directory**, matched as a string.
+- **A path containing `-o` breaks LazyFS's argument parser** (`--config-path`).
+  The script refuses such a `TORN_WORK`.
+- **LazyFS runs in the foreground (`-f`) and is killed by its own pid**, never by
+  name, so a concurrent `lazyfs-gate.sh` mount is not touched.
+
 ## `perf-gate.sh` — run the §14.7 performance regression gate
 
 Runs the criterion benches (`benches/wal.rs`) and compares a run against a stored
