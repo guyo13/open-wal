@@ -587,7 +587,11 @@ impl Mount {
                 Err(e) => return Err(format!("cannot open the faults FIFO: {e}")),
             }
         };
-        writeln!(f, "{command}").map_err(|e| e.to_string())?;
+        // One `write(2)` for the command and its newline. LazyFS drops the last
+        // byte of whatever one `read` returns; `writeln!` on a `File` issues
+        // two writes, and a read between them truncates the command.
+        f.write_all(format!("{command}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
         drop(f);
         let start = Instant::now();
         loop {
