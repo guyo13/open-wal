@@ -21,6 +21,16 @@ lives here. It runs inside every `Wal::open`, before the handle is returned.
 5. **Check cross-segment continuity.** The last LSN of each segment must be
    exactly followed by the next segment's base. An internal gap is fatal
    (`ContiguityViolation`).
+6. **Make it durable.** Recovery accepts what it can *read*, and a read comes
+   from the page cache whether or not the bytes ever reached the disk — records
+   written by a process that died before its `fdatasync` returned look exactly
+   like committed ones. So before `open` returns, it syncs **every** segment it
+   kept (`fdatasync`; `F_FULLFSYNC` on macOS) and fsyncs the directory. The
+   rule: `open` never reports a `durable_lsn` that covers anything it has not
+   made durable. (A brand-new log skips this — creating it already synced
+   everything.) If one of these syncs fails, `open` returns `FsyncFailed` (or
+   `Io` for the directory); no handle exists, and the durability of what it was
+   syncing is unknown.
 
 The result is a `(Wal, RecoveryReport)` pair:
 
@@ -74,6 +84,11 @@ shrink the log.
   unboundedly — for *any* input bytes, including adversarial ones. The parser
   is fuzzed continuously and cross-checked against an independent reference
   implementation.
+- **Honest about durability.** The `durable_lsn` in the `RecoveryReport` is
+  durable in the same sense as one returned by `commit`: `open` synced what it
+  covers before reporting it. The price is one sync per segment plus one
+  directory fsync on every reopen — cheap when the log was already on disk,
+  since there is nothing to write.
 - **Frugal with memory.** Recovery never loads payloads into memory; it keeps
   only a small per-segment index. Opening a multi-GB log does not OOM.
 - **Read-back fidelity.** What replay yields after recovery is exactly what

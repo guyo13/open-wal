@@ -55,8 +55,15 @@ pub enum WalError {
     /// The directory's exclusive writer lock is already held.
     Locked,
 
-    /// A `write`/`fdatasync`/`fsync` failed. This **poisons** the handle
-    /// (§12); there is no safe resume for a dense-LSN log.
+    /// A `write`/`fdatasync`/`fsync` failed.
+    ///
+    /// From `commit` this **poisons** the handle (§12); there is no safe resume
+    /// for a dense-LSN log. From `open` (the sync of a recovered log, §8.1
+    /// step 5) there is no handle to poison: `open` simply fails and releases
+    /// the directory lock. Either way the durability of what was being synced is
+    /// undetermined — the kernel may have dropped the dirty pages, so a later
+    /// successful `open` in the same boot does not prove they reached stable
+    /// storage (§12).
     FsyncFailed,
 
     /// Retained segments do not form a contiguous LSN suffix (§8.1).
@@ -108,7 +115,10 @@ impl fmt::Display for WalError {
             WalError::InvalidConfig => write!(f, "invalid WAL configuration"),
             WalError::BadSegmentHeader => write!(f, "bad segment header"),
             WalError::Locked => write!(f, "WAL directory is already locked by another writer"),
-            WalError::FsyncFailed => write!(f, "fsync failed; handle is poisoned"),
+            WalError::FsyncFailed => write!(
+                f,
+                "fsync failed; the durability of the data being synced is undetermined"
+            ),
             WalError::ContiguityViolation => write!(f, "retained segments are not contiguous"),
             WalError::Poisoned => write!(f, "WAL handle is poisoned by a prior durability failure"),
             WalError::LsnExhausted => write!(f, "LSN space exhausted (last LSN is u64::MAX)"),

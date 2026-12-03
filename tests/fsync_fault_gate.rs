@@ -193,3 +193,87 @@ fn split_batch_roll_create_fsync_failure_rests_at_seg1_max() {
     assert!(matches!(wal.commit(), Err(WalError::Poisoned)));
     assert_injection_fired(1);
 }
+
+/// **K3 — a failing sync at `open`** (§8.1 step 5, §12). When `open` recovers an
+/// existing log it syncs every retained segment before it reports `durable_lsn`;
+/// a failure of any of those syncs must fail the `open` with `FsyncFailed` — it
+/// must never be swallowed — and, as no handle exists, must leave the directory
+/// lock released.
+///
+/// The log has three segments (one record each, same config as the split-batch
+/// tests). A clean reopen issues no other libc `fdatasync` before the recovered
+/// log's syncs, which go in ascending segment order, so `arm(k)` fails the sync
+/// of segment `k + 1`: `k = 0, 1` are the two sealed segments, `k = 2` the active
+/// one.
+///
+/// NOT covered: a failing **directory** fsync at open. It is a raw syscall
+/// (rustix), which this libc shim cannot intercept — same boundary as the roll's
+/// directory fsync above.
+#[test]
+#[ignore = "requires the eio_preload shim via scripts/m8/fsync-fault.sh"]
+fn open_sync_failure_fails_open_and_releases_the_lock() {
+    reset();
+    let dir = tmp_wal_dir("open-sync");
+    let cfg = WalConfig {
+        segment_size: 112,
+        max_record_size: 21,
+    };
+    {
+        let (mut wal, _) = Wal::open(&dir, cfg).unwrap();
+        for i in 1..=3u64 {
+            assert_eq!(
+                wal.append(format!("rec-{i:05}").as_bytes()).unwrap(),
+                Lsn(i)
+            );
+        }
+        assert_eq!(wal.commit().unwrap(), Lsn(3));
+    }
+    let segments = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".wal")
+        })
+        .count();
+    assert_eq!(segments, 3, "fixture: one record per segment");
+
+    for k in 0..3u64 {
+        reset();
+        arm(k); // pass the syncs of segments 1..=k, fail segment k + 1's
+        let r = Wal::open(&dir, cfg);
+        assert!(
+            matches!(r, Err(WalError::FsyncFailed)),
+            "arm({k}): open must fail with FsyncFailed when the sync of segment {} fails, got {:?}",
+            k + 1,
+            r.as_ref().map(|(_, report)| report.durable_lsn)
+        );
+        drop(r);
+        assert_eq!(
+            injection_count(),
+            1,
+            "arm({k}): the shim must have injected exactly one EIO"
+        );
+
+        // The failed open held the directory lock; it must be gone. The shim is
+        // one-shot, so this open's syncs pass.
+        match Wal::open(&dir, cfg) {
+            Ok((wal, report)) => {
+                assert_eq!(report.durable_lsn, Lsn(3));
+                assert_eq!(wal.durable_lsn(), Lsn(3));
+            }
+            Err(WalError::Locked) => {
+                panic!("arm({k}): the failed open left the directory lock held")
+            }
+            Err(e) => panic!("arm({k}): the un-armed open after a failed one failed: {e:?}"),
+        }
+        assert_eq!(
+            injection_count(),
+            1,
+            "arm({k}): one-shot — no further EIO expected"
+        );
+    }
+    assert_injection_fired(1);
+}

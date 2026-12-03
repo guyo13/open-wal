@@ -4,7 +4,9 @@
 #
 # The gate (`tests/lazyfs_gate.rs`, §14.4b + §14.4g, plus M4's §14.4c split-batch
 # and §14.4d dir-fsync negative control; `tests/lazyfs_v7.rs` re-runs the
-# cold-start/roll/checkpoint cases at a v7 cold-start seed) needs a LazyFS/FUSE mount:
+# cold-start/roll/checkpoint cases at a v7 cold-start seed; and
+# `tests/lazyfs_recovered_tail.rs` is K1, §8.1 step 5 — `open` makes a recovered
+# log durable before it reports durable_lsn) needs a LazyFS/FUSE mount:
 # the WAL writes into the mount, data lives in LazyFS's page cache, and a
 # `lazyfs::clear-cache` command drops everything not `fdatasync`'d — a faithful
 # power loss. This script makes that environment reproducible locally, in CI, and
@@ -177,6 +179,27 @@ cmd_run() {
   ( cd "$REPO_ROOT" && \
     LAZYFS_MNT="$LAZYFS_MNT" LAZYFS_FIFO="$LAZYFS_FIFO" LAZYFS_LOG="$LAZYFS_LOG" \
     cargo test --test lazyfs_v7 -- --ignored --test-threads=1 --nocapture )
+  # §8.1 step 5 / §14.4i K1: `open` makes a recovered log durable before it
+  # reports durable_lsn. Anti-vacuity: the four K1 tests must each be seen to
+  # run and pass — a run that compiled them out (or filtered them away) is a
+  # FAILURE, not a pass.
+  local k1_out="${_work}/k1.out" k1_rc=0 t
+  ( cd "$REPO_ROOT" && \
+    LAZYFS_MNT="$LAZYFS_MNT" LAZYFS_FIFO="$LAZYFS_FIFO" LAZYFS_LOG="$LAZYFS_LOG" \
+    cargo test --test lazyfs_recovered_tail -- --ignored --test-threads=1 --nocapture ) \
+    2>&1 | tee "$k1_out" || k1_rc=$?
+  [ "$k1_rc" -eq 0 ] || die "K1 (tests/lazyfs_recovered_tail.rs) FAILED — open reported as durable something a power loss removed"
+  for t in \
+    k1a_recovered_unsynced_tail_survives_power_loss \
+    k1b_empty_prefix_roll_after_recovered_tail_survives_power_loss \
+    k1c_unsynced_tail_in_second_segment_survives_power_loss \
+    k1d_restored_unsynced_log_survives_power_loss
+  do
+    # (ANSI colour codes stripped first, in case the harness colours "ok".)
+    sed 's/\x1b\[[0-9;]*m//g' "$k1_out" | grep -Eq "^test ${t} \.\.\. ok\$" \
+      || die "K1 anti-vacuity: '${t}' did not run and pass (no 'test ${t} ... ok' line in the output)"
+    log "K1 ran and passed: ${t}"
+  done
 
   # §14.4d negative control is DEFERRED to M8. It needs a build that omits the
   # roll's directory fsync to FAIL recovery — but LazyFS cannot model that: its

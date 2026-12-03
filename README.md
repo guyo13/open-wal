@@ -39,7 +39,8 @@ use open_wal::{Lsn, Wal, WalConfig};
 
 fn main() -> Result<(), open_wal::WalError> {
     // Open (or create) a WAL directory. Recovery runs here: on a reopen after
-    // a crash, `report` tells you what survived.
+    // a crash, `report` tells you what survived — and `open` has already
+    // synced it, so `report.durable_lsn` is durable.
     let dir = std::path::Path::new("./journal");
     let (mut wal, report) = Wal::open(dir, WalConfig::default())?;
     println!("recovered up to LSN {}", report.durable_lsn);
