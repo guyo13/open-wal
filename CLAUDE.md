@@ -124,6 +124,11 @@ The entire value of this component is **correct behavior under crashes and fault
     2. Torn writes (F2 / F3 / F4): draft the kickoff that builds the LazyFS torn-write tests first (kickoff M).
     3. F1: the owner asked for a walk-through before deciding.
   - **Next:** kickoffs L and M; then RM7b (kickoff J).
+  - **Kickoff M DISPATCHED (2026-12-03):** `docs/kickoff_m_wal_torn_write_tests.md`, agent `session_0179ehu8vZfxUm55yQW6EieR`, branch `claude/wal-torn-write-tests`. Phase 1 = tests and evidence only, no `src/` fix.
+    - **Critique pass 1 reproduced F2, F3 and F2(b) on LazyFS from the WAL's own writes** (`main` at `8587192`, real `Wal` through the mount, 4096-aligned tears). F2: `open` ⇒ `durable = 3`, one commit ⇒ `Ok(4)`, reopen ⇒ `durable = 13`. F3: `open` ⇒ `TornMidLog`. F2(b): LazyFS killed inside `zero_to_eof`; reopen after 64 new records ⇒ `durable = 83`. Run by the critic, not re-run by the designer. LazyFS pre-writes every block, so this says nothing yet about `fallocate`d space on ext4 / XFS.
+    - 2 blockers and 7 majors in the draft, all fixed: the README's FIFO syntax with `occurrence=` arms nothing while the log prints `configured successfully`; a bridging batch as long as the torn one passes on the buggy build ⇒ commit one record at a time; write shapes differ from what the WAL issued ⇒ a dry run per case; F3 is characterization only (`UNDECIDED`); verdict lines checked against a manifest.
+  - **Kickoff L** (`docs/kickoff_l_wal_recovery_parent_fsync.md`): drafted, critique running, not dispatched.
+  - **Owner decisions pending:** F1 (document only, or also rewrite the tail at open); the F2 fix's contract question (zero header followed by valid records: zero quietly or fatal).
 - **LATEST (2026-12-02, kickoff K review round 2): #67 (`open` syncs the recovered log) APPROVED at `4b93e87` — ready for the owner to merge.**
   - **Required 1 verified by execution:** K2's new torn-tail case fails under the reviewer's mutant (sync skipped after a torn-tail truncation, `m67.py R12`), which passed everything in round 1. The discard case, the target-directory fix and the spec line are done. The only `src/` change since round 1 is a doc comment.
   - **Re-run on the head:** root 202, clippy, fmt, K2 (five cases), K3, the LazyFS gate (7 + 4 + K1a–K1d).
