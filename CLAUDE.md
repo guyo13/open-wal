@@ -129,6 +129,7 @@ The entire value of this component is **correct behavior under crashes and fault
   - **For a later PR (found by the agent):** the three existing LazyFS test files send the FIFO command in two `write`s; LazyFS can read between them. It fails at the 30 s barrier, not as a false pass.
   - **macOS:** the H4 Half A job on `8587192` was cancelled again with no runner. Not exercised on `main`.
   - The agent (`session_0179ehu8vZfxUm55yQW6EieR`) has the follow-up.
+  - **2026-12-04:** that agent stopped on a usage limit (resets 2026-12-07 21:00 UTC) before starting Required 1–3. #68 is still at `ad00611`; round 2 has not run.
 - **LATEST (2026-12-03): #67 (`open` syncs the recovered log, spec §8.1 step 5) MERGED to `main` as `8587192` (squash), on the owner's instruction.** macOS was not exercised on the merged head (the H4 Half A job was cancelled with no runner); check that job on `main`.
   - **Owner decisions (2026-12-03):**
     1. F6: a recovering `open` also fsyncs the directory's parent, as a follow-up PR (kickoff L).
