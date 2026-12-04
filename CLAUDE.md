@@ -118,6 +118,15 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-04): prior-art survey for F1 / F2 / F3 written; kickoff L DISPATCHED with the owner's `EINVAL` decision; the #68 agent resumed.**
+  - **Survey:** `docs/research/prior_art_f1_f2_f3.md`, read from the source of twelve projects (commits listed there). Not executed; pages outside github.com were unreachable.
+    - F1: every buffered log only stops on the failure and trusts the page cache at restart. The LSM engines copy the replayed log into a new file; TigerBeetle uses `O_DIRECT`. In-place rewrite at open has no precedent and can tear durable records.
+    - F2: etcd (same layout) erases beyond the tail at every write-mode open, quietly. No system fails on a zero header followed by valid records.
+    - F3: strict systems always offer a way out (a recovery mode or a repair call). etcd uses a zero-sector heuristic; Pebble stores the synced offset in every chunk (format change).
+  - **Owner decision (2026-12-04):** tolerate `EINVAL` from the parent-directory fsync. Rule in kickoff L: `fsync_parent_of` only, exactly `EINVAL`, both branches. PostgreSQL and Redis ignore `EBADF` / `EINVAL` on every directory fsync.
+  - **Kickoff L DISPATCHED:** agent `session_0179ehu8mcumR21TYesAFKAL`, branch `claude/wal-recovery-parent-fsync`. The "parent fsync result discarded" mutation is expected to survive (no reachable errno other than `EINVAL`).
+  - **#68:** the agent (`session_0179ehu8vZfxUm55yQW6EieR`) resumed on 2026-12-04 and is working on Required 1–3.
+  - **Owner decisions pending:** F1 (document only, or also a cache-drop or rewrite at open); F2 (erase at every open: verify-then-zero or always zero); F3 (keep strict and add an opt-in recovery mode, the zero-sector heuristic, or a format change).
 - **LATEST (2026-12-03, kickoff M review round 1): #68 (torn-write tests) reviewed at `ad00611` — needs work, tests only. F2, F3 and F2(b) are reproduced on LazyFS by the agent, on the CI runner, and on the designer's own mount.**
   - **Verified by execution:** no `src/` change, no existing test edited; root 207 (210 with `fuzzing`), clippy, fmt; `scripts/lazyfs-torn.sh run` on a local mount, 10 of 10 match the manifest (4 PASS, 5 `VIOLATION(F2)`, 1 `UNDECIDED(F3)`); CI 20/20.
   - **Mutations:** designer 5 (`docs/mutation-rows/seed/m68.py`), independent reviewer 12 (`seed/pr68_independent_review.py`). With the F2 fix applied, both `should_panic` pins and five manifest entries go red, so a correct build can pass.
