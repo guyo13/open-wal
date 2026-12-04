@@ -1,4 +1,4 @@
-**STATUS: DRAFT, not dispatched. Waits on the owner's decision in "Decision needed" below.**
+**STATUS: DISPATCHED 2026-12-04.**
 
 # Kickoff L — `open-wal`: a recovering `open` fsyncs the directory's parent (D1, audit F6)
 
@@ -35,20 +35,27 @@ restore procedure to fsync the parent itself).
 On ext4, XFS and Btrfs this is very likely masked, as §14.4d was. No behavioural test exists
 for it and none is asked for here.
 
-## Decision needed before dispatch (found by the critique, by execution)
-Fsync of a directory returns `EINVAL` on squashfs, erofs, `/proc` and `/sys`. With `dir` a
-volume mounted under such a parent (a tmpfs or disk at `<read-only image>/data`):
-- on `main` the first `open` fails with `Io(EINVAL)` at the cold-start parent fsync but leaves
-  segment 1, and the second `open` succeeds;
-- with this change every `open` fails, including for logs that exist today.
+## Owner decision (2026-12-04): tolerate `EINVAL` from the parent fsync
+Fsync of a directory returns `EINVAL` on squashfs, erofs, `/proc` and `/sys` (observed twice, kernel
+6.18; tmpfs, ext4 rw and ro, and overlayfs return success). With `dir` a volume mounted under such a
+parent, `main` fails the first `open` with `Io(EINVAL)` at the cold-start parent fsync and succeeds
+from the second; with the rule below and no tolerance, every `open` would fail.
 
-The parent fsync buys nothing there (a mount is not an entry of the parent). Options:
-(a) return every error and document the layout as unsupported;
-(b) skip when `dir` and its parent are on different devices (`st_dev`);
-(c) tolerate `EINVAL` from the parent fsync (the file system has no directory fsync, so nothing
-    more can be done). PostgreSQL ignores `EINVAL` / `EBADF` from directory fsyncs for this reason.
-**Designer's recommendation: (c), on both branches, with a test.** Not verified: NFS, 9p, FUSE
-without `fsyncdir`, a read-only ext4 parent.
+**Rule:** in `fsync_parent_of` only, an `fsync` of the parent that returns exactly `EINVAL` is
+treated as success (the file system has no directory fsync; nothing more can be done). It applies on
+both branches (cold start and recovery) and whether or not `dir` pre-existed. Every other errno is
+returned as `Io`. Not tolerated anywhere else: the fsync of `dir` itself, the per-level parent fsync
+in `create_dir_durable`, roll, checkpoint and discard stay strict.
+
+**Prior art (read from source, 2026-12-04):** PostgreSQL ignores `EBADF` / `EINVAL` on directory
+fsyncs (`src/backend/storage/file/fd.c`, `fsync_fname_ext`: "Some OSes don't allow us to fsync
+directories at all"); Redis the same (`src/util.c`, `fsyncFileDir`); Pebble swallows only `EINVAL`,
+on AIX (`vfs/default_aix.go`); SQLite and Lucene ignore every directory-fsync error. etcd, RocksDB,
+LevelDB, WiredTiger, TigerBeetle and raft-engine tolerate none. All tolerant systems apply it to
+every directory fsync; this rule is narrower (parent only, `EINVAL` only). Cite these in the spec.
+
+**Limits to state in the spec:** a skipped parent fsync is silent; not tested on NFS, CIFS, 9p,
+virtiofs or FUSE (a FUSE server can return any errno).
 
 ## The rule (owner decision 2026-12-03)
 Every successful `open` fsyncs `dir`'s parent before it returns. Spec §8.4.1 rule 3 ("a reopen
@@ -58,7 +65,7 @@ issues no parent fsync") is reversed.
   §8.1 step 5's data syncs and directory fsync), before `open` reports `durable_lsn`.
 - A directory on the recovery branch pre-existed, so the existing tolerance applies: if the
   parent cannot be **opened** with `PermissionDenied`, skip. Any other error from opening it,
-  and any error from the `fsync` itself, is returned as `Io`. No handle exists yet, so nothing
+  and any error from the `fsync` itself except `EINVAL` (see the decision above), is returned as `Io`. No handle exists yet, so nothing
   is poisoned and the lock is released.
 - The cold-start branch issues the same parent fsync as today. You may hoist the one call
   after the `if/else` or add a second call in the else-branch.
@@ -119,11 +126,17 @@ entry.
   case that differs: a log **copied** into a directory under an unopenable parent (the restore
   shape), never cold-started there. Proves nothing as root: keep the loud "NOT EXERCISED" line,
   run as uid 65534 via `setpriv`, and say in the PR whether CI executed it.
-- **L3, a failing parent fsync is returned (Linux only):** cold-start by the real path, then
-  reopen through `/proc/self/fd/<fd of the WAL dir>`. The lexical parent `/proc/self/fd` opens
-  and its fsync returns `EINVAL`. Expect `Io`, then a reopen by the real path succeeds (lock
-  released). **This test depends on the decision above:** under option (c) it cannot be built
-  this way; then say what replaces it or list it as not covered.
+- **L3, `EINVAL` from the parent fsync is tolerated (Linux only):** open the WAL directory and
+  address it as `/proc/self/fd/<fd>`. The lexical parent `/proc/self/fd` opens and its fsync
+  returns `EINVAL`. Two cases: (a) a pre-existing empty directory cold-starts through that path
+  and `open` succeeds; (b) a log cold-started by the real path reopens through that path and
+  `open` succeeds. In both, assert first that the test's own fsync of `/proc/self/fd` returns
+  `EINVAL` (else print a loud "NOT EXERCISED" and fail), and commit and reopen by the real path
+  afterwards. Add the same shape to one strace case if cheap: the parent fsync is issued and
+  returns `-1 EINVAL`, and `open` still exits 0.
+- **Not covered:** a parent fsync failing with an errno other than `EINVAL` (it is a raw syscall
+  and no reachable directory produces one). Say so in the PR; the "result discarded" mutation
+  below is expected to survive L1–L4. If you find a way to produce one, add the test.
 - **Not covered:** a parent **open** error other than `PermissionDenied` (the lexical parent of
   a resolvable path can only fail on the read bit; it needs an `open` shim).
 - **L4, replica:** `cargo test -p open-wal-replica` and `-p open-wal-replica-harness` and the
@@ -138,7 +151,10 @@ in the style of `m_k.py`, and add the README index row):**
 | no parent fsync on the recovery branch | L1 (both scripts) |
 | parent fsync issued before `recover_all` | `open-sync-presence.sh` order check (`reopen-discard` and `reopen-torn`) |
 | recovery branch passes `dir_existed = false` (no tolerance) | L2 |
-| recovery-branch parent fsync result discarded (`let _ =`) | L3 |
+| `EINVAL` not tolerated on the recovery branch | L3 (b) |
+| `EINVAL` not tolerated on the cold-start branch | L3 (a) |
+| `EINVAL` also tolerated for the fsync of `dir` itself | none expected: report whether anything fails |
+| recovery-branch parent fsync result discarded (`let _ =`) | expected to survive; report |
 | cold start issues no parent fsync | `parent-dirfsync-presence.sh` cold cases, `open-sync-presence.sh` cold case |
 | recovery branch fsyncs `dir` again instead of its parent | L1 |
 
@@ -157,7 +173,7 @@ with a parent dirtied before each open (the shape of tests and fuzz targets).
 ## PR
 Open one PR against `main`. In the description: the rule, the diff summary, the mutation table
 with the observed failure message per row, what was not run, and "not claimed": a behavioural
-power-loss test; a failing parent `fsync`. Reference D1. Then stop: the designer reviews, the
+power-loss test; a parent `fsync` failing with an errno other than `EINVAL`. Reference D1. Then stop: the designer reviews, the
 owner merges.
 
 ## Guardrails
