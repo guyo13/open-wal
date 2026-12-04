@@ -118,6 +118,13 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-04, kickoff L review): #69 (every successful `open` fsyncs the directory's parent; `EINVAL` tolerated) APPROVED at `889df31` — ready for the owner to merge.**
+  - **`src/` diff:** `src/wal.rs` only. `fsync_parent_of` runs after both the cold-start and the recovery arm; it tolerates exactly `EINVAL` from the fsync. `fsync_dir` stays strict.
+  - **Run by the reviewer:** root 205 (208 with `fuzzing`), clippy, fmt, the three strace scripts, the two parent-fsync test files as root and as uid 65534. CI 21/21 incl. macOS; the CI log shows L2, L3a, L3b and F3 `ok` with no "NOT EXERCISED".
+  - **10 reviewer mutations** (`docs/mutation-rows/seed/m69.py`): 6 caught. 4 survive and are accepted: every errno tolerated and `EBADF` tolerated (no other errno is reachable, the kickoff's "not covered" item); `PermissionDenied` tolerated for a created directory (equivalent: the creation walk already fsynced that parent); every parent-open failure tolerated (predates the PR).
+  - **For a later PR:** `tests/parent_dir_fsync.rs` forks children that hold `LOCK` descriptors until `exec`; a reopen in that window can return `Locked` (found by the agent, 47 of 200 with L3 in that file).
+  - **For the merge:** the commit trailer names a model; squash with a rewritten message.
+  - **Not re-run by the reviewer:** LazyFS gate, `fsync-fault.sh`, MSRV, fuzz smoke, replica suites (green in CI).
 - **LATEST (2026-12-04, kickoff M review round 2): #68 (torn-write tests) APPROVED at `7f07c74` — ready for the owner to merge.**
   - **Required 1–3 verified by execution** (reviewer mutations, separate worktree):
     1. An F2 fix that zeroes only a bounded window is no longer read as a fix: both `known_failing_f2*` pins still panic with the `AUDIT-F2:` tag, and the LazyFS script keeps all five `VIOLATION(F2)`.
