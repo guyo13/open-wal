@@ -1,5 +1,6 @@
-//! §8.4.1 — `open` makes a WAL directory it creates (or cold-starts in) durable
-//! by fsyncing the parent directory.
+//! §8.4.1 — every successful `open` makes the WAL directory's own entry durable
+//! by fsyncing the parent directory: for each level it creates, after a cold
+//! start, and after recovering an existing log.
 //!
 //! - **F1 (functional):** a missing nested path, a pre-existing empty directory
 //!   and a bare relative name all open, append, commit and reopen.
@@ -8,6 +9,8 @@
 //!   such a parent is an error. Needs a non-root process (root bypasses
 //!   directory permissions) — under root it prints a loud skip and proves
 //!   nothing.
+//! - **L2 / L3** (the tolerated failures on the recovery branch, and `EINVAL`
+//!   from the parent fsync) are in `tests/parent_dir_fsync_recovery.rs`.
 //!
 //! These tests cannot see whether an fsync was issued: that is F2,
 //! `scripts/m8/parent-dirfsync-presence.sh` (strace), the primary guard.
