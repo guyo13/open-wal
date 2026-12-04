@@ -5,8 +5,9 @@
 #
 # The regression guard for "when `open` recovers an existing log it syncs EVERY
 # retained segment and fsyncs the WAL directory before it reports `durable_lsn`"
-# (§8.1 step 5; D1, D3). It asserts the SYSCALL TRACE of an `open` that recovers
-# and then does nothing else.
+# (§8.1 step 5; D1, D3), and — test L1 — for "it then fsyncs the directory's
+# PARENT, as the last sync of `open`" (§8.4.1 rule 3; D1). It asserts the SYSCALL
+# TRACE of an `open` that recovers and then does nothing else.
 #
 # SCOPE / BOUNDARY: this proves the syncs are ISSUED, once per segment and once
 # on the directory. The data half has a behavioural power-loss test too (K1,
@@ -24,8 +25,10 @@
 #   2. REOPEN, three segments — a log of 45 records (18 + 18 + 9) opened with
 #        total = 45, so the workload opens, appends nothing and exits:
 #        no segment is created; no pwrite64 on any `.wal`; exactly ONE fdatasync
-#        on EACH `.wal` in the directory; exactly ONE fsync of the directory; no
-#        fsync of dir's parent; every sync returns 0 and precedes exit.
+#        on EACH `.wal` in the directory; exactly ONE fsync of the directory;
+#        exactly ONE fsync of dir's parent, and it is the LAST sync event (after
+#        every `.wal` fdatasync and after the last fsync of the directory); every
+#        sync returns 0 and precedes exit.
 #   3. REOPEN, empty active segment — a full first segment plus a second segment
 #        that holds a valid header and no record (what a crash in `roll` leaves),
 #        opened with total = 18: the same assertions. The empty active segment
@@ -39,7 +42,8 @@
 #        (a crashed segment create, §8.4): the file is unlinked and what was a
 #        sealed segment becomes the active one. One fdatasync on each remaining
 #        segment, no pwrite64, and exactly TWO fsyncs of the directory (the
-#        discard's and step 5's).
+#        discard's and step 5's). The parent fsync follows BOTH.
+#   Cases 2–5 all assert the parent fsync the same way (exactly one, last).
 #
 # Needs only strace + python3 — no privileges, no specific filesystem — so it runs
 # per-PR (.github/workflows/ci.yml). A missing strace is a FAILURE, never a skip.
@@ -222,8 +226,18 @@ elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard"):
                 else "when open recovers an existing log")
         fail(f"expected exactly {want_dir} fsync of the WAL directory ({what}), "
              f"got {dir_fsyncs}")
-    if parent_fsyncs:
-        fail(f"a reopen issued {parent_fsyncs} fsync(s) of dir's PARENT; §8.4.1 rule 3 says none")
+    if parent_fsyncs != 1:
+        fail(f"expected exactly 1 fsync of dir's PARENT when open recovers an "
+             f"existing log (§8.4.1 rule 3), got {parent_fsyncs}")
+    # These cases append nothing, so the parent fsync must be the LAST sync of
+    # the run: after every .wal fdatasync and after the last fsync of dir.
+    last_i, last_k, last_p, _ = syncs[-1]
+    if not (last_k == "fsync" and last_p == parent):
+        at = next(i for i, k, p, _ in syncs if k == "fsync" and p == parent)
+        later = [f"{k} {os.path.basename(p)}" for i, k, p, _ in syncs if i > at]
+        fail(f"the fsync of dir's PARENT is not the last sync of open: it must come "
+             f"after every .wal fdatasync and after the last fsync of dir (§8.1 "
+             f"step 5 first, then §8.4.1 rule 3); sync calls issued after it: {later}")
 else:
     fail(f"unknown case {case}")
 
@@ -289,4 +303,4 @@ check reopen-discard "$WORK/trace_reopen_discard.txt" "$DISCARD" || fail=1
 
 [ "$fail" -eq 0 ] || die "§8.1 step 5 K2 (open syncs the recovered log) FAILED — see the case output above."
 
-log "PASS: a recovering open syncs every retained segment and the directory — clean, empty-active, torn-tail and after a discard alike — and a cold start's syncs are unchanged."
+log "PASS: a recovering open syncs every retained segment and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — and a cold start's syncs are unchanged."

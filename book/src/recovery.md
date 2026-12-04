@@ -31,6 +31,12 @@ lives here. It runs inside every `Wal::open`, before the handle is returned.
    everything.) If one of these syncs fails, `open` returns `FsyncFailed` (or
    `Io` for the directory); no handle exists, and the durability of what it was
    syncing is unknown.
+7. **Make the directory itself durable.** As its last step, every successful
+   `open` — of a new log or an existing one — fsyncs the directory's *parent*,
+   so the directory's own entry survives a power loss. Two cases are skipped
+   silently: a directory that already existed whose parent cannot be opened
+   (`PermissionDenied`), and a parent whose file system has no directory fsync
+   (the fsync returns `EINVAL`). Any other failure is `Io` from `open`.
 
 The result is a `(Wal, RecoveryReport)` pair:
 

@@ -78,10 +78,14 @@ Backup needs no watermark and no coordination beyond retention:
 `Wal::open` on it. Your copy tool does not need to sync anything: a copy leaves
 the files in the page cache, and `open` syncs every segment and fsyncs the
 directory before it reports `durable_lsn` — `open` is what makes the restored
-log durable. One thing it does not do is fsync the restored directory's *own*
-entry in its parent (it does that only for a directory it creates or starts a
-new log in), so if your restore procedure creates the directory, have it fsync
-the parent.
+log durable. It also fsyncs the restored directory's parent, so the directory's
+*own* entry is durable too; your restore procedure does not need to. What is
+still your job: finish the copy before you call `open` (it syncs the files it
+finds and cannot know one is missing or short), and note the two cases where
+`open` skips the parent fsync without telling you — the parent cannot be opened
+(`PermissionDenied`), or its file system has no directory fsync (`EINVAL`, e.g.
+a read-only image such as squashfs). In those cases, and when the path you pass
+is a symlink, the directory's own entry is the deployment's responsibility.
 
 A backup taken this way may include a few records that were never durable on
 the primary (the visibility gap above). For backup that is harmless: the

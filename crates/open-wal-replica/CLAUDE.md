@@ -779,7 +779,8 @@ underspecified, flag it and propose a fix — do not silently diverge.
        flight. Stated, not changed.
     10. **#62 (WAL §8.4.1) merged while this was in progress and makes part of §10.1 redundant.**
         `Wal::open` now creates a missing directory durably itself (parent fsynced before
-        anything is put inside) and fsyncs the parent once more after a cold start. §10.1's
+        anything is put inside) and fsyncs the parent once more after a cold start (since WAL
+        kickoff L: before every successful `open` returns, recovery included). §10.1's
         stated reason for the explicit create ("the WAL's own `create_dir_all` does not fsync the
         parent") no longer holds. `open_seeded` still does what §10.1 and the kickoff say (its
         own `mkdir` + parent fsync, in both the missing-directory and the set-aside path); the

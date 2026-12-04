@@ -132,6 +132,13 @@ impl<O: DurabilityObserver> Wal<O> {
     /// `open` never reports as durable anything it has not made durable. If one
     /// of those syncs fails, `open` returns [`FsyncFailed`](WalError::FsyncFailed)
     /// (or [`Io`](WalError::Io) for the directory) and no handle exists.
+    ///
+    /// Every successful open — cold start or recovery — then fsyncs the
+    /// directory's **parent** as its last sync, so the directory's own entry is
+    /// durable (§8.4.1). That fsync is skipped silently when the directory
+    /// pre-existed and its parent cannot be opened (`PermissionDenied`), or when
+    /// the parent's file system has no directory fsync (`EINVAL`); any other
+    /// failure is [`Io`](WalError::Io).
     pub fn open_with(
         dir: &Path,
         config: WalConfig,
@@ -163,8 +170,8 @@ impl<O: DurabilityObserver> Wal<O> {
         }
 
         // §8.4.1 rule 1: create every missing level top-down, fsyncing each new
-        // level's parent before going on. `dir_existed` drives the one tolerated
-        // failure of the cold-start parent fsync below.
+        // level's parent before going on. `dir_existed` drives the tolerated
+        // unopenable-parent case of the parent fsync below.
         let dir_existed = !create_dir_durable(dir)?;
 
         // Exclusive writer lock for the handle's lifetime (§6.2).
@@ -201,16 +208,21 @@ impl<O: DurabilityObserver> Wal<O> {
         Self::discard_incomplete_highest(dir, &mut bases, config)?;
 
         let rec = if bases.is_empty() {
-            let rec = Self::cold_start(dir, config.segment_size, seed)?;
-            // §8.4.1 rule 2: every cold start fsyncs `dir`'s parent once more,
-            // after the first segment exists and `dir` is fsynced. This covers a
-            // directory an earlier `open` created before crashing short of its
-            // parent fsync. A reopen of an existing log never reaches here (rule 3).
-            fsync_parent_of(dir, dir_existed)?;
-            rec
+            Self::cold_start(dir, config.segment_size, seed)?
         } else {
             Self::recover_all(dir, &bases, config)?
         };
+
+        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
+        // before it returns, as its last sync. After a cold start that is once
+        // the first segment exists and `dir` is fsynced; after a recovery it is
+        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
+        // step 5). The recovery case covers a directory whose own entry was
+        // never made durable: one an earlier `open` cold-started before dying
+        // short of this call, or a log copied in by a restore (§15.6). A
+        // failure here returns `Io` with no handle; a torn-tail truncation that
+        // recovery already made durable stays, which is harmless (D7).
+        fsync_parent_of(dir, dir_existed)?;
 
         let durable_lsn = rec.last_lsn;
         let report = RecoveryReport {
@@ -829,13 +841,15 @@ fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
 }
 
 /// `fsync` a directory so a newly-created filename within it is durable (§7.4).
+/// Strict: every error is returned (roll, checkpoint, discard, cold start,
+/// recovery and the creation walk all go through here).
 fn fsync_dir(dir: &Path) -> Result<()> {
     let dir_file = File::open(dir)?;
     fsync_dir_file(&dir_file)
 }
 
 /// The fsync half of [`fsync_dir`], on an already-open directory. Split out so
-/// the cold-start parent fsync (§8.4.1) can tell "the parent cannot be opened"
+/// the parent fsync of `open` (§8.4.1) can tell "the parent cannot be opened"
 /// apart from "the fsync failed" while issuing the very same call.
 fn fsync_dir_file(dir_file: &File) -> Result<()> {
     rustix::fs::fsync(dir_file).map_err(io::Error::from)?;
@@ -897,11 +911,19 @@ fn create_dir_durable(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// §8.4.1 rule 2: fsync the parent of `dir` after a cold start. The one
-/// tolerated failure: `dir` already existed when this `open` started
-/// (`dir_existed`) and its parent cannot be **opened** (`PermissionDenied`) — a
-/// pre-provisioned directory under a parent the process cannot read is the
-/// deployment's responsibility. Every other failure is returned.
+/// §8.4.1 rules 2 and 3: fsync the parent of `dir`, the last sync of every
+/// successful `open` (cold start or recovery). Two failures are tolerated, and
+/// only here:
+///
+/// - `dir` already existed when this `open` started (`dir_existed`) and its
+///   parent cannot be **opened** (`PermissionDenied`): a pre-provisioned
+///   directory under a parent the process cannot read is the deployment's
+///   responsibility. A recovered directory always pre-existed.
+/// - the `fsync` of the opened parent returns exactly `EINVAL`: the parent's
+///   file system has no directory fsync (squashfs, erofs, procfs, sysfs), so
+///   nothing more can be done. The skip is silent.
+///
+/// Every other failure is returned as [`WalError::Io`].
 fn fsync_parent_of(dir: &Path, dir_existed: bool) -> Result<()> {
     let Some(parent) = parent_dir_of(dir) else {
         return Ok(());
@@ -911,8 +933,14 @@ fn fsync_parent_of(dir: &Path, dir_existed: bool) -> Result<()> {
         Err(e) if dir_existed && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
         Err(e) => return Err(WalError::Io(e)),
     };
-    fsync_dir_file(&parent_file)
+    match fsync_dir_file(&parent_file) {
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+        other => other,
+    }
 }
+
+/// `EINVAL` as [`io::Error::raw_os_error`] reports it.
+const EINVAL: i32 = rustix::io::Errno::INVAL.raw_os_error();
 
 #[cfg(test)]
 mod tests {
