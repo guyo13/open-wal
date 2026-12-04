@@ -21,7 +21,7 @@ directory. The FUSE request size on this mount is 1 MiB.
    mandates this result (D5) and D9 forbids it.
 3. **The torn-tail path holds.** A persisted prefix, and a hole longer than the
    scan bound, are truncated and zeroed to EOF; nothing is resurrected. Four
-   LazyFS cases pass all five M4 assertions.
+   LazyFS cases pass every M4 assertion.
 4. **Every F2 and F3 state arose with tears on 4096-byte file offsets.** None
    needed a sub-page tear.
 5. None of this says anything about ext4 or XFS. See "What this does not show".
@@ -33,7 +33,7 @@ scope"), and F3 is an owner decision.
 |---|---|---|---|
 | `op-prefix` | `torn-op parts_bytes=5056,5184 persist=1` | torn record 8 at 7232, nothing after | PASS |
 | `op-f2-first-block-lost` | `torn-op parts_bytes=960,9280 persist=2` | zero header at 3136; stale 5–13 from 4160 | **VIOLATION(F2)** at LSN 4 |
-| `op-f3-middle-block-lost` | `torn-op parts_bytes=960,4096,5184 persist=1,3` | torn record 4 at 3136; stale 9–13 from 8256, within the scan bound (8220) | **UNDECIDED(F3)**: `TornMidLog { offset: 3136 }` |
+| `op-f3-middle-block-lost` | `torn-op parts_bytes=960,4096,5184 persist=1,3` | torn record 4 at 3136; stale 9–13 from 8256, within the scan bound (8220) | **UNDECIDED(F3:TornMidLog)**: `TornMidLog { offset: 3136 }` |
 | `op-hole-beyond-scan-bound` | the same fault, `max_record_size` 1024 | the same bytes; 8256 is beyond the scan bound (1052) | PASS |
 | `op-f2-after-recovery-new-process` | `torn-op parts_bytes=960,9280 persist=2` | as `op-f2-first-block-lost` | **VIOLATION(F2)** at LSN 4 |
 | `seq-prefix` | `torn-seq op=write persist=1` | records 4–25 whole, torn record 26, nothing after | PASS |
@@ -75,12 +75,25 @@ A case with one fault mounts LazyFS three times; an F2(b) case (two faults) six 
      the state the case is about: zero header or torn record at the write
      offset, and where the first CRC-valid stale record sits relative to the
      scan bound.
-3. **Verify.** `fusermount3 -uz`, remount the same root with no fault, run the
-   five assertions of kickoff M4 in the harness process. Step 4 commits new
-   records one at a time with the same framed size and a different payload; after
-   each, the live `reader_from(0)` must end at the LSN just committed, and a
-   reopen must report exactly that `durable_lsn`; it continues until the write
-   offset has passed the end of the old batch.
+3. **Verify.** `fusermount3 -uz`, remount the same root with no fault, run
+   `torn_common::verify_m4` in the harness process:
+   - `open` succeeds; `acked <= durable_lsn <= appended`; replay is dense,
+     byte-identical and ends at `durable_lsn`;
+   - **from the image, `[write_offset, EOF)` is all zero after the recovering
+     `open`** (checked once, before any other `open` touches the tail);
+   - no resurrection, in **two passes** from the same crashed state (the
+     second works on a copy taken before the first `open`). Both commit new
+     records one at a time, same framed size and a different payload, until the
+     write offset has passed the end of the old batch, and check after each
+     commit that the live `reader_from(0)` ends at the LSN just committed. The
+     first pass also reopens after every commit and requires the reopen to
+     report exactly that `durable_lsn`. The second never reopens until the end;
+   - a second reopen reports the same state, in each pass.
+
+   The image assertion and the second pass were added by the round-1 review.
+   Every reopen re-runs recovery, so with the first pass alone a recovery that
+   cleans only a window ahead of the write offset is handed a fresh window
+   before every commit and is never seen to fail.
 
 Acknowledgements are written by the workload child to a ledger outside the
 mount, after each `commit` returns. Each LazyFS runs in the foreground and is
@@ -96,8 +109,9 @@ derivation on request shapes this kernel did not produce (the first-page split).
 
 Lines are from one run of `scripts/lazyfs-torn.sh run` (the per-case files it
 writes under `<TORN_WORK>/report/`). "Write shape" is `count x size@offset` of
-the FUSE requests to the segment after the arming point. Six other runs of
-the ten cases gave the same ten verdicts.
+the FUSE requests to the segment after the arming point. The lines are from a
+run after the round-1 review changes; every other run of the ten cases, before
+and after them, gave the same ten verdicts (the F3 verdict gained its class).
 
 ### `op-prefix`
 
@@ -112,7 +126,7 @@ torn-op: a prefix of the batch persists ([x, 8192)); plain torn tail.
 - verdict:
 
   ```text
-  TORN-VERDICT op-prefix PASS fault=torn-op parts_bytes=5056,5184 persist=1 dry=[10240@3136] align=4096 state=TornTail[run=1..=7 x=7232 torn-record no-stale-record] acked=3 appended=13 open=Ok(durable=7,tail=TruncatedAt { segment_base: Lsn(1), offset: 7232 }) d10=not-exercised(no stale record in this state) new-commits=7 m4=1-5-hold
+  TORN-VERDICT op-prefix PASS fault=torn-op parts_bytes=5056,5184 persist=1 dry=[10240@3136] align=4096 state=TornTail[run=1..=7 x=7232 torn-record no-stale-record] acked=3 appended=13 open=Ok(durable=7,tail=TruncatedAt { segment_base: Lsn(1), offset: 7232 }) d10=not-exercised(no stale record in this state) new-commits=7 m4-holds(tail-zero,both-passes)
   ```
 
 ### `op-f2-first-block-lost`
@@ -128,7 +142,7 @@ torn-op: everything but the first block [x, 4096) persists; the lost part starts
 - verdict:
 
   ```text
-  TORN-VERDICT op-f2-first-block-lost VIOLATION(F2) fault=torn-op parts_bytes=960,9280 persist=2 dry=[10240@3136] align=4096 state=F2[run=1..=3 x=3136 zero-header first-stale@4160(lsn 5,chain 9,distance 1016 within scan-bound)] acked=3 appended=13 open=Ok(durable=3,tail=Clean) ran-ahead-at-lsn=4: commit returned Ok(4); the live reader went on to record 5, never committed in this timeline; a reopen reports durable_lsn 13
+  TORN-VERDICT op-f2-first-block-lost VIOLATION(F2) fault=torn-op parts_bytes=960,9280 persist=2 dry=[10240@3136] align=4096 state=F2[run=1..=3 x=3136 zero-header first-stale@4160(lsn 5,chain 9,distance 1016 within scan-bound)] acked=3 appended=13 open=Ok(durable=3,tail=Clean) at-lsn=4: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset 3136 (first at 4096) | reopen-per-commit pass: commit returned Ok(4); the live reader went on to record 5, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 13 | no-reopen pass: commit returned Ok(4); the live reader went on to record 5, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 13
   ```
 
 ### `op-f3-middle-block-lost`
@@ -144,7 +158,7 @@ torn-op: first and last parts persist, [4096, 8192) is lost; it starts inside re
 - verdict:
 
   ```text
-  TORN-VERDICT op-f3-middle-block-lost UNDECIDED(F3) fault=torn-op parts_bytes=960,4096,5184 persist=1,3 dry=[10240@3136] align=4096 state=F3[run=1..=3 x=3136 torn-record first-stale@8256(lsn 9,chain 5,distance 5112 within scan-bound)] acked=3 appended=13 open=Err(TornMidLog { segment: Lsn(1), offset: 3136 }) nothing-acknowledged-lost-on-disk=yes(dump run 1..=3)
+  TORN-VERDICT op-f3-middle-block-lost UNDECIDED(F3:TornMidLog) fault=torn-op parts_bytes=960,4096,5184 persist=1,3 dry=[10240@3136] align=4096 state=F3[run=1..=3 x=3136 torn-record first-stale@8256(lsn 9,chain 5,distance 5112 within scan-bound)] acked=3 appended=13 open=Err(TornMidLog { segment: Lsn(1), offset: 3136 }) nothing-acknowledged-lost-on-disk=yes(dump run 1..=3)
   ```
 
 ### `op-hole-beyond-scan-bound`
@@ -160,7 +174,7 @@ torn-op: the same hole [4096, 8192) with max_record_size 1024, so the next intac
 - verdict:
 
   ```text
-  TORN-VERDICT op-hole-beyond-scan-bound PASS fault=torn-op parts_bytes=960,4096,5184 persist=1,3 dry=[10240@3136] align=4096 state=LongHole[run=1..=3 x=3136 torn-record first-stale@8256(lsn 9,chain 5,distance 5112 beyond scan-bound)] acked=3 appended=13 open=Ok(durable=3,tail=TruncatedAt { segment_base: Lsn(1), offset: 3136 }) d10=exercised(stale record present before recovery) new-commits=11 m4=1-5-hold
+  TORN-VERDICT op-hole-beyond-scan-bound PASS fault=torn-op parts_bytes=960,4096,5184 persist=1,3 dry=[10240@3136] align=4096 state=LongHole[run=1..=3 x=3136 torn-record first-stale@8256(lsn 9,chain 5,distance 5112 beyond scan-bound)] acked=3 appended=13 open=Ok(durable=3,tail=TruncatedAt { segment_base: Lsn(1), offset: 3136 }) d10=exercised(stale record present before recovery) new-commits=11 m4-holds(tail-zero,both-passes)
   ```
 
 ### `op-f2-after-recovery-new-process`
@@ -176,7 +190,7 @@ the F2 tear ([x, 4096) lost) when the torn commit follows a recovery in a new pr
 - verdict:
 
   ```text
-  TORN-VERDICT op-f2-after-recovery-new-process VIOLATION(F2) fault=torn-op parts_bytes=960,9280 persist=2 dry=[10240@3136] align=4096 state=F2[run=1..=3 x=3136 zero-header first-stale@4160(lsn 5,chain 9,distance 1016 within scan-bound)] acked=3 appended=13 open=Ok(durable=3,tail=Clean) ran-ahead-at-lsn=4: commit returned Ok(4); the live reader went on to record 5, never committed in this timeline; a reopen reports durable_lsn 13
+  TORN-VERDICT op-f2-after-recovery-new-process VIOLATION(F2) fault=torn-op parts_bytes=960,9280 persist=2 dry=[10240@3136] align=4096 state=F2[run=1..=3 x=3136 zero-header first-stale@4160(lsn 5,chain 9,distance 1016 within scan-bound)] acked=3 appended=13 open=Ok(durable=3,tail=Clean) at-lsn=4: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset 3136 (first at 4096) | reopen-per-commit pass: commit returned Ok(4); the live reader went on to record 5, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 13 | no-reopen pass: commit returned Ok(4); the live reader went on to record 5, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 13
   ```
 
 ### `seq-prefix`
@@ -192,7 +206,7 @@ torn-seq: only the first request of a multi-request batch persists.
 - verdict:
 
   ```text
-  TORN-VERDICT seq-prefix PASS fault=torn-seq op=write persist=1 dry=[3x1048576@139264 195072@3284992] align=request-boundary/4096 state=TornTail[run=1..=25 x=1160064 torn-record no-stale-record] acked=3 appended=75 open=Ok(durable=25,tail=TruncatedAt { segment_base: Lsn(1), offset: 1160064 }) d10=not-exercised(no stale record in this state) new-commits=51 m4=1-5-hold
+  TORN-VERDICT seq-prefix PASS fault=torn-seq op=write persist=1 dry=[3x1048576@139264 195072@3284992] align=request-boundary/4096 state=TornTail[run=1..=25 x=1160064 torn-record no-stale-record] acked=3 appended=75 open=Ok(durable=25,tail=TruncatedAt { segment_base: Lsn(1), offset: 1160064 }) d10=not-exercised(no stale record in this state) new-commits=51 m4-holds(tail-zero,both-passes)
   ```
 
 ### `seq-all-but-first`
@@ -208,7 +222,7 @@ torn-seq: every request but the first persists; the batch's first header is zero
 - verdict:
 
   ```text
-  TORN-VERDICT seq-all-but-first VIOLATION(F2) fault=torn-seq op=write persist=2,3,4 dry=[3x1048576@139264 195072@3284992] align=request-boundary/4096 state=F2[run=1..=3 x=139264 zero-header first-stale@1206464(lsn 27,chain 49,distance 1067192 beyond scan-bound)] acked=3 appended=75 open=Ok(durable=3,tail=Clean) ran-ahead-at-lsn=26: commit returned Ok(26); the live reader went on to record 27, never committed in this timeline; a reopen reports durable_lsn 75
+  TORN-VERDICT seq-all-but-first VIOLATION(F2) fault=torn-seq op=write persist=2,3,4 dry=[3x1048576@139264 195072@3284992] align=request-boundary/4096 state=F2[run=1..=3 x=139264 zero-header first-stale@1206464(lsn 27,chain 49,distance 1067192 beyond scan-bound)] acked=3 appended=75 open=Ok(durable=3,tail=Clean) at-lsn=26: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset 139264 (first at 1187840) | reopen-per-commit pass: commit returned Ok(26); the live reader went on to record 27, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 75 | no-reopen pass: commit returned Ok(26); the live reader went on to record 27, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 75
   ```
 
 ### `seq-first-and-last`
@@ -224,7 +238,7 @@ torn-seq: the first and the last request persist; the hole starts inside a recor
 - verdict:
 
   ```text
-  TORN-VERDICT seq-first-and-last PASS fault=torn-seq op=write persist=1,4 dry=[3x1048576@139264 195072@3284992] align=request-boundary/4096 state=LongHole[run=1..=25 x=1160064 torn-record first-stale@3294464(lsn 72,chain 4,distance 2134392 beyond scan-bound)] acked=3 appended=75 open=Ok(durable=25,tail=TruncatedAt { segment_base: Lsn(1), offset: 1160064 }) d10=exercised(stale record present before recovery) new-commits=51 m4=1-5-hold
+  TORN-VERDICT seq-first-and-last PASS fault=torn-seq op=write persist=1,4 dry=[3x1048576@139264 195072@3284992] align=request-boundary/4096 state=LongHole[run=1..=25 x=1160064 torn-record first-stale@3294464(lsn 72,chain 4,distance 2134392 beyond scan-bound)] acked=3 appended=75 open=Ok(durable=25,tail=TruncatedAt { segment_base: Lsn(1), offset: 1160064 }) d10=exercised(stale record present before recovery) new-commits=51 m4-holds(tail-zero,both-passes)
   ```
 
 ### `seq-f2b-torn-zeroing`
@@ -245,7 +259,7 @@ F2(b): a torn-op leaves stale records beyond the scan bound ([4096, 16384) lost)
 - verdict:
 
   ```text
-  TORN-VERDICT seq-f2b-torn-zeroing VIOLATION(F2) fault=torn-op parts_bytes=960,12288,68672 persist=1,3 dry=[81920@3136] align=4096 + fault=torn-seq op=write persist=1 dry=[65536@3136 960@68672 64576@69632 960@134208 64576@135168 960@199744 61440@200704] align=request-boundary/sub-512 state=F2[run=1..=3 x=3136 zero-header first-stale@68672(lsn 68,chain 16,distance 65528 beyond scan-bound)] acked=3 appended=83 open=Ok(durable=3,tail=Clean) ran-ahead-at-lsn=67: commit returned Ok(67); the live reader went on to record 68, never committed in this timeline; a reopen reports durable_lsn 83
+  TORN-VERDICT seq-f2b-torn-zeroing VIOLATION(F2) fault=torn-op parts_bytes=960,12288,68672 persist=1,3 dry=[81920@3136] align=4096 + fault=torn-seq op=write persist=1 dry=[65536@3136 960@68672 64576@69632 960@134208 64576@135168 960@199744 61440@200704] align=request-boundary/sub-512 state=F2[run=1..=3 x=3136 zero-header first-stale@68672(lsn 68,chain 16,distance 65528 beyond scan-bound)] acked=3 appended=83 open=Ok(durable=3,tail=Clean) at-lsn=67: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset 3136 (first at 68672) | reopen-per-commit pass: commit returned Ok(67); the live reader went on to record 68, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 83 | no-reopen pass: commit returned Ok(67); the live reader went on to record 68, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 83
   ```
 
 ### `op-f2b-torn-zeroing-first-block`
@@ -266,7 +280,7 @@ F2(b) with a block-aligned tear: the same first fault, then torn-op on the first
 - verdict:
 
   ```text
-  TORN-VERDICT op-f2b-torn-zeroing-first-block VIOLATION(F2) fault=torn-op parts_bytes=960,12288,68672 persist=1,3 dry=[81920@3136] align=4096 + fault=torn-op parts_bytes=960,64576 persist=1 dry=[65536@3136 960@68672 64576@69632 960@134208 64576@135168 960@199744 61440@200704] align=4096 state=F2[run=1..=3 x=3136 zero-header first-stale@16448(lsn 17,chain 67,distance 13304 beyond scan-bound)] acked=3 appended=83 open=Ok(durable=3,tail=Clean) ran-ahead-at-lsn=16: commit returned Ok(16); the live reader went on to record 17, never committed in this timeline; a reopen reports durable_lsn 83
+  TORN-VERDICT op-f2b-torn-zeroing-first-block VIOLATION(F2) fault=torn-op parts_bytes=960,12288,68672 persist=1,3 dry=[81920@3136] align=4096 + fault=torn-op parts_bytes=960,64576 persist=1 dry=[65536@3136 960@68672 64576@69632 960@134208 64576@135168 960@199744 61440@200704] align=4096 state=F2[run=1..=3 x=3136 zero-header first-stale@16448(lsn 17,chain 67,distance 13304 beyond scan-bound)] acked=3 appended=83 open=Ok(durable=3,tail=Clean) at-lsn=16: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset 3136 (first at 16384) | reopen-per-commit pass: commit returned Ok(16); the live reader went on to record 17, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 83 | no-reopen pass: commit returned Ok(16); the live reader went on to record 17, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn 83
   ```
 
 ## Which states need sub-page tears
@@ -363,19 +377,29 @@ ext4 and XFS is what would settle reachability there. It was not available.
 
 ## What the cases assert, and what they leave open
 
-- Cases expected to PASS assert all of M4. In `op-prefix` and `seq-prefix` the
-  state has no stale record after the torn one, so M4 step 4 runs but its
-  precondition does not hold; their verdict lines say `d10=not-exercised`.
-  `op-hole-beyond-scan-bound` and `seq-first-and-last` do have stale valid
-  records before recovery (`d10=exercised`).
-- `VIOLATION(F2)` is reported at the first LSN where the live reader or a
-  reopen's `durable_lsn` ran ahead. The manifest expects it; the day a case
-  stops showing it the run goes red. It is not coverage of D10.
-- `UNDECIDED(F3)` asserts only that the state was reached and that the dump
-  still holds every acknowledged record. What `open` returned is in the detail.
-- A contract failure that is not F2 (for example `durable_lsn` below the
-  ledger's last acknowledgement) prints `FAIL`, a fifth word the kickoff does
-  not list. No manifest entry can match it, so it fails the run. None occurred.
+- Cases expected to PASS assert all of the list above. In `op-prefix` and
+  `seq-prefix` the state has no stale record after the torn one, so the
+  no-resurrection passes run with nothing to resurrect; their verdict lines
+  say `d10=not-exercised`. `op-hole-beyond-scan-bound` and `seq-first-and-last`
+  do have stale valid records before recovery (`d10=exercised`).
+- `VIOLATION(F2)` means one of three things and nothing else: a recovery that
+  reported a clean tail left non-zero bytes beyond the write offset; after
+  `commit` returned `Ok(n)` the reader surfaced a record above `n` whose bytes
+  are the old timeline's record for that LSN; a reopen reported a
+  `durable_lsn` above the last commit. The line gives the first LSN at which a
+  reader or a reopen ran ahead. The manifest expects it; the day a case stops
+  showing it the run goes red. It is not coverage of D10.
+- `UNDECIDED(F3:<class>)` asserts that the state was reached and that the dump
+  still holds every acknowledged record, and carries the class of what `open`
+  returned (`TornMidLog` today) in the compared verdict. That class is an
+  observation, not an endorsement: it is there so that a change of behaviour
+  fails the run. If `open` succeeds in that state, the full list applies before
+  anything is reported.
+- Any other contract failure prints `FAIL`, a fifth word the kickoff does not
+  list: a `durable_lsn` below the ledger's last acknowledgement, a reader
+  error, a record that is neither timeline's, a torn tail reported truncated
+  but not zeroed to EOF. No manifest entry can match it, so it fails the run.
+  None occurred.
 
 ## Fabricated-state tests (no FUSE, per PR)
 
@@ -384,11 +408,47 @@ ext4 and XFS is what would settle reachability there. It was not available.
 | Test | State | Result |
 |---|---|---|
 | `torn_tail_prefix_persisted_holds_m4` | prefix `[3136, 8192)` persisted | passes |
-| `hole_longer_than_scan_bound_is_truncated_and_holds_m4` | `[4096, 8192)` lost, `max_record_size` 1024 | passes |
-| `known_failing_f2_first_block_lost_resurrects_stale_records` | `[3136, 4096)` lost | `should_panic(expected = "AUDIT-F2:")`; panics with `AUDIT-F2: a stale record was resurrected (D10/D6) at new LSN 4: commit returned Ok(4); the live reader went on to record 5, never committed in this timeline; a reopen reports durable_lsn 13` |
-| `known_failing_f2b_crash_inside_zeroing_resurrects_stale_records` | 256 KiB segment, `[4096, 16384)` lost, then the first 64 KiB chunk of `zero_to_eof(3136)` applied | the same tag, `at new LSN 67 … went on to record 68 … durable_lsn 83` |
-| `f3_middle_block_of_unacked_batch_lost_characterization` | `[4096, 8192)` lost, `max_record_size` 8192 | pins no verdict; prints `AUDIT-F3 observed: open returned Err(TornMidLog { segment: Lsn(1), offset: 3136 })` |
+| `hole_longer_than_scan_bound_is_truncated_and_holds_m4` | 256 KiB segment, 80-record batch, `[4096, 8192)` lost, `max_record_size` 1024; stale records 9–83 reach beyond the first 64 KiB chunk of the zeroing | passes |
+| `known_failing_f2_first_block_lost_resurrects_stale_records` | `[3136, 4096)` lost | `should_panic(expected = "AUDIT-F2:")`; panics with `AUDIT-F2: stale records survive recovery (D10/D6), at LSN 4: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset 3136 (first at 4096) \| reopen-per-commit pass: commit returned Ok(4); the live reader went on to record 5, which is the old timeline's record … a reopen reports durable_lsn 13 \| no-reopen pass: …` |
+| `known_failing_f2b_crash_inside_zeroing_resurrects_stale_records` | 256 KiB segment, `[4096, 16384)` lost, then the first 64 KiB chunk of `zero_to_eof(3136)` applied | the same tag, `at LSN 67 … (first at 68672) … went on to record 68 … durable_lsn 83` |
+| `f3_middle_block_of_unacked_batch_lost_characterization` | `[4096, 8192)` lost, `max_record_size` 8192 | prints `AUDIT-F3 observed: open returned Err(TornMidLog { segment: Lsn(1), offset: 3136 })` and pins that class as an observation; if `open` succeeds, all of `verify_m4` must hold first |
 
 The two `known_failing_f2_…` tests are green while the defect exists, red when
 it is fixed (no panic), and red on any other failure (no other assertion's
 message contains the tag).
+
+## Round-1 review: what the reviewers' mutations do now
+
+The designer's review of this work at `ad00611` found three holes in the
+tests. Each is closed, and each row below was run twice, on `ad00611` and on
+the changed tests, with the reviewers' own patches
+(`docs/mutation-rows/seed/pr68_independent_review.py` on the designer branch)
+applied to `src/` in a separate worktree.
+
+| Mutation of `src/` | `torn_fabricated` before | `torn_fabricated` after | LazyFS cases after |
+|---|---|---|---|
+| `f2_fix`: the audit's fix (zero a non-zero remainder to EOF on a clean end) | both pins fail, "did not panic" | the same: both pins fail, "did not panic" | five cases report PASS; five manifest mismatches |
+| `f2_fix_bounded_window`: a wrong fix that zeros only `[offset, offset + 8 + scan_bound)` | **both pins fail, "did not panic": the wrong fix read as "fixed"** | 5 passed: both pins keep panicking with the tag (`left non-zero bytes beyond the write offset 3136 (first at 11364) \| no-reopen pass: commit returned Ok(12); the live reader went on to record 13`; F2(b): `first at 68672`, `Ok(67)`, record 68) | 10 of 10 match: the five cases still report VIOLATION(F2), from the image assertion and the no-reopen pass |
+| `never_torn_mid_log`: mid-log damage is never fatal | **5 passed** | F3 test fails: `AUDIT-F3 observation changed: open's result in the F3 state is now Ok, it was TornMidLog` | `op-f3-middle-block-lost` reports `UNDECIDED(F3:Ok)`: one manifest mismatch |
+| `f2_fix` + `reader_err_past_end`: the reader returns an error at a clean end | **both pins pass** (the two controls fail; one of them with the `AUDIT-F2:` tag) | all four M4 tests fail without the tag: `reopen-per-commit pass: after commit 4: reader error: at record 5: Poisoned` | not run |
+| `f2_fix` + `reader_ghost_record`: the reader invents one record at the end | **both pins pass** (same as above) | all four fail without the tag: `after commit 4: record 5 is not what was appended under that LSN (D6)` | not run |
+| `zero_to_eof_first_chunk_only` | **5 passed** | the hole control fails: `recovery reported TruncatedAt { … offset: 3136 } but [3136, EOF) is not all zero: first non-zero byte at 68672 (D4/D10, §8.2.1)` | not run |
+
+What changed in the tests:
+
+1. `verify_m4` reads the segment after the recovering `open` and requires
+   `[write_offset, EOF)` to be all zero. After a clean-tail recovery a
+   non-zero byte is `VIOLATION(F2)`; after a recovery that reported
+   `TruncatedAt` it is `FAIL` (that is the torn-tail path not zeroing to EOF,
+   a different defect).
+2. The no-resurrection step runs twice from the same crashed state, with and
+   without a reopen after each commit.
+3. The F2 verdict (and the `AUDIT-F2:` tag) is given only for the three
+   signatures listed above. A reader error, a non-dense replay, or a record
+   that is neither timeline's is `FAIL`, and a `FAIL` in either pass wins over
+   an F2 finding.
+4. The F3 verdict carries the observed class and the fabricated F3 test pins
+   it; when `open` succeeds in the F3 state both run all of `verify_m4`, so a
+   build that opens the log and resurrects records 9–13 fails.
+5. The hole control needs more than one 64 KiB zeroing chunk; `analyze`
+   checks a frame's size before slicing its payload.

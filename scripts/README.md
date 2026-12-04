@@ -96,7 +96,7 @@ mismatch, on a missing line and on any `INCONCLUSIVE`.
 
 **A green run does not mean every case passed.** The manifest expects
 `VIOLATION(F2)` for the cases that reproduce audit finding F2 (stale records are
-resurrected; D10 / D6) and `UNDECIDED(F3)` for the one that reproduces F3 (`open`
+resurrected; D10 / D6) and `UNDECIDED(F3:TornMidLog)` for the one that reproduces F3 (`open`
 fails with `TornMidLog` after a power loss that lost nothing acknowledged). Those
 entries exist so the job turns red when the behaviour changes. See
 `docs/research/torn_write_reachability.md`.

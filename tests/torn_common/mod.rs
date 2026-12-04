@@ -14,10 +14,11 @@
 //!    **before** recovery runs.
 //! 2. The payload scheme: `payload(generation, lsn, len)`. Generation 0 is the
 //!    timeline before the crash, generation 1 the timeline after it.
-//! 3. [`verify_m4`], the five assertions of kickoff M4, returning an
-//!    [`Outcome`] instead of panicking so that each caller applies its own
-//!    treatment (a manifest verdict on LazyFS, a tagged `should_panic` in the
-//!    fabricated tests).
+//! 3. [`verify_m4`], the assertions of kickoff M4 (as amended by the round-1
+//!    review of PR #68: an all-zero-tail assertion from the image, and a second
+//!    pass that never reopens), returning an [`Outcome`] instead of panicking
+//!    so that each caller applies its own treatment (a manifest verdict on
+//!    LazyFS, a tagged `should_panic` in the fabricated tests).
 
 #![allow(dead_code)]
 
@@ -220,8 +221,13 @@ pub fn analyze(
         match slot(img, x, max_record_size) {
             Slot::Valid { lsn, framed } if lsn == expected => {
                 if let Some(len) = payload_len {
-                    let p = &img[x as usize + REC_HEADER..x as usize + REC_HEADER + len];
-                    if framed != self::framed(len) || p != payload(0, lsn, len).as_slice() {
+                    // `slot` checked that `framed` bytes fit in the image; only
+                    // when the frame has the expected size is the payload slice
+                    // known to be inside it.
+                    let start = x as usize + REC_HEADER;
+                    if framed != self::framed(len)
+                        || img[start..start + len] != payload(0, lsn, len)[..]
+                    {
                         return Err(format!(
                             "record {lsn} at offset {x} is CRC-valid but is not the generation-0 record"
                         ));
@@ -331,12 +337,16 @@ pub enum Outcome {
     /// The recovering `open` failed. D9 for every case except the F3
     /// characterization, where it is the observed result.
     OpenErr(String),
-    /// An M4 assertion other than "no resurrection" failed.
+    /// An M4 assertion failed and it is **not** the audit-F2 signature below.
     Fail(String),
-    /// M4 step 4 failed: the reader or `durable_lsn` ran ahead of what was
-    /// committed in the new timeline (D10 / D6). Audit finding F2.
+    /// Audit finding F2 (D10 / D6), and nothing else. One of:
+    /// - after a recovering `open` that reported a **clean** tail, the active
+    ///   segment still holds non-zero bytes beyond the write offset;
+    /// - after `commit` returned `Ok(n)`, the reader surfaced a record above
+    ///   `n` whose bytes are **the old timeline's record** for that LSN;
+    /// - a reopen reported a `durable_lsn` above the last commit.
     F2 { at_lsn: u64, detail: String },
-    /// All five assertions hold.
+    /// All assertions hold, in both passes.
     Pass { new_commits: u64 },
 }
 
@@ -347,53 +357,255 @@ pub struct Verified {
     pub outcome: Outcome,
 }
 
+/// Why a replay stopped short of "dense and byte-identical".
+#[derive(Debug)]
+enum ReplayErr {
+    /// The reader returned `Some(Err(_))`, or could not be created.
+    Reader(String),
+    /// A record came out under an LSN other than the next one.
+    NotDense { got: u64, expected: u64 },
+    /// Record `lsn` does not carry the bytes appended under that LSN.
+    /// `other_timeline`: it carries, byte for byte, the *other* generation's
+    /// payload for that LSN.
+    WrongBytes { lsn: u64, other_timeline: bool },
+}
+
+impl ReplayErr {
+    fn text(&self) -> String {
+        match self {
+            ReplayErr::Reader(e) => format!("reader error: {e}"),
+            ReplayErr::NotDense { got, expected } => {
+                format!("replay not dense: got {got}, expected {expected} (D2)")
+            }
+            ReplayErr::WrongBytes {
+                lsn,
+                other_timeline: true,
+            } => format!("record {lsn} is the other timeline's record (D6)"),
+            ReplayErr::WrongBytes { lsn, .. } => {
+                format!("record {lsn} is not what was appended under that LSN (D6)")
+            }
+        }
+    }
+}
+
 /// Replay from 0. `Ok(last)` if the stream is dense from 1 and every record is
 /// byte-identical to what was appended under its LSN: generation 0 up to
-/// `old_upto`, generation 1 above it. `Err((lsn, why))` names the first LSN at
-/// which that fails.
-fn replay(wal: &Wal, plan: &Plan, old_upto: u64) -> Result<u64, (u64, String)> {
+/// `old_upto`, generation 1 above it.
+fn replay(wal: &Wal, plan: &Plan, old_upto: u64) -> Result<u64, ReplayErr> {
     let mut r = wal
         .reader_from(Lsn(0))
-        .map_err(|e| (0, format!("reader_from(0): {e:?}")))?;
+        .map_err(|e| ReplayErr::Reader(format!("reader_from(0): {e:?}")))?;
     let mut expected = 1u64;
     while let Some(item) = r.next() {
         let (lsn, bytes) =
-            item.map_err(|e| (expected, format!("reader error at {expected}: {e:?}")))?;
+            item.map_err(|e| ReplayErr::Reader(format!("at record {expected}: {e:?}")))?;
         if lsn != Lsn(expected) {
-            return Err((
+            return Err(ReplayErr::NotDense {
+                got: lsn.0,
                 expected,
-                format!("replay not dense: got {lsn:?}, expected {expected} (D2)"),
-            ));
+            });
         }
         let generation = u8::from(expected > old_upto);
         if bytes != payload(generation, expected, plan.payload_len).as_slice() {
-            let other = payload(1 - generation, expected, plan.payload_len);
-            return Err((
-                expected,
-                format!(
-                    "record {expected} is not what was appended under that LSN{} (D6)",
-                    if bytes == other.as_slice() {
-                        " (it is the other timeline's record)"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
+            return Err(ReplayErr::WrongBytes {
+                lsn: expected,
+                other_timeline: bytes
+                    == payload(1 - generation, expected, plan.payload_len).as_slice(),
+            });
         }
         expected += 1;
     }
     Ok(expected - 1)
 }
 
-/// Kickoff M4, steps 1–5, on the directory as the crash left it.
+/// First non-zero byte of the segment based at 1 at or after `from`, if any.
+fn first_nonzero_from(dir: &Path, from: u64) -> Result<Option<u64>, String> {
+    let img = std::fs::read(dir.join("00000000000000000001.wal"))
+        .map_err(|e| format!("cannot read the segment image: {e}"))?;
+    Ok(img
+        .iter()
+        .enumerate()
+        .skip(from as usize)
+        .find(|&(_, &b)| b != 0)
+        .map(|(i, _)| i as u64))
+}
+
+enum Step4 {
+    /// Wrote up to this LSN with nothing running ahead.
+    Clean(u64),
+    F2 {
+        at_lsn: u64,
+        detail: String,
+    },
+    Fail(String),
+}
+
+/// Kickoff M4 step 4 (and step 5) on an open handle: commit generation-1 records **one at
+/// a time** until the write offset has passed the end of the torn batch. After
+/// each commit the live `reader_from(0)` must end at the LSN just committed.
+/// With `reopen_each`, the handle is then dropped and reopened and the reopen
+/// must report exactly that `durable_lsn`; without, the handle stays open to
+/// the end (so recovery never gets a second look at the tail) and there is one
+/// reopen after the last commit.
+fn step4(dir: &Path, plan: &Plan, mut wal: Wal, r0: u64, reopen_each: bool) -> Step4 {
+    let pass = if reopen_each {
+        "reopen-per-commit pass"
+    } else {
+        "no-reopen pass"
+    };
+    let end_of_torn_batch = plan.offset_after(plan.appended);
+    let reopen = |lsn: u64| -> Result<(Wal, u64), String> {
+        Wal::open(dir, plan.cfg)
+            .map(|(w, rep)| (w, rep.durable_lsn.0))
+            .map_err(|e| format!("{pass}: reopen after commit {lsn}: {e:?}"))
+    };
+    let mut lsn = r0;
+    while plan.offset_after(lsn) <= end_of_torn_batch {
+        lsn += 1;
+        match wal.append(&payload(1, lsn, plan.payload_len)) {
+            Ok(l) if l == Lsn(lsn) => {}
+            other => return Step4::Fail(format!("{pass}: append of new record {lsn}: {other:?}")),
+        }
+        match wal.commit() {
+            Ok(w) if w == Lsn(lsn) => {}
+            other => return Step4::Fail(format!("{pass}: commit of new record {lsn}: {other:?}")),
+        }
+        match replay(&wal, plan, r0) {
+            Ok(last) if last == lsn => {}
+            Ok(last) => {
+                return Step4::Fail(format!(
+                    "{pass}: after commit {lsn} the live reader ends at {last}"
+                ));
+            }
+            // Resurrection, and only this: the reader went past the LSN just
+            // committed and what it surfaced there is the OLD timeline's record
+            // for that LSN, byte for byte.
+            Err(ReplayErr::WrongBytes {
+                lsn: bad,
+                other_timeline: true,
+            }) if bad > lsn => {
+                drop(wal);
+                let reopened = match reopen(lsn) {
+                    Ok((_, d)) => d.to_string(),
+                    Err(e) => format!("Err({e})"),
+                };
+                return Step4::F2 {
+                    at_lsn: lsn,
+                    detail: format!(
+                        "{pass}: commit returned Ok({lsn}); the live reader went on to record {bad}, which is the old timeline's record, never committed in this one; a reopen reports durable_lsn {reopened}"
+                    ),
+                };
+            }
+            // Anything else the reader does wrong is some other defect.
+            Err(e) => return Step4::Fail(format!("{pass}: after commit {lsn}: {}", e.text())),
+        }
+        if reopen_each {
+            drop(wal);
+            let (w, d) = match reopen(lsn) {
+                Ok(v) => v,
+                Err(e) => return Step4::Fail(e),
+            };
+            wal = w;
+            if d < lsn {
+                return Step4::Fail(format!(
+                    "{pass}: reopen after commit {lsn} reports durable_lsn {d} (D1)"
+                ));
+            }
+            if d > lsn {
+                return Step4::F2 {
+                    at_lsn: lsn,
+                    detail: format!(
+                        "{pass}: commit returned Ok({lsn}); a reopen reports durable_lsn {d}"
+                    ),
+                };
+            }
+        }
+    }
+    let last = lsn;
+
+    // The reopen(s) after the last commit, and step 5: a second reopen reports
+    // the same state (D7).
+    drop(wal);
+    for round in 1..=2 {
+        let (w, rep) = match Wal::open(dir, plan.cfg) {
+            Ok(v) => v,
+            Err(e) => return Step4::Fail(format!("{pass}: final reopen {round}: {e:?}")),
+        };
+        let d = rep.durable_lsn.0;
+        if d > last {
+            return Step4::F2 {
+                at_lsn: last,
+                detail: format!(
+                    "{pass}: the last commit returned Ok({last}); a reopen reports durable_lsn {d}"
+                ),
+            };
+        }
+        if d < last || rep.tail_state != TailState::Clean {
+            return Step4::Fail(format!(
+                "{pass}: final reopen {round} reports durable_lsn {d} tail {:?}, expected {last} Clean (D1/D7)",
+                rep.tail_state
+            ));
+        }
+        match replay(&w, plan, r0) {
+            Ok(l) if l == last => {}
+            Ok(l) => {
+                return Step4::Fail(format!(
+                    "{pass}: final reopen {round}: replay ends at {l}, expected {last} (D7)"
+                ));
+            }
+            Err(e) => {
+                return Step4::Fail(format!("{pass}: final reopen {round}: {}", e.text()));
+            }
+        }
+    }
+    Step4::Clean(last)
+}
+
+/// Kickoff M4 on the directory as the crash left it, as amended by the
+/// round-1 review of PR #68.
 ///
-/// Step 4 commits generation-1 records **one at a time** until the write
-/// offset has passed `plan.offset_after(plan.appended)`, the end of the torn
-/// batch, checking after each that the live reader ends at the LSN just
-/// committed and that a reopen reports exactly that `durable_lsn`.
-pub fn verify_m4(dir: &Path, plan: &Plan) -> Verified {
+/// 1. `open` succeeds (D9).
+/// 2. `acked <= durable_lsn <= appended` (D1, D3).
+/// 3. Replay is dense, byte-identical and ends at `durable_lsn` (D2, D6).
+/// 4. **From the image: `[write_offset, EOF)` is all zero after the
+///    recovering `open`** (D4 / D10: nothing stale is left behind). Checked
+///    once, before any further `open` can touch the tail. (Added by the review.)
+/// 5. No resurrection (D10; the kickoff's step 4), in **two passes** from the
+///    same crashed state: one reopens after every commit, one keeps the handle
+///    open and reopens once at the end. The second pass exists because every
+///    reopen re-runs recovery: a recovery that cleans only a window ahead of
+///    the write offset would be given a fresh window before each commit and
+///    would never be seen to fail.
+/// 6. A second reopen reports the same state (D7; the kickoff's step 5), in
+///    each pass.
+///
+/// `scratch` must not exist or be empty; it receives a copy of the crashed
+/// log for the second pass, taken **before** the first `open`.
+pub fn verify_m4(dir: &Path, scratch: &Path, plan: &Plan) -> Verified {
+    let setup_fail = |m: String| Verified {
+        recovered: None,
+        outcome: Outcome::Fail(m),
+    };
+    // The second pass's copy of the crashed state (segment files only: `LOCK`
+    // is recreated by `open`).
+    if let Err(e) = std::fs::create_dir_all(scratch) {
+        return setup_fail(format!("cannot create {}: {e}", scratch.display()));
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => return setup_fail(format!("cannot list {}: {e}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".wal") {
+            if let Err(e) = std::fs::copy(entry.path(), scratch.join(&name)) {
+                return setup_fail(format!("cannot copy {name:?} for the second pass: {e}"));
+            }
+        }
+    }
+
     // 1. open succeeds (D9).
-    let (mut wal, report) = match Wal::open(dir, plan.cfg) {
+    let (wal, report) = match Wal::open(dir, plan.cfg) {
         Ok(v) => v,
         Err(e) => {
             return Verified {
@@ -423,7 +635,7 @@ pub fn verify_m4(dir: &Path, plan: &Plan) -> Verified {
         ));
     }
 
-    // 3. Replay is dense, in order, byte-identical, and ends at durable_lsn (D2, D6).
+    // 3. Replay is dense, in order, byte-identical, and ends at durable_lsn.
     match replay(&wal, plan, r0) {
         Ok(last) if last == r0 => {}
         Ok(last) => {
@@ -431,104 +643,86 @@ pub fn verify_m4(dir: &Path, plan: &Plan) -> Verified {
                 "after recovery the reader ends at {last} but durable_lsn is {r0}"
             ));
         }
-        Err((_, m)) => return fail(format!("after recovery: {m}")),
+        Err(e) => return fail(format!("after recovery: {}", e.text())),
     }
 
-    // 4. No resurrection (D10): new records one at a time.
-    let end_of_torn_batch = plan.offset_after(plan.appended);
-    let mut lsn = r0;
-    while plan.offset_after(lsn) <= end_of_torn_batch {
-        lsn += 1;
-        match wal.append(&payload(1, lsn, plan.payload_len)) {
-            Ok(l) if l == Lsn(lsn) => {}
-            other => return fail(format!("append of new record {lsn}: {other:?}")),
-        }
-        match wal.commit() {
-            Ok(w) if w == Lsn(lsn) => {}
-            other => return fail(format!("commit of new record {lsn}: {other:?}")),
-        }
-        // Live reader must end at the LSN just committed.
-        let live = match replay(&wal, plan, r0) {
-            Ok(last) => last,
-            // The reader yielded a record above the LSN just committed (an old
-            // timeline's record sits there, so the payload comparison stops
-            // it): that is the resurrection.
-            Err((bad, _)) if bad > lsn => {
-                drop(wal);
-                let reopened = Wal::open(dir, plan.cfg)
-                    .map(|(_, r)| format!("{}", r.durable_lsn.0))
-                    .unwrap_or_else(|e| format!("Err({e:?})"));
-                return Verified {
-                    recovered,
-                    outcome: Outcome::F2 {
-                        at_lsn: lsn,
-                        detail: format!(
-                            "commit returned Ok({lsn}); the live reader went on to record {bad}, never committed in this timeline; a reopen reports durable_lsn {reopened}"
-                        ),
-                    },
-                };
-            }
-            // A failure at or below the committed LSN is some other bug.
-            Err((_, m)) => return fail(format!("after commit {lsn}: {m}")),
-        };
-        if live < lsn {
-            return fail(format!(
-                "after commit {lsn} the live reader ends at {live} (D1)"
-            ));
-        }
-        let live_note = (live > lsn).then(|| format!("the live reader ends at {live}"));
+    // 4. Nothing is left beyond the write offset.
+    let write_offset = plan.offset_after(r0);
+    let residue = match first_nonzero_from(dir, write_offset) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    if let (Some(at), TailState::TruncatedAt { .. }) = (residue, report.tail_state) {
+        // Not the F2 path: recovery saw the torn tail and did not zero to EOF.
+        return fail(format!(
+            "recovery reported {:?} but [{write_offset}, EOF) is not all zero: first non-zero byte at {at} (D4/D10, §8.2.1)",
+            report.tail_state
+        ));
+    }
+    let residue_note = residue.map(|at| {
+        format!(
+            "the recovering open reported durable_lsn {r0} with a Clean tail and left non-zero bytes beyond the write offset {write_offset} (first at {at})"
+        )
+    });
 
-        // Reopen: durable_lsn must equal the LSN just committed.
-        drop(wal);
-        let (w, rep) = match Wal::open(dir, plan.cfg) {
-            Ok(v) => v,
-            Err(e) => return fail(format!("reopen after commit {lsn}: {e:?}")),
-        };
-        wal = w;
-        let d = rep.durable_lsn.0;
-        if d < lsn {
-            return fail(format!(
-                "reopen after commit {lsn} reports durable_lsn {d} (D1)"
-            ));
+    // 5 + 6, pass A: reopen after every commit.
+    let pass_a = step4(dir, plan, wal, r0, true);
+
+    // 5 + 6, pass B: the same crashed state, no reopen until the end.
+    let pass_b = match Wal::open(scratch, plan.cfg) {
+        Err(e) => Step4::Fail(format!("no-reopen pass: open of the copy failed: {e:?}")),
+        Ok((w, rep)) if (rep.durable_lsn.0, rep.tail_state) != (r0, report.tail_state) => {
+            drop(w);
+            Step4::Fail(format!(
+                "no-reopen pass: the copy recovered to durable_lsn {} tail {:?}, the original to {r0} {:?} (D7)",
+                rep.durable_lsn.0, rep.tail_state, report.tail_state
+            ))
         }
-        if d > lsn || live_note.is_some() {
-            return Verified {
-                recovered,
-                outcome: Outcome::F2 {
-                    at_lsn: lsn,
-                    detail: format!(
-                        "commit returned Ok({lsn}); {}a reopen reports durable_lsn {d}",
-                        live_note.map(|n| format!("{n}; ")).unwrap_or_default()
-                    ),
-                },
-            };
+        Ok((w, _)) => step4(scratch, plan, w, r0, false),
+    };
+
+    // A failure that is not F2 wins: it must never hide behind the F2 tag.
+    let mut f2: Vec<(u64, String)> = Vec::new();
+    let mut last = r0;
+    for pass in [pass_a, pass_b] {
+        match pass {
+            Step4::Fail(m) => return fail(m),
+            Step4::F2 { at_lsn, detail } => f2.push((at_lsn, detail)),
+            Step4::Clean(l) => last = l,
         }
     }
-    let last = lsn;
-
-    // 5. A second reopen reports the same state (D7).
-    drop(wal);
-    for round in 1..=2 {
-        let (w, rep) = match Wal::open(dir, plan.cfg) {
-            Ok(v) => v,
-            Err(e) => return fail(format!("reopen {round} (D7): {e:?}")),
-        };
-        if rep.durable_lsn != Lsn(last) || rep.tail_state != TailState::Clean {
-            return fail(format!(
-                "reopen {round} reports durable_lsn {} tail {:?}, expected {last} Clean (D7)",
-                rep.durable_lsn.0, rep.tail_state
-            ));
-        }
-        match replay(&w, plan, r0) {
-            Ok(l) if l == last => {}
-            other => return fail(format!("reopen {round} replay: {other:?} (D7)")),
-        }
+    if let Some(note) = residue_note {
+        f2.insert(0, (r0, note));
     }
-
+    if f2.is_empty() {
+        return Verified {
+            recovered,
+            outcome: Outcome::Pass {
+                new_commits: last - r0,
+            },
+        };
+    }
+    // Report the first LSN at which a reader or a reopen ran ahead, if any did.
+    let at_lsn = f2
+        .iter()
+        .map(|f| f.0)
+        .filter(|&l| l > r0)
+        .min()
+        .unwrap_or(r0);
     Verified {
         recovered,
-        outcome: Outcome::Pass {
-            new_commits: last - r0,
+        outcome: Outcome::F2 {
+            at_lsn,
+            detail: f2.into_iter().map(|f| f.1).collect::<Vec<_>>().join(" | "),
         },
     }
+}
+
+/// The variant name of a `WalError` rendered with `{:?}` (`TornMidLog { .. }`
+/// ⇒ `TornMidLog`): the observed class of an `open` failure.
+pub fn error_class(debug: &str) -> &str {
+    debug
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("")
 }

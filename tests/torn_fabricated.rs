@@ -22,6 +22,18 @@
 //! - they go **red on any other failure** (every other assertion panics with a
 //!   message that does not contain the tag).
 //!
+//! The tag is given to three things only (`torn_common::Outcome::F2`): stale
+//! bytes left beyond the write offset by a recovery that reported a clean tail;
+//! a reader that, after `commit` returned `Ok(n)`, surfaces the **old
+//! timeline's** record above `n`; a reopen whose `durable_lsn` exceeds the last
+//! commit. A reader error, an invented record, or a torn tail that was reported
+//! truncated but not zeroed to EOF is a different defect and fails without the
+//! tag. The assertions run in two passes from the same crashed state, one that
+//! reopens after every commit and one that never reopens, because each reopen
+//! gives recovery another look at the tail: a "fix" that cleans only a window
+//! ahead of the write offset passes the first and fails the second (and the
+//! image assertion).
+//!
 //! A green `known_failing_f2_…` test is therefore **not** coverage of D10. It is
 //! a pinned reproduction of a violation.
 
@@ -32,8 +44,8 @@ use std::path::Path;
 
 use open_wal::{Lsn, Wal, WalConfig};
 use torn_common::{
-    AtX, Dump, Outcome, Plan, SEG_HEADER, State, Verified, analyze, encode_run, framed, payload,
-    scan_bound, verify_m4,
+    AtX, Dump, Outcome, Plan, SEG_HEADER, State, Verified, analyze, encode_run, error_class,
+    framed, payload, scan_bound, verify_m4,
 };
 
 const PAYLOAD: usize = 1000;
@@ -41,6 +53,18 @@ const FRAMED: u64 = 1024;
 const COMMITTED: u64 = 3;
 /// Write offset after the three committed records.
 const X: u64 = SEG_HEADER + COMMITTED * FRAMED; // 3136
+
+/// The WAL directory inside a test's temp dir (its sibling `copy` is the
+/// scratch directory of `verify_m4`'s second pass).
+fn wal_dir(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    let dir = tmp.path().join("wal");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn verify(tmp: &tempfile::TempDir, plan: &Plan) -> Verified {
+    verify_m4(&tmp.path().join("wal"), &tmp.path().join("copy"), plan)
+}
 
 fn seg_path(dir: &Path) -> std::path::PathBuf {
     dir.join("00000000000000000001.wal")
@@ -103,9 +127,9 @@ fn dump(dir: &Path, cfg: WalConfig) -> Dump {
 fn enforce(v: Verified) -> u64 {
     match v.outcome {
         Outcome::Pass { new_commits } => new_commits,
-        Outcome::F2 { at_lsn, detail } => panic!(
-            "AUDIT-F2: a stale record was resurrected (D10/D6) at new LSN {at_lsn}: {detail}"
-        ),
+        Outcome::F2 { at_lsn, detail } => {
+            panic!("AUDIT-F2: stale records survive recovery (D10/D6), at LSN {at_lsn}: {detail}")
+        }
         Outcome::Fail(m) => panic!("M4 assertion failed: {m}"),
         Outcome::OpenErr(e) => panic!("M4 step 1 failed (D9): open returned {e}"),
     }
@@ -121,45 +145,58 @@ fn cfg(segment_size: u64, max_record_size: u32) -> WalConfig {
 /// Control: a **prefix** of the batch persisted (`[3136, 8192)`), the rest did
 /// not. Records 4–7 are whole, record 8 is cut at the block boundary. Recovery
 /// may keep 4–7 (never acknowledged, never promised lost) and must truncate at
-/// record 8. All five M4 assertions hold.
+/// record 8. Every M4 assertion holds (there is no stale record after the torn
+/// one, so step 4 has nothing to resurrect here).
 #[test]
 fn torn_tail_prefix_persisted_holds_m4() {
     let d = tempfile::tempdir().unwrap();
+    let dir = wal_dir(&d);
     let cfg = cfg(64 * 1024, 8192);
-    let plan = written_log(d.path(), cfg, 10);
-    lose(d.path(), 8192, X + 10 * FRAMED);
+    let plan = written_log(&dir, cfg, 10);
+    lose(&dir, 8192, X + 10 * FRAMED);
 
-    let s = dump(d.path(), cfg);
+    let s = dump(&dir, cfg);
     assert_eq!(s.state, State::TornTail, "{}", s.describe());
     assert_eq!((s.run_last, s.x), (7, SEG_HEADER + 7 * FRAMED));
 
-    let v = verify_m4(d.path(), &plan);
+    let v = verify(&d, &plan);
     assert_eq!(v.recovered.map(|r| r.0), Some(7));
     enforce(v);
 }
 
-/// Control: the block `[4096, 8192)` is lost and the next intact record lies
-/// **beyond** the scan bound (`max_record_size = 1024` ⇒ bound 1052). Recovery
-/// truncates at record 4 and zeros to EOF, so the stale records 9–13 are gone
-/// and nothing is resurrected. This is the D10 mechanism working (§8.2.1).
+/// Control: the block `[4096, 8192)` of an 80-record batch is lost and the next
+/// intact record lies **beyond** the scan bound (`max_record_size = 1024` ⇒
+/// bound 1052). Recovery truncates at record 4 and zeros to EOF, so the stale
+/// records 9–83 are gone and nothing is resurrected. This is the D10 mechanism
+/// working (§8.2.1).
+///
+/// The segment is 256 KiB and the stale records reach offset 85056, so
+/// `zero_to_eof(3136)` has to write **more than one** of its 64 KiB chunks for
+/// this test to pass: records 68–83 lie beyond the first chunk.
 #[test]
 fn hole_longer_than_scan_bound_is_truncated_and_holds_m4() {
     let d = tempfile::tempdir().unwrap();
-    let cfg = cfg(64 * 1024, 1024);
-    let plan = written_log(d.path(), cfg, 10);
-    lose(d.path(), 4096, 8192);
+    let dir = wal_dir(&d);
+    let cfg = cfg(256 * 1024, 1024);
+    let plan = written_log(&dir, cfg, 80);
+    lose(&dir, 4096, 8192);
 
-    let s = dump(d.path(), cfg);
+    let s = dump(&dir, cfg);
     assert_eq!(s.state, State::LongHole, "{}", s.describe());
     let stale = s.stale.unwrap();
-    assert_eq!((s.x, stale.offset, stale.lsn), (X, 8256, 9));
+    assert_eq!(
+        (s.x, stale.offset, stale.lsn, stale.chain),
+        (X, 8256, 9, 75)
+    );
     assert!(stale.distance > scan_bound(cfg.max_record_size));
+    // Stale records beyond the first 64 KiB chunk of the zeroing.
+    assert!(stale.offset + stale.chain * FRAMED > s.x + 64 * 1024 + FRAMED);
 
-    let v = verify_m4(d.path(), &plan);
+    let v = verify(&d, &plan);
     assert_eq!(v.recovered.map(|r| r.0), Some(3));
-    assert!(enforce(v) >= 10, "step 4 must write past the old batch");
+    assert!(enforce(v) >= 80, "step 4 must write past the old batch");
     // The new timeline's records are on disk now, and nothing follows them.
-    let after = analyze(&image(d.path()), cfg.max_record_size, None).unwrap();
+    let after = analyze(&image(&dir), cfg.max_record_size, None).unwrap();
     assert_eq!(after.state, State::CleanNoStale, "{}", after.describe());
 }
 
@@ -171,25 +208,27 @@ fn hole_longer_than_scan_bound_is_truncated_and_holds_m4() {
 /// records 5–13 in place. The first new record committed at 3136 is followed
 /// on disk by the old record 5, and the log bridges to the old timeline.
 ///
-/// The assertion is the contract's: after `commit` returns `Ok(n)` the reader
-/// ends at `n` and a reopen reports `durable_lsn == n`. See the module docs for
-/// what `should_panic` means here.
+/// The assertions are the contract's: recovery leaves nothing beyond the
+/// write offset; after `commit` returns `Ok(n)` the reader ends at `n`; a
+/// reopen reports `durable_lsn == n`. See the module docs for what
+/// `should_panic` means here.
 #[test]
 #[should_panic(expected = "AUDIT-F2:")]
 fn known_failing_f2_first_block_lost_resurrects_stale_records() {
     let d = tempfile::tempdir().unwrap();
+    let dir = wal_dir(&d);
     let cfg = cfg(64 * 1024, 8192);
-    let plan = written_log(d.path(), cfg, 10);
-    lose(d.path(), X, 4096);
+    let plan = written_log(&dir, cfg, 10);
+    lose(&dir, X, 4096);
 
     // The intended state, from the bytes, before recovery runs.
-    let s = dump(d.path(), cfg);
+    let s = dump(&dir, cfg);
     assert_eq!(s.state, State::F2, "{}", s.describe());
     assert_eq!((s.run_last, s.x, s.at_x), (3, X, AtX::ZeroHeader));
     let stale = s.stale.unwrap();
     assert_eq!((stale.offset, stale.lsn, stale.chain), (X + FRAMED, 5, 9));
 
-    enforce(verify_m4(d.path(), &plan));
+    enforce(verify(&d, &plan));
 }
 
 /// **Audit F2(b) (D10, D6). Known failing: green while the defect exists.**
@@ -206,20 +245,21 @@ fn known_failing_f2_first_block_lost_resurrects_stale_records() {
 #[should_panic(expected = "AUDIT-F2:")]
 fn known_failing_f2b_crash_inside_zeroing_resurrects_stale_records() {
     let d = tempfile::tempdir().unwrap();
+    let dir = wal_dir(&d);
     let cfg = cfg(256 * 1024, 8192);
-    let plan = written_log(d.path(), cfg, 80);
-    lose(d.path(), 4096, 16384);
+    let plan = written_log(&dir, cfg, 80);
+    lose(&dir, 4096, 16384);
 
     // Before the zeroing: a state in which recovery truncates (correctly).
-    let s = dump(d.path(), cfg);
+    let s = dump(&dir, cfg);
     assert_eq!(s.state, State::LongHole, "{}", s.describe());
     assert_eq!(s.x, X);
     assert!(s.stale.unwrap().distance > scan_bound(cfg.max_record_size));
     assert!(cfg.segment_size - X > 2 * 64 * 1024);
 
     // The first 64 KiB chunk of `zero_to_eof(3136)` was applied; then the crash.
-    lose(d.path(), X, X + 64 * 1024);
-    let s = dump(d.path(), cfg);
+    lose(&dir, X, X + 64 * 1024);
+    let s = dump(&dir, cfg);
     assert_eq!(s.state, State::F2, "{}", s.describe());
     assert_eq!((s.run_last, s.x, s.at_x), (3, X, AtX::ZeroHeader));
     let stale = s.stale.unwrap();
@@ -228,10 +268,16 @@ fn known_failing_f2b_crash_inside_zeroing_resurrects_stale_records() {
         (X + 64 * 1024, 68, 16)
     );
 
-    enforce(verify_m4(d.path(), &plan));
+    enforce(verify(&d, &plan));
 }
 
-/// **Audit F3 (D9 against D5). Characterization only: no verdict is pinned.**
+/// What `open` does today in the F3 state. **An observation, not an
+/// endorsement:** it is pinned so that a change of behaviour turns this test
+/// red and forces the decision to be written down, not because `TornMidLog`
+/// is the right answer.
+const F3_OBSERVED_CLASS: &str = "TornMidLog";
+
+/// **Audit F3 (D9 against D5). Characterization: what is right is undecided.**
 ///
 /// The middle block `[4096, 8192)` of a never-acknowledged batch is lost.
 /// Record 4 is torn and record 9 (at 8256) is intact and inside the scan bound.
@@ -241,46 +287,49 @@ fn known_failing_f2b_crash_inside_zeroing_resurrects_stale_records() {
 /// cannot tell the two cases apart, and which invariant gives is an owner
 /// decision.
 ///
-/// This test asserts only: the state was reached, nothing acknowledged was
-/// lost on disk, `open` does not panic, and no record is surfaced that was not
-/// appended. It prints what `open` did.
+/// The test asserts: the state was reached; nothing acknowledged was lost on
+/// disk; `open` does not panic; if `open` succeeds, every M4 assertion holds
+/// (in particular records 9–13 are not resurrected); and the class of `open`'s
+/// result is the one observed when this was written (`F3_OBSERVED_CLASS`).
+/// When the last assertion fails, the behaviour changed: decide F3, then
+/// update the constant and `scripts/lazyfs-torn.manifest` together.
 #[test]
 fn f3_middle_block_of_unacked_batch_lost_characterization() {
     let d = tempfile::tempdir().unwrap();
+    let dir = wal_dir(&d);
     let cfg = cfg(64 * 1024, 8192);
-    let plan = written_log(d.path(), cfg, 10);
-    lose(d.path(), 4096, 8192);
+    let plan = written_log(&dir, cfg, 10);
+    lose(&dir, 4096, 8192);
 
     // `analyze` also checks records 1..=3 carry their appended payloads.
-    let s = dump(d.path(), cfg);
+    let s = dump(&dir, cfg);
     assert_eq!(s.state, State::F3, "{}", s.describe());
     assert_eq!((s.run_last, s.x, s.at_x), (3, X, AtX::Torn));
     let stale = s.stale.unwrap();
-    assert_eq!((stale.offset, stale.lsn), (8256, 9));
+    assert_eq!((stale.offset, stale.lsn, stale.chain), (8256, 9, 5));
     assert!(stale.within_scan_bound);
     assert!(s.run_last >= plan.acked);
 
-    match Wal::open(d.path(), cfg) {
-        Err(e) => println!("AUDIT-F3 observed: open returned Err({e:?})"),
-        Ok((wal, report)) => {
-            println!(
-                "AUDIT-F3 observed: open returned Ok(durable_lsn = {}, tail = {:?})",
-                report.durable_lsn.0, report.tail_state
-            );
-            let mut r = wal.reader_from(Lsn(0)).unwrap();
-            let mut expected = 1u64;
-            while let Some(item) = r.next() {
-                let (lsn, bytes) = item.unwrap();
-                assert_eq!(lsn, Lsn(expected), "replay must be dense");
-                assert!(lsn.0 <= plan.appended, "record {lsn:?} was never appended");
-                assert_eq!(
-                    bytes,
-                    payload(0, expected, PAYLOAD).as_slice(),
-                    "record {expected} is not what was appended"
-                );
-                expected += 1;
-            }
-            assert!(expected > plan.acked, "an acknowledged record is missing");
+    let v = verify(&d, &plan);
+    let observed = match &v.outcome {
+        Outcome::OpenErr(e) => {
+            println!("AUDIT-F3 observed: open returned Err({e})");
+            error_class(e).to_string()
         }
-    }
+        _ => {
+            let (durable, tail) = v.recovered.expect("open succeeded");
+            println!(
+                "AUDIT-F3 observed: open returned Ok(durable_lsn = {durable}, tail = {tail:?})"
+            );
+            // `open` succeeded: then the contract applies in full. A build
+            // that opens this log and resurrects records 9–13, or loses an
+            // acknowledged record, fails here, before the observation pin.
+            enforce(v);
+            "Ok".to_string()
+        }
+    };
+    assert_eq!(
+        observed, F3_OBSERVED_CLASS,
+        "AUDIT-F3 observation changed: open's result in the F3 state is now `{observed}`, it was `{F3_OBSERVED_CLASS}`. This pin is an observation, not an endorsement: record the F3 decision, then update the pin and scripts/lazyfs-torn.manifest"
+    );
 }

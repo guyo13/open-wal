@@ -128,7 +128,7 @@ jobs:
       # mount it themselves (after the clear-cache gate's mount is gone). The
       # step FAILS on any verdict that differs from scripts/lazyfs-torn.manifest
       # and on any INCONCLUSIVE. A green step does NOT mean every case passed:
-      # the manifest expects VIOLATION(F2) / UNDECIDED(F3) for the cases that
+      # the manifest expects VIOLATION(F2) / UNDECIDED(F3:<class>) for the cases that
       # pin audit findings F2 and F3 (docs/research/torn_write_reachability.md).
       - name: Run the torn-write cases
         id: torn

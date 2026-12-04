@@ -14,7 +14,8 @@
 //!     cargo test --test lazyfs_torn
 //! ```
 //! prints exactly one line on stdout,
-//! `TORN-VERDICT <case> PASS|VIOLATION(F2)|UNDECIDED(F3)|INCONCLUSIVE <detail>`
+//! `TORN-VERDICT <case> PASS|VIOLATION(F2)|UNDECIDED(F3:<class>)|INCONCLUSIVE <detail>`
+//! (`<class>` is what `open` did in the F3 state: `TornMidLog` today)
 //! (and `FAIL <detail>` for a contract failure that is not F2 — a word no
 //! manifest entry can match), and writes `<TORN_WORK>/report/<case>.md`.
 //!
@@ -61,7 +62,8 @@ use std::time::{Duration, Instant};
 
 use open_wal::{Lsn, Wal, WalConfig};
 use torn_common::{
-    Dump, Outcome, Plan, SEG_HEADER, State, analyze, encode_run, framed, payload, verify_m4,
+    Dump, Outcome, Plan, SEG_HEADER, State, analyze, encode_run, error_class, framed, payload,
+    verify_m4,
 };
 
 const SEGMENT_NAME: &str = "00000000000000000001.wal";
@@ -1088,19 +1090,21 @@ struct Report {
 enum Verdict {
     Pass,
     ViolationF2,
-    UndecidedF3,
+    /// Audit F3, with the observed class of `open`'s result (`TornMidLog`,
+    /// `Ok`, …): part of the verdict the manifest is compared with.
+    UndecidedF3(String),
     Inconclusive,
     Fail,
 }
 
 impl Verdict {
-    fn word(&self) -> &'static str {
+    fn word(&self) -> String {
         match self {
-            Verdict::Pass => "PASS",
-            Verdict::ViolationF2 => "VIOLATION(F2)",
-            Verdict::UndecidedF3 => "UNDECIDED(F3)",
-            Verdict::Inconclusive => "INCONCLUSIVE",
-            Verdict::Fail => "FAIL",
+            Verdict::Pass => "PASS".into(),
+            Verdict::ViolationF2 => "VIOLATION(F2)".into(),
+            Verdict::UndecidedF3(class) => format!("UNDECIDED(F3:{class})"),
+            Verdict::Inconclusive => "INCONCLUSIVE".into(),
+            Verdict::Fail => "FAIL".into(),
         }
     }
 }
@@ -1282,42 +1286,52 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
         acked,
         appended,
     };
-    let (verdict, tail) = if case.kind == Kind::F3 {
-        // Characterization only: report what `open` does, pin nothing.
-        let observed = match Wal::open(&dir, g.cfg()) {
-            Err(e) => format!("open=Err({e:?})"),
-            Ok((_, r)) => format!(
-                "open=Ok(durable={},tail={:?})",
-                r.durable_lsn.0, r.tail_state
-            ),
-        };
-        (
-            Verdict::UndecidedF3,
-            format!(
-                "{observed} nothing-acknowledged-lost-on-disk=yes(dump run 1..={})",
-                dump.run_last
-            ),
-        )
+    // Both passes of `verify_m4` run on the fault-free remount; the second
+    // works on a copy of the crashed log taken before the first `open`.
+    let v = verify_m4(&dir, &env.mnt.join("wal-copy"), &plan);
+    let open = match (&v.recovered, &v.outcome) {
+        (Some((d, t)), _) => format!("open=Ok(durable={d},tail={t:?})"),
+        (None, Outcome::OpenErr(e)) => format!("open=Err({e})"),
+        (None, _) => "open=not-reached".to_string(),
+    };
+    // M4 step 4's precondition: a CRC-valid stale record beyond the write offset.
+    let d10 = if dump.stale.is_some() {
+        "d10=exercised(stale record present before recovery)"
     } else {
-        let v = verify_m4(&dir, &plan);
-        let open = match v.recovered {
-            Some((d, t)) => format!("open=Ok(durable={d},tail={t:?})"),
-            None => "open=Err".to_string(),
-        };
-        // M4 step 4's precondition: a CRC-valid stale record beyond the write offset.
-        let d10 = if dump.stale.is_some() {
-            "d10=exercised(stale record present before recovery)"
-        } else {
-            "d10=not-exercised(no stale record in this state)"
-        };
+        "d10=not-exercised(no stale record in this state)"
+    };
+    let (verdict, tail) = if case.kind == Kind::F3 {
+        // Characterization (audit F3): the compared verdict carries the class
+        // of what `open` did, as an observation. If `open` succeeded, the
+        // contract applies in full before anything is reported.
+        let acked_on_disk = format!(
+            "nothing-acknowledged-lost-on-disk=yes(dump run 1..={})",
+            dump.run_last
+        );
+        match v.outcome {
+            Outcome::OpenErr(e) => (
+                Verdict::UndecidedF3(error_class(&e).to_string()),
+                format!("{open} {acked_on_disk}"),
+            ),
+            Outcome::Pass { new_commits } => (
+                Verdict::UndecidedF3("Ok".into()),
+                format!("{open} {acked_on_disk} new-commits={new_commits} m4-holds"),
+            ),
+            Outcome::F2 { at_lsn, detail } => (
+                Verdict::Fail,
+                format!("{open} stale records survive in the F3 state, at-lsn={at_lsn}: {detail}"),
+            ),
+            Outcome::Fail(m) => (Verdict::Fail, format!("{open} {m}")),
+        }
+    } else {
         match v.outcome {
             Outcome::Pass { new_commits } => (
                 Verdict::Pass,
-                format!("{open} {d10} new-commits={new_commits} m4=1-5-hold"),
+                format!("{open} {d10} new-commits={new_commits} m4-holds(tail-zero,both-passes)"),
             ),
             Outcome::F2 { at_lsn, detail } => (
                 Verdict::ViolationF2,
-                format!("{open} ran-ahead-at-lsn={at_lsn}: {detail}"),
+                format!("{open} at-lsn={at_lsn}: {detail}"),
             ),
             Outcome::Fail(m) => (Verdict::Fail, format!("{open} {m}")),
             Outcome::OpenErr(e) => (Verdict::Fail, format!("open failed (D9): {e}")),
