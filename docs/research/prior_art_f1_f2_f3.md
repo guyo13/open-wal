@@ -2,8 +2,8 @@
 
 Date: 2026-12-04. Source: shallow clones of each project's default branch, read by three research
 agents; the designer spot-checked the citations marked ✔. Nothing in the other projects was
-executed. Reference pages were fetched later the same day (section "Reference pages" at the end); the
-body of the Rebello paper is still unreachable (`files.usenix.org`).
+executed. Reference pages, including the body of the Rebello paper, were fetched later the same
+day (section "Reference pages" at the end).
 
 Commits read: etcd `ba12fad`, RocksDB `3d85999`, PostgreSQL `f4849f2`, Pebble `e09f2be`,
 TigerBeetle `625e533`, SQLite `2cb96ee`, Kafka `d9dac44`, Redis `ff28c55`, LevelDB `2946558`,
@@ -124,12 +124,22 @@ above.
 
 ## Reference pages (fetched 2026-12-04)
 
-- **Rebello et al., "Can Applications Recover from fsync Failures?", USENIX ATC '20**, abstract
-  (usenix.org conference page): on ext4, XFS and Btrfs "pages are always marked clean" after a
-  failed fsync, while "page content and failure reporting is varied"; of PostgreSQL, LMDB,
-  LevelDB, SQLite and Redis, "none are sufficient". The paper body (the per-file-system table of
-  what the page cache holds afterwards) was not read: the PDF is served from `files.usenix.org`,
-  which the sandbox blocks.
+- **Rebello et al., "Can Applications Recover from fsync Failures?", USENIX ATC '20** (paper
+  body read):
+  - §3.3.4, Table 1: ext4 (both journal modes), XFS and Btrfs all mark the page clean after a
+    failed fsync. On ext4 and XFS "the page contains the latest write"; Btrfs "reverts the
+    in-memory state to be consistent with what is on disk".
+  - §3.3.2: "if the failed blocks remain in the page cache, applications can read those blocks";
+    once evicted, a read returns the old on-disk content.
+  - LevelDB (§4): after a failed log fsync and a restart with the cache kept, "since the log entry
+    is in the page cache, LevelDB includes it" (their "FalseFailure"). With the cache evicted the
+    CRC rejects the entry. This is F1, observed on ext4-ordered and XFS.
+  - Lesson #8: "Applications that depend on the page cache for faster recovery are susceptible to
+    FalseFailures … Applications should read the on-disk content of files when performing
+    recovery." That is option C or E; the paper names no mechanism.
+  - Consequences for open-wal: on ext4 and XFS the same-boot reopen reads the failed batch whole,
+    so the F1 state is "records reported durable that are not on disk". The mixed-page shape needs
+    partial eviction first. On Btrfs the reopen reads the on-disk state and F1 does not arise.
 - **PostgreSQL wiki, "Fsync Errors"**:
   - PostgreSQL 12 PANICs on fsync failure, backpatched to 9.4.
   - Linux ≥ 4.16: "you still only get the error once (so retrying fsync() is not OK) … buffers

@@ -118,6 +118,16 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-04, kickoff M review round 2): #68 (torn-write tests) APPROVED at `7f07c74` — ready for the owner to merge.**
+  - **Required 1–3 verified by execution** (reviewer mutations, separate worktree):
+    1. An F2 fix that zeroes only a bounded window is no longer read as a fix: both `known_failing_f2*` pins still panic with the `AUDIT-F2:` tag, and the LazyFS script keeps all five `VIOLATION(F2)`.
+    2. `open` never returning `TornMidLog` ⇒ the F3 test fails (`AUDIT-F3 observation changed`); the manifest entry is `UNDECIDED(F3:TornMidLog)`.
+    3. F2 fix plus a reader defect above the committed LSN ⇒ the pins fail without the `AUDIT-F2:` tag.
+  - **Requested item done:** `zero_to_eof` first-chunk-only ⇒ the hole control fails.
+  - **Re-run on the head:** root 207, clippy, fmt; `scripts/lazyfs-torn.sh run` on a local mount 10 of 10; with the full F2 fix it reports 5 manifest mismatches; CI 20/20. `src/` diff empty.
+  - **Accepted:** residue after a recovery that reported `TruncatedAt` is `FAIL` (D4), not `VIOLATION(F2)`.
+  - **Not re-run:** `--features fuzzing`, MSRV, the LazyFS gate script; `actionlint` run by nobody.
+  - **Rebello paper body read** (added to `docs/research/prior_art_f1_f2_f3.md`): after a failed fsync, ext4 and XFS keep the latest write in clean pages, Btrfs reverts to the on-disk state. The paper observed F1 in LevelDB and says recovery should read on-disk content.
 - **LATEST (2026-12-04): prior-art survey for F1 / F2 / F3 written; kickoff L DISPATCHED with the owner's `EINVAL` decision; the #68 agent resumed.**
   - **Survey:** `docs/research/prior_art_f1_f2_f3.md`, read from the source of twelve projects (commits listed there). Not executed; pages outside github.com were unreachable.
     - F1: every buffered log only stops on the failure and trusts the page cache at restart. The LSM engines copy the replayed log into a new file; TigerBeetle uses `O_DIRECT`. In-place rewrite at open has no precedent and can tear durable records.
