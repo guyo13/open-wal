@@ -2,8 +2,8 @@
 
 Date: 2026-12-04. Source: shallow clones of each project's default branch, read by three research
 agents; the designer spot-checked the citations marked ✔. Nothing in the other projects was
-executed. Pages outside github.com (the Rebello paper, the PostgreSQL wiki, sqlite.org, LWN) were
-not reachable from the sandbox and are not quoted.
+executed. Reference pages were fetched later the same day (section "Reference pages" at the end); the
+body of the Rebello paper is still unreachable (`files.usenix.org`).
 
 Commits read: etcd `ba12fad`, RocksDB `3d85999`, PostgreSQL `f4849f2`, Pebble `e09f2be`,
 TigerBeetle `625e533`, SQLite `2cb96ee`, Kafka `d9dac44`, Redis `ff28c55`, LevelDB `2946558`,
@@ -121,3 +121,25 @@ Observed on kernel 6.18 as root (open `O_RDONLY|O_DIRECTORY`, then `fsync`):
 
 Kickoff L's rule (parent directory only, exactly `EINVAL`) is narrower than every tolerant system
 above.
+
+## Reference pages (fetched 2026-12-04)
+
+- **Rebello et al., "Can Applications Recover from fsync Failures?", USENIX ATC '20**, abstract
+  (usenix.org conference page): on ext4, XFS and Btrfs "pages are always marked clean" after a
+  failed fsync, while "page content and failure reporting is varied"; of PostgreSQL, LMDB,
+  LevelDB, SQLite and Redis, "none are sufficient". The paper body (the per-file-system table of
+  what the page cache holds afterwards) was not read: the PDF is served from `files.usenix.org`,
+  which the sandbox blocks.
+- **PostgreSQL wiki, "Fsync Errors"**:
+  - PostgreSQL 12 PANICs on fsync failure, backpatched to 9.4.
+  - Linux ≥ 4.16: "you still only get the error once (so retrying fsync() is not OK) … buffers
+    are still thrown away (either immediately or on memory pressure, depending on choice of fs)
+    so you might read back an older version of the page than you most recently wrote".
+  - So after F1 a restart can read the new content, the old content, or a mix of pages. The mix
+    is the F2 / F3 shape.
+  - FreeBSD keeps the buffers dirty; macOS, NetBSD and OpenBSD invalidate them.
+- **LWN 752063** ("PostgreSQL's fsync() surprise"): the kernel reports the error once and marks
+  the affected pages clean.
+- **`fsync(2)` (man7.org)**: "`EROFS`, `EINVAL`: fd is bound to a special file (e.g., a pipe,
+  FIFO, or socket) which does not support synchronization." Directories on file systems without
+  a directory fsync are not mentioned; the `EINVAL` on squashfs / erofs is from the local run.
