@@ -118,6 +118,7 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-05): #69 (every `open` fsyncs the directory's parent, F6) MERGED to `main` as `cf03548` (squash, rewritten message), on the owner's instruction.** Its agent merged `main` in first (head `cc6a4d5`); the `src/` diff against `main` was byte-identical to the approved one; CI 21/21 incl. macOS. Both merges are done; the next step waits on the owner's F1 / F2 / F3 decisions.
 - **LATEST (2026-12-05): #68 (torn-write tests) MERGED to `main` as `61cb513` (squash), on the owner's instruction. #69 is approved but now conflicts with `main` in `CLAUDE.md` and `docs/wal_design_v7.md` (docs only); its agent was asked to merge `main` in. Issue #70 opened for the `LOCK`-descriptor fork race in `tests/parent_dir_fsync.rs`.**
 - **LATEST (2026-12-05, owner priority): fix the audit findings before any more replication work. RM7b (kickoff J) is parked.**
   - **Order proposed to the owner:** (1) merge #68 and #69; (2) F2 fix (kickoff after the owner picks the variant; #68's pins and manifest are its acceptance tests); (3) F3 and F1, each after its decision; (4) one small-findings PR: F8 (macOS directory sync uses `F_FULLFSYNC`), F7 (document the unsupported zero-fill configurations), the `LOCK`-descriptor fork race in `tests/parent_dir_fsync.rs`, the two-write FIFO command in the three LazyFS test files; (5) F5, F9, F10, F11, each a small behaviour or API choice the owner has not made yet.
