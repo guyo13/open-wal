@@ -118,6 +118,12 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-05, owner decisions on the findings):**
+  - **F1:** document, and prototype the cache-drop at open.
+  - **F3:** stay strict; add an opt-in recovery mode. What the mode supports needs its own research and design before a kickoff. The owner finds etcd's zero-sector heuristic fragile.
+  - **F5:** the reader stops at `durable_lsn`. **F11:** `FsyncFailed` carries the errno.
+  - **F2:** agreed in general; the variant is open. Verify-then-zero depends on the F1 cache-drop (a verify reads the page cache); always-zero does not. Designer proposal: measure always-zero's open cost on a 128 MiB segment first.
+  - **F9 / F10:** open; prior art in `docs/research/prior_art_f9_f10_sector.md` (agent-read, not re-verified).
 - **LATEST (2026-12-05): #69 (every `open` fsyncs the directory's parent, F6) MERGED to `main` as `cf03548` (squash, rewritten message), on the owner's instruction.** Its agent merged `main` in first (head `cc6a4d5`); the `src/` diff against `main` was byte-identical to the approved one; CI 21/21 incl. macOS. Both merges are done; the next step waits on the owner's F1 / F2 / F3 decisions.
 - **LATEST (2026-12-05): #68 (torn-write tests) MERGED to `main` as `61cb513` (squash), on the owner's instruction. #69 is approved but now conflicts with `main` in `CLAUDE.md` and `docs/wal_design_v7.md` (docs only); its agent was asked to merge `main` in. Issue #70 opened for the `LOCK`-descriptor fork race in `tests/parent_dir_fsync.rs`.**
 - **LATEST (2026-12-05, owner priority): fix the audit findings before any more replication work. RM7b (kickoff J) is parked.**
