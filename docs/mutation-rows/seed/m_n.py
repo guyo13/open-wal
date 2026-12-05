@@ -13,7 +13,7 @@
 #   no_clean_zeroing    N1, N2, N3 (a b d g h), N4, N5, N6
 #   bounded_zero        N1, N3 (a) (b), N4 (the zeroing does not end at segment_size)
 #   first_chunk_zero    N1 (f2b), N3 (a) (b)          [extra row: only the first 64 KiB chunk]
-#   no_active_sync      N5, N4, K1a / K1b, 14.4g durability of zeroing
+#   no_active_sync      N5, op-hole-zeroing-survives-power-loss, N4, K1a..K1d, 14.4g (zeroed_tail_survives_power_loss)
 #   bounded_verify      N3 (a) (b) (the report is missing)
 #   from_x_plus_20      none (accepted equivalent; N4's first-offset assertion sees it — see the PR)
 #   report_always       N3 (c) and existing tests asserting `Clean`
