@@ -784,7 +784,8 @@ pub struct SeedReport { pub set_aside: Option<PathBuf> }   // the stale log, if 
    `Wal::options().seed(seed).observer(observer()).open(dir, cfg.wal_config)`. The WAL ignores
    the seed when the directory already holds a log. **A missing `dir` is created by the WAL
    itself** (WAL §8.4.1, since #62): each missing level is created and its parent fsynced
-   before anything is put inside, and the parent is fsynced once more after the cold start,
+   before anything is put inside, and the parent is fsynced once more before every `open`
+   returns (after a cold start and, since WAL kickoff L, after a recovery too),
    so the new log's directory entry is durable before the replica acks records in it. The
    crate does not create directories. (A missing grandparent therefore behaves the same with
    `Some(s)` as with `None`.)
