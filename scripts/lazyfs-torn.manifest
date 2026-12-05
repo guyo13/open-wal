@@ -19,12 +19,14 @@
 # Never write INCONCLUSIVE or FAIL here.
 
 op-prefix                          PASS
-op-f2-first-block-lost             VIOLATION(F2)
+op-f2-first-block-lost             PASS
 op-f3-middle-block-lost            UNDECIDED(F3:TornMidLog)
 op-hole-beyond-scan-bound          PASS
-op-f2-after-recovery-new-process   VIOLATION(F2)
+op-f2-after-recovery-new-process   PASS
 seq-prefix                         PASS
-seq-all-but-first                  VIOLATION(F2)
+seq-all-but-first                  PASS
 seq-first-and-last                 PASS
-seq-f2b-torn-zeroing               VIOLATION(F2)
-op-f2b-torn-zeroing-first-block    VIOLATION(F2)
+seq-f2b-torn-zeroing               PASS
+op-f2b-torn-zeroing-first-block    PASS
+op-f2-zeroing-survives-power-loss    PASS
+op-hole-zeroing-survives-power-loss  PASS

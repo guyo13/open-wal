@@ -278,6 +278,32 @@ fn zeroed_tail_survives_power_loss() {
     // Power loss BEFORE any new write: the zeroing must have been durable.
     clear_cache();
 
+    // The image as the power loss left it, read BEFORE the second `open`: that
+    // `open` would truncate and zero the tail again, and a read after it cannot
+    // tell a durable zeroing from one that was lost (which is why the
+    // assertions below alone could never fail). With `LAZYFS_ROOT` set the
+    // bytes come straight from LazyFS's backing directory; otherwise through
+    // the mount, whose cache was just cleared, so the read is served from the
+    // same backing file.
+    {
+        let image = match std::env::var("LAZYFS_ROOT") {
+            Ok(root) => Path::new(&root)
+                .join(dir.file_name().unwrap())
+                .join("00000000000000000001.wal"),
+            Err(_) => seg_path(&dir),
+        };
+        let bytes = std::fs::read(&image).unwrap();
+        assert_eq!(bytes.len() as u64, SEGMENT_SIZE, "segment image is short");
+        let first = bytes[x as usize..].iter().position(|&b| b != 0);
+        assert_eq!(
+            first.map(|i| x + i as u64),
+            None,
+            "D10: after the power loss and before any further open, [X, EOF) of {} is not \
+             all zero (the zeroing was not durable when open returned)",
+            image.display()
+        );
+    }
+
     // Recovery #2: [x, EOF) must still be all zeros — nothing resurrected.
     let (wal, report) = Wal::open(&dir, config()).unwrap();
     assert_eq!(report.durable_lsn, Lsn(1));

@@ -40,9 +40,15 @@ pub struct RecoveryReport {
 }
 
 /// State of the active segment's tail after recovery (§6).
+///
+/// Whatever the variant, a recovering `open` has zeroed the active segment from
+/// the end of records to the end of the segment and synced it before it
+/// returned (§8.2.1, §8.1 step 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TailState {
-    /// The tail ended cleanly (sentinel / end of records); no truncation.
+    /// The tail ended cleanly (sentinel / end of records) and nothing non-zero
+    /// followed it; no truncation.
     Clean,
     /// A torn tail was detected, truncated, and durably zeroed at this offset of
     /// the active segment (§8.2.1).
@@ -51,6 +57,24 @@ pub enum TailState {
         segment_base: Lsn,
         /// Byte offset within that segment at which the tail was truncated.
         offset: u64,
+    },
+    /// The records ended cleanly, but non-zero bytes were found after the end of
+    /// records in the active segment and were durably zeroed (§8.2.1).
+    ///
+    /// Nothing at or below the reported `durable_lsn` was removed. Known causes:
+    /// the storage lost or reordered writes of an unacknowledged batch; an
+    /// earlier recovery's zeroing was interrupted; the directory was restored
+    /// from a copy taken while the writer was running. The same bytes can also
+    /// come from a zeroed block **inside acknowledged data** — the format cannot
+    /// tell these apart, the records after the hole are erased, and this report
+    /// is the only trace. Compare `durable_lsn` with what you were acknowledged.
+    StaleBytesCleared {
+        /// `base_lsn` of the active segment.
+        segment_base: Lsn,
+        /// Offset of the end of records (where zeroing started).
+        offset: u64,
+        /// Offset of the first non-zero byte found.
+        first_stale: u64,
     },
 }
 
@@ -429,9 +453,11 @@ impl<O: DurabilityObserver> Wal<O> {
 
         let active = active.expect("bases is non-empty ⇒ an active segment was set");
 
-        // §8.1 step 5 (D1, D3): recovery only *read* these segments; nothing so
-        // far proves their bytes or their names reached stable storage. Make
-        // them durable before any `durable_lsn` is reported.
+        // §8.1 step 5 (D1, D3, D10): recovery only *read* the records, and it
+        // wrote zeros over the active segment's tail without syncing them
+        // (§8.2.1); nothing so far proves any of it, or the segments' names,
+        // reached stable storage. Make them durable before any `durable_lsn` is
+        // reported.
         sync_recovered_log(dir, bases, &active)?;
 
         Ok(Recovered {
@@ -813,8 +839,10 @@ fn containing_segment_idx(bases: &[Lsn], from: Lsn) -> usize {
 /// crashed `roll` created but never fsynced the directory for, and a segment an
 /// empty-prefix roll sealed all look clean and may be on no stable storage.
 ///
-/// Unconditional by design: a file that torn-tail zeroing (§8.2.1) just synced
-/// is synced again rather than special-cased. A sync changes no byte, so D7
+/// Unconditional by design. The sync of the active segment is also the **only**
+/// sync of the zeros recovery wrote over its tail (§8.2.1: recovery zeroes
+/// `[X, segment_size)` on every recovering `open` and does not sync it itself),
+/// so it must come after `recover_segment`. A sync changes no byte, so D7
 /// (idempotent recovery) and D12 (sealed-segment immutability) are unaffected.
 ///
 /// Errors: a data-sync failure is [`WalError::FsyncFailed`]; failing to reopen a
