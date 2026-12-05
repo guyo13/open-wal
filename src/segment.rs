@@ -307,24 +307,52 @@ pub(crate) fn read_record_at(
     }
 }
 
-/// Durably zero `[from, segment_size)` of `file` (§8.2.1): `pwrite` zeros over
-/// the (pre-allocated) tail, then a fully-durable sync. This is the physical
-/// invalidation of a truncated tail — it makes any stale bytes read as zero
-/// (the §5.4 end-of-records sentinel) and durably, so no stale-but-CRC-valid
-/// record can be resurrected on a later recovery (D10). The region MUST extend
-/// to **EOF**, never a bounded window, because a previous generation may have
-/// written a longer record past `from`.
+/// Zero `[from, segment_size)` of `file` (§8.2.1): `pwrite` zeros over the
+/// (pre-allocated) tail. This is the physical invalidation of everything after
+/// the end of records — it makes any stale bytes read as zero (the §5.4
+/// end-of-records sentinel), so no stale-but-CRC-valid record can be resurrected
+/// on a later recovery (D10). The region MUST extend to **EOF**, never a bounded
+/// window, because a previous generation may have written a longer record past
+/// `from`.
 ///
-/// A pure data write over allocated blocks needs only `fdatasync`-class
-/// durability — but on macOS that is `F_FULLFSYNC` (§8.3), hence
-/// [`sync_data_fully`]. Writing also re-extends a physically truncated file
-/// back to `segment_size`, restoring the pre-allocation the write path assumes.
+/// **This function does not sync.** The zeros are made durable by the one
+/// `fdatasync`-class sync `open` issues on the active segment after recovery
+/// (§8.1 step 5, `wal::sync_recovered_log`), before `durable_lsn` is reported.
+/// There is deliberately no second sync here: with two, each would mask the
+/// omission of the other. (An unsynced zeroing is the etcd #22709 defect: a
+/// second crash resurrects the residue.)
+///
+/// Writing also re-extends a physically truncated file back to `segment_size`,
+/// restoring the pre-allocation the write path assumes (this can fail with
+/// `ENOSPC`).
 pub(crate) fn zero_to_eof(file: &File, from: u64, segment_size: u64) -> Result<()> {
     write_zeros(file, from, segment_size)?;
-    if sync_data_fully(file).is_err() {
-        return Err(WalError::FsyncFailed);
-    }
     Ok(())
+}
+
+/// Offset of the first non-zero byte of `file` in `[from, segment_size)`, or
+/// `None` if that range is all zero (§8.2 step 1, the verify read). Bytes past
+/// the physical end of a short file count as zero. Uses one bounded buffer —
+/// nothing proportional to the segment is allocated (D11, §8.5).
+pub(crate) fn first_nonzero(file: &File, from: u64, segment_size: u64) -> io::Result<Option<u64>> {
+    const CHUNK: usize = 64 * 1024;
+    let mut buf = vec![0u8; CHUNK];
+    let mut off = from;
+    while off < segment_size {
+        let want = std::cmp::min(CHUNK as u64, segment_size - off) as usize;
+        let n = match file.read_at(&mut buf[..want], off) {
+            // Physical EOF below `segment_size`: the missing bytes are zero.
+            Ok(0) => return Ok(None),
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if let Some(i) = buf[..n].iter().position(|&b| b != 0) {
+            return Ok(Some(off + i as u64));
+        }
+        off += n as u64;
+    }
+    Ok(None)
 }
 
 /// `pwrite` zero bytes over `[from, to)` in bounded chunks (no sync). Shared by

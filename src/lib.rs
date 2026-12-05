@@ -220,8 +220,9 @@ pub mod fuzzing {
     /// `file` and return its classification. Used only by the §14.9 differential
     /// tester to compare production against an independent reference parser.
     ///
-    /// NOTE: on a torn tail this performs the production durable zeroing of
-    /// `[offset, EOF)` (§8.2.1) as a side effect — so the differential must pass
+    /// NOTE: on a torn tail, and on every clean end of an active segment, this
+    /// performs the production zeroing of `[offset, EOF)` (§8.2.1) as a side
+    /// effect (not synced: no caller here can observe durability) — so the differential must pass
     /// production its **own** copy of the segment file and read the classification
     /// from this return value, never re-derive it from the mutated file.
     #[must_use]
@@ -238,7 +239,9 @@ pub mod fuzzing {
         match crate::recovery::recover_segment(file, base, is_active, segment_size, max_record_size)
         {
             Ok(rec) => match rec.tail_state {
-                TailState::Clean => SegClass::Clean {
+                // A clean end is a clean end for the classifier, whether or not
+                // stale bytes followed it (kickoff N).
+                TailState::Clean | TailState::StaleBytesCleared { .. } => SegClass::Clean {
                     max_lsn: rec.max_lsn.0,
                 },
                 TailState::TruncatedAt { offset, .. } => SegClass::Truncated {

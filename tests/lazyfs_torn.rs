@@ -145,6 +145,10 @@ enum Kind {
     Contract,
     /// Characterization only (audit F3): report what `open` does.
     F3,
+    /// Kickoff N5: the zeroing of the clean-end path is durable. `open` on the
+    /// crashed state, drop the handle, `clear-cache`, read the image from
+    /// LazyFS's root, reopen.
+    ZeroingDurable,
 }
 
 struct Case {
@@ -305,6 +309,18 @@ fn cases() -> Vec<Case> {
                 },
             ],
             kind: Kind::Contract,
+        },
+        Case {
+            name: "op-f2-zeroing-survives-power-loss",
+            what: "kickoff N5: the F2 tear ([x, 4096) of an 80-record batch lost, stale records across two 64 KiB zeroing chunks); open reports StaleBytesCleared; after the handle is dropped and LazyFS's cache is cleared (a power loss), [x, segment_size) is zero in the backing file and a reopen reports Clean",
+            geom: ZEROING,
+            stages: vec![Stage {
+                procs: vec![SAME_PROCESS],
+                intent: Intent::Persist(vec![(4096, ZEROING.batch_end())]),
+                data: Data::Batch,
+                expect: State::F2,
+            }],
+            kind: Kind::ZeroingDurable,
         },
         Case {
             name: "op-f2b-torn-zeroing-first-block",
@@ -609,6 +625,122 @@ impl Mount {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+impl Mount {
+    /// `lazyfs::clear-cache`: drop everything that was not synced (a power
+    /// loss that LazyFS survives). Waits for LazyFS to log that it is done.
+    fn clear_cache(&self) -> Result<(), String> {
+        let cleared = |log: &str| log.matches("cache is cleared").count();
+        let before = cleared(&self.log_since(0));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&self.fifo)
+            .map_err(|e| format!("cannot open the faults FIFO: {e}"))?;
+        // One `write(2)`, as in `arm`.
+        f.write_all(b"lazyfs::clear-cache\n")
+            .map_err(|e| e.to_string())?;
+        drop(f);
+        let start = Instant::now();
+        while cleared(&self.log_since(0)) <= before {
+            if start.elapsed() > Duration::from_secs(30) {
+                return Err("clear-cache did not complete within 30 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+/// Kickoff N5 on the fault-free remount of the crashed (F2) state: the zeros
+/// the clean-end path wrote are on stable storage when `open` returns.
+///
+/// 1. `open` reports `StaleBytesCleared { offset: x, first_stale }` with the
+///    `first_stale` computed here from the crashed image, and `durable_lsn` =
+///    the last acknowledged LSN.
+/// 2. Drop the handle; `clear-cache` (everything not synced is gone).
+/// 3. The image in LazyFS's **root** is zero over `[x, segment_size)`, is
+///    `segment_size` long, and is unchanged below `x`.
+/// 4. A reopen through the mount reports `Clean` and the same `durable_lsn`,
+///    and replays exactly the acknowledged records.
+fn verify_zeroing_durable(
+    mount: &Mount,
+    dir: &Path,
+    seg_in_root: &Path,
+    g: &Geom,
+    crashed: &[u8],
+    acked: u64,
+) -> Result<String, String> {
+    let x = g.x();
+    let first_stale = crashed
+        .iter()
+        .enumerate()
+        .skip(x as usize)
+        .find(|&(_, &b)| b != 0)
+        .map(|(i, _)| i as u64)
+        .ok_or("the crashed image holds no non-zero byte beyond x")?;
+    let want = open_wal::TailState::StaleBytesCleared {
+        segment_base: Lsn(1),
+        offset: x,
+        first_stale,
+    };
+    let (wal, rep) = Wal::open(dir, g.cfg()).map_err(|e| format!("open failed (D9): {e:?}"))?;
+    let open = format!(
+        "open=Ok(durable={},tail={:?})",
+        rep.durable_lsn.0, rep.tail_state
+    );
+    if rep.durable_lsn.0 != acked || rep.tail_state != want {
+        return Err(format!("{open}: expected durable {acked} and {want:?}"));
+    }
+    drop(wal);
+    mount.clear_cache()?;
+    let img = std::fs::read(seg_in_root).map_err(|e| format!("cannot read the root image: {e}"))?;
+    if img.len() as u64 != g.segment_size {
+        return Err(format!(
+            "{open}: after clear-cache the root image is {} bytes, expected {}",
+            img.len(),
+            g.segment_size
+        ));
+    }
+    if let Some(at) = img.iter().skip(x as usize).position(|&b| b != 0) {
+        return Err(format!(
+            "{open}: after the handle was dropped and the cache cleared, [{x}, {}) of the backing file is not all zero: first non-zero byte at {} (D10: the zeroing was not durable when open returned)",
+            g.segment_size,
+            x + at as u64
+        ));
+    }
+    if img[..x as usize] != crashed[..x as usize] {
+        return Err(format!("{open}: bytes below x = {x} changed"));
+    }
+    let (wal, rep2) =
+        Wal::open(dir, g.cfg()).map_err(|e| format!("reopen after clear-cache failed: {e:?}"))?;
+    if rep2.durable_lsn.0 != acked || rep2.tail_state != open_wal::TailState::Clean {
+        return Err(format!(
+            "{open}: the reopen after clear-cache reports durable {} tail {:?}, expected {acked} Clean (D7)",
+            rep2.durable_lsn.0, rep2.tail_state
+        ));
+    }
+    let mut r = wal.reader_from(Lsn(0)).map_err(|e| format!("{e:?}"))?;
+    let mut n = 0u64;
+    while let Some(item) = r.next() {
+        let (lsn, bytes) = item.map_err(|e| format!("reader: {e:?}"))?;
+        n += 1;
+        if lsn != Lsn(n) || bytes != payload(0, n, g.payload_len).as_slice() {
+            return Err(format!(
+                "{open}: replay after clear-cache: record {n} is wrong (D6)"
+            ));
+        }
+    }
+    if n != acked {
+        return Err(format!(
+            "{open}: replay after clear-cache ends at {n}, expected {acked}"
+        ));
+    }
+    Ok(format!(
+        "{open} clear-cache root-image-zero=[{x},{}) reopen=Ok(durable={acked},tail=Clean)",
+        g.segment_size
+    ))
 }
 
 /// `(offset, size)` of every `lfs_write` to `seg` in a piece of LazyFS log.
@@ -1133,6 +1265,7 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
     // Derive fault k from a dry run in which faults 1..k-1 are injected.
     let mut faults: Vec<Derived> = Vec::new();
     let mut final_dump: Option<Dump> = None;
+    let mut final_image: Vec<u8> = Vec::new();
     let mut final_root = PathBuf::new();
     let mut final_ledger = PathBuf::new();
     let n = case.stages.len();
@@ -1234,6 +1367,7 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
                         );
                     }
                     final_dump = Some(dump);
+                    final_image = res.image;
                     mount = None; // LazyFS is dead; the next stage remounts.
                 }
             }
@@ -1286,6 +1420,15 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
         acked,
         appended,
     };
+    if case.kind == Kind::ZeroingDurable {
+        let seg_in_root = run.seg_in_root();
+        let r = verify_zeroing_durable(&mount, &dir, &seg_in_root, g, &final_image, acked);
+        mount.unmount();
+        return match r {
+            Ok(m) => (Verdict::Pass, format!("{detail_head} {m}")),
+            Err(m) => (Verdict::Fail, format!("{detail_head} {m}")),
+        };
+    }
     // Both passes of `verify_m4` run on the fault-free remount; the second
     // works on a copy of the crashed log taken before the first `open`.
     let v = verify_m4(&dir, &env.mnt.join("wal-copy"), &plan);
