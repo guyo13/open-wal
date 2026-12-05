@@ -118,6 +118,9 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-05, owner priority): fix the audit findings before any more replication work. RM7b (kickoff J) is parked.**
+  - **Order proposed to the owner:** (1) merge #68 and #69; (2) F2 fix (kickoff after the owner picks the variant; #68's pins and manifest are its acceptance tests); (3) F3 and F1, each after its decision; (4) one small-findings PR: F8 (macOS directory sync uses `F_FULLFSYNC`), F7 (document the unsupported zero-fill configurations), the `LOCK`-descriptor fork race in `tests/parent_dir_fsync.rs`, the two-write FIFO command in the three LazyFS test files; (5) F5, F9, F10, F11, each a small behaviour or API choice the owner has not made yet.
+  - **Blocked on:** the two merges (the small-findings PR touches files both PRs change) and the F1 / F2 / F3 decisions.
 - **LATEST (2026-12-04, kickoff L review): #69 (every successful `open` fsyncs the directory's parent; `EINVAL` tolerated) APPROVED at `889df31` — ready for the owner to merge.**
   - **`src/` diff:** `src/wal.rs` only. `fsync_parent_of` runs after both the cold-start and the recovery arm; it tolerates exactly `EINVAL` from the fsync. `fsync_dir` stays strict.
   - **Run by the reviewer:** root 205 (208 with `fuzzing`), clippy, fmt, the three strace scripts, the two parent-fsync test files as root and as uid 65534. CI 21/21 incl. macOS; the CI log shows L2, L3a, L3b and F3 `ok` with no "NOT EXERCISED".
