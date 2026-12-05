@@ -118,6 +118,15 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-05, more owner decisions + F2 cost measured):**
+  - **F9:** document only (never remove `LOCK`; no NFS). No code change.
+  - **F10:** scan the file; fail loudly if it holds a valid record; otherwise rename it aside instead of unlinking. Issue #71 tracks the temporary-name-then-rename design as a later enhancement.
+  - **F2 cost, measured by the designer** (Python script, this sandbox's ext4 on a virtual disk, cache dropped, 3 runs; tail = whole segment; not the Rust code):
+    | Segment | zero tail + `fdatasync` | read tail (cold) | read tail (warm) |
+    |---|---|---|---|
+    | 128 MiB | 110–135 ms | 32–52 ms | 12–21 ms |
+    | 1 GiB | 0.8–1.5 s | 0.42–0.48 s | 0.13–0.15 s |
+    A reopen of a one-segment log costs about 1.3 ms today. The variant choice is still the owner's.
 - **LATEST (2026-12-05, owner decisions on the findings):**
   - **F1:** document, and prototype the cache-drop at open.
   - **F3:** stay strict; add an opt-in recovery mode. What the mode supports needs its own research and design before a kickoff. The owner finds etcd's zero-sector heuristic fragile.
