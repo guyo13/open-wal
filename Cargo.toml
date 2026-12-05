@@ -111,3 +111,11 @@ trybuild = "1"
 [[bench]]
 name = "wal"
 harness = false
+
+# LazyFS torn-write cases (§14.4b `torn-op` / `torn-seq`). `harness = false`: a
+# plain program that `scripts/lazyfs-torn.sh` runs once per case, because every
+# LazyFS torn fault kills LazyFS and each case therefore owns its mounts. Under a
+# bare `cargo test` it prints one line and exits 0 (it tests nothing there).
+[[test]]
+name = "lazyfs_torn"
+harness = false
