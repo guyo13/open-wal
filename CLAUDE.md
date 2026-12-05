@@ -124,7 +124,7 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
-- **LATEST (2026-12-05, kickoff N): every recovering `open` clears the active segment's tail — audit F2 FIXED (D10, D6) — on a PR branch (`claude/wal-f2-zero-tail-at-open`), awaiting designer review and owner merge.**
+- **LATEST (2026-12-05, kickoff N): every recovering `open` clears the active segment's tail — audit F2 FIXED (D10, D6) — PR #72 (`claude/wal-f2-zero-tail-at-open`), awaiting designer review and owner merge.**
   - **The defect (reproduced on fabricated files and through LazyFS, kickoff M):** recovery accepted a clean end (an all-zero header at offset `X` of the active segment) without looking at `[X + 20, segment_size)`. Valid stale records there (a batch that lost its first block; a crash inside `zero_to_eof`) were bridged to by later commits: the live reader yielded them and the next recovery reported them durable. Contract: `docs/kickoff_n_wal_f2_zero_tail_at_open.md`; rule: spec §8.2 step 1 and §8.2.1 (rewritten), §17 Decision 10.
   - **The rule (owner decision 2026-12-05: verify, report, then always zero):** active segment only; on a clean end read `[X, segment_size)` for the report; `pwrite` zeros over `[X, segment_size)` unconditionally (clean end and torn tail); one sync, §8.1 step 5's; a non-zero byte found ⇒ `TailState::StaleBytesCleared { segment_base, offset, first_stale }`, not an error.
   - **`src/` changes:**
