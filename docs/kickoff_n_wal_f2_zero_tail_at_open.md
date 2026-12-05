@@ -1,4 +1,4 @@
-**STATUS: DRAFT 2026-12-05. Not dispatched; waits on the independent critique.**
+**STATUS: DISPATCHED 2026-12-05** (critique pass 1 folded in: 2 blockers, 4 majors).
 
 # Kickoff N — `open-wal`: every recovering `open` clears the active segment's tail (D10 / D6, audit F2)
 
@@ -52,19 +52,38 @@ disk, tail = the whole segment): zero + `fdatasync` 110–135 ms at 128 MiB and 
 - **Cold start is unchanged** (a segment `open` just created is not re-zeroed).
 - **To EOF**, never a bounded window. `segment_size` is the configured size; a physically
   shorter file is extended, as `zero_to_eof` does today for a truncated file.
-- **Durable before `durable_lsn` is reported.** The zeroing's own `fdatasync` must complete
-  before `open` returns. Whether you keep `zero_to_eof`'s own sync and then run §8.1 step 5
-  unchanged (two `fdatasync`s on the active segment at every reopen), or fold them, is yours to
-  choose; state the resulting syscall sequence in the spec and pin it in the strace guard.
-- **Errors:** a failed zero write ⇒ `Io`; a failed sync ⇒ `FsyncFailed`. From `open`: no handle,
-  nothing poisoned, lock released.
+- **One sync, the existing one (designer decision after the critique).** Recovery writes the
+  zeros and does **not** sync them itself, on the clean-end path **and** on the torn-tail path
+  (today `zero_to_eof` syncs). §8.1 step 5 (`sync_recovered_log`) runs after it and issues the
+  only `fdatasync` on the active segment, before `durable_lsn` is reported. Reason: with two
+  syncs each masks the other's mutation (the critic removed the zeroing's sync and the whole
+  suite passed; kickoff K's "no sync at open" rows would likewise pass on the active segment).
+  Consequences you must handle:
+  - `open-sync-presence.sh`: every reopen case, torn included, has **exactly one** `fdatasync`
+    on the active segment, and it comes after the last `pwrite64` on that file.
+  - Re-run every row of `docs/mutation-rows/seed/m_k.py` and of the §14.4g durability-of-zeroing
+    LazyFS test's mutation (zeroing not durable) and record the outcomes in the PR. Each must
+    still fail the test it failed before. If one no longer fails, stop and report.
+  - `recover_segment` is also called directly by unit tests and the `fuzzing` accessor; none
+    of them can observe durability, so they need no sync.
+- **Errors:** a failed verify read or zero write ⇒ `Io`; a failed sync ⇒ `FsyncFailed`. From
+  `open`: no handle, nothing poisoned, lock released. New failure modes to state in the spec:
+  an active segment that cannot be written (read-only medium) now fails `open`; a physically
+  short file is extended, which can fail with `ENOSPC`.
+- **Short file:** a verify read that hits physical EOF treats the missing bytes as zero.
+- **After a §8.4 discard** the former sealed segment becomes the active one and is zeroed like
+  any active segment (K2's discard case gains a `pwrite64` on it).
 - **Memory:** the verify read uses one bounded buffer; no allocation proportional to the
   segment (D11, §8.5).
 - **Determinism (D7):** a second `open` right after the first reports no stale bytes.
 - **Where:** `recovery::recover_segment`'s clean-end arm (it already owns the torn-tail
   zeroing) or `wal.rs` after it; your choice. `classify`, the forward scan, the sentinel rule
-  and `record::decode` do not change. `SegClass` and the `fuzzing` classify accessor keep their
-  meaning, so `tests/differential.rs` needs no edit; if that turns out false, stop and report.
+  and `record::decode` do not change.
+- **`fuzzing::recover_segment_classify` (`src/lib.rs`)** maps `StaleBytesCleared` to
+  `SegClass::Clean`. With that, `tests/differential.rs` passes unedited (critic-run); if it
+  does not for you, stop and report.
+- **Accepted equivalent:** verifying and zeroing from `X + 20` instead of `X` is not
+  distinguishable (those 20 bytes are the all-zero header). Build it from `X`.
 
 ## Report
 `TailState` (pub, not `#[non_exhaustive]`, pre-1.0) gains one variant for "clean end, but
@@ -87,6 +106,15 @@ StaleBytesCleared {
 - If you think a different shape is better (a field on `RecoveryReport`, a different name),
   propose it in the PR but build this one.
 - Make `TailState` `#[non_exhaustive]` in the same change, and say so in the changelog.
+- **What the report means (use this wording in the spec and the book; do not write "the log
+  is intact"):** non-zero bytes followed the end of records in the active segment and were
+  erased. Nothing at or below the reported `durable_lsn` was removed. Three known causes:
+  the storage lost or reordered writes of an unacknowledged batch; an earlier recovery's
+  zeroing was interrupted; the directory was restored from a copy taken while the writer was
+  running (the critic produced it in 1 of 60 hot copies on ext4). The same bytes can also
+  come from a zeroed block **inside acknowledged data**: the format cannot tell these apart,
+  the records after the hole are erased, and the report is the only trace. The integrator
+  must compare `durable_lsn` with what it was acknowledged. Add a line to §15.6 (restore).
 
 ## Read first
 1. Root `CLAUDE.md`: prime directives, D1–D12, the fsync discipline, torn-tail invalidation.
@@ -101,7 +129,7 @@ StaleBytesCleared {
 
 ## Scope
 **`src/`:** `src/recovery.rs`, `src/segment.rs`, `src/wal.rs` (the `TailState` variant and, if
-needed, the recovery call site), doc comments. Nothing in `append`, `commit`, `roll`,
+needed, the recovery call site), `src/lib.rs` (the `fuzzing` accessor's mapping only), doc comments. Nothing in `append`, `commit`, `roll`,
 `checkpoint`, the reader, the codec or the on-disk format. No new dependency, no version bump,
 `crates/` `src/` untouched.
 
@@ -112,12 +140,23 @@ needed, the recovery call site), doc comments. Nothing in `append`, `commit`, `r
   (drop `known_failing_`). Their bodies and `enforce` stay. They must now pass.
 - `scripts/lazyfs-torn.manifest`: the five `VIOLATION(F2)` entries become `PASS`. Nothing else.
   If any of the five does not become `PASS`, stop and report; do not write another verdict.
-- `scripts/m8/open-sync-presence.sh`: reopen cases now see `pwrite64` on the active segment and
-  possibly one more `fdatasync` on it. Change counts to the new exact numbers; keep every
-  existing assertion about sealed segments (no `pwrite64`, exactly one `fdatasync` each).
-- Unit tests in `src/recovery.rs` and `src/wal.rs` whose name or assertion encodes "a clean
-  reopen writes nothing" (for example `clean_run_recovers_all_records_without_zeroing`): rename
-  and adjust the assertion to the new rule. List each one in the PR with its before and after.
+- `scripts/m8/open-sync-presence.sh`: reopen cases now see `pwrite64` on the active segment
+  and exactly one `fdatasync` on it (torn case: two ⇒ one). Its `PWRITE` regex records the path
+  only: extend it to capture offset and length. Keep every existing assertion about sealed
+  segments (no `pwrite64`, exactly one `fdatasync` each).
+- `tests/book_examples.rs` (line ~165) and `book/src/recovery.md` (line ~52): an exhaustive
+  `match` on `TailState` no longer compiles. Add the `StaleBytesCleared` arm (and a wildcard
+  where the language now requires one); keep book and test in step.
+- `fuzz/fuzz_targets/structure.rs` (two exhaustive matches): add the arm. F3 builds a valid
+  dense segment plus one localized mutation, so the new variant must not occur: make it an
+  oracle failure (the critic ran 8,000 runs with a panic there, none hit). If you find a
+  mutation that legitimately produces it, stop and report.
+- `fuzz/fuzz_targets/recovery.rs`: the secondary single-file probe opens the file read-only,
+  so every active clean end would now return `Io` and the probe would lose that path. Open it
+  read-write.
+- `src/recovery.rs::clean_run_recovers_all_records_without_zeroing`: rename only (its
+  assertions do not encode "no write"). Any other unit test whose assertion encodes "a clean
+  reopen writes nothing": adjust to the new rule and list it in the PR with before and after.
 - Any other existing test, bench, bin or fuzz target that fails: stop and report its name and
   failure before editing it.
 
@@ -126,7 +165,11 @@ needed, the recovery call site), doc comments. Nothing in `append`, `commit`, `r
   panic with `AUDIT-F2:` (record that run).
 - **N2, LazyFS torn script:** `scripts/lazyfs-torn.sh run`, 10 of 10 against the edited
   manifest. If LazyFS does not build for you, say so; CI runs it.
-- **N3, report:** fabricated states, each with a reopen that reports `Clean`:
+- **N3, report:** fabricated states, each with a reopen that reports `Clean`. Pin the
+  configuration so the bounded-window mutants cannot pass: `segment_size ≥ 4 × 64 KiB`,
+  `max_record_size ≤ 1024`, and the stale bytes of (a) in a later 64 KiB chunk at an offset
+  that is not chunk-aligned (with 256 KiB / 1024 the critic's bounded-zero, first-chunk-zero
+  and bounded-verify mutants all failed):
   (a) clean end at `X`, one CRC-valid stale record far beyond the forward-scan bound ⇒
   `StaleBytesCleared { offset: X, first_stale }` with the exact `first_stale`, and the image is
   zero over `[X, segment_size)`;
@@ -135,12 +178,17 @@ needed, the recovery call site), doc comments. Nothing in `append`, `commit`, `r
   (d) an empty active segment (adopted, no record) with stale bytes ⇒ reported, cleared,
   `durable_lsn = base − 1`;
   (e) a torn tail with stale bytes beyond ⇒ `TruncatedAt`, image zero from the truncation point;
-  (f) the same states in a sealed segment ⇒ the sealed file's bytes are unchanged (compare the
-  whole file before and after `open`).
+  (f) a sealed segment that holds **non-zero** bytes beyond its clean end ⇒ the sealed file's
+  bytes are unchanged (compare the whole file before and after `open`). With an all-zero tail
+  this case cannot fail;
+  (g) a clean end after a `u64::MAX` record with stale bytes beyond ⇒ state the expected result
+  from §8.2 step 7 and pin it;
+  (h) restore shape: a copy of a log whose active segment has a zero hole at a record boundary
+  followed by valid records ⇒ `StaleBytesCleared`, `durable_lsn` = last record before the hole.
 - **N4, the zeroing is unconditional (strace):** in `open-sync-presence.sh`, a reopen of a log
   whose tail is already zero issues `pwrite64` calls on the active segment covering
   `[X, segment_size)` (assert the first offset and that the last write ends at `segment_size`),
-  followed by an `fdatasync` on it, before `open` returns. No `pwrite64` on any sealed segment.
+  followed by exactly one `fdatasync` on it, before `open` returns. No `pwrite64` on any sealed segment.
   The cold-start case issues none beyond what it issues today.
 - **N5, durability of the zeroing on the clean-end path (LazyFS):** a new case in
   `tests/lazyfs_torn.rs` + manifest (`PASS`): build the F2 state, `open` (reports
@@ -163,12 +211,14 @@ style of `m_l.py`, plus the README index row):**
 | zero only when the verify read found a non-zero byte | N4 only (expected to pass N1–N3, N5, N6: report) |
 | no zeroing on the clean-end path (today's code) | N1, N2, N3 |
 | zero a bounded window (`X .. X + scan_bound`) instead of to EOF | N1, N3 (a) and (b) |
-| zeros written but not synced before `open` returns | N5, N4 |
+| §8.1 step 5 does not sync the active segment | N5, N4, kickoff K's K1a / K1b, §14.4g durability of zeroing |
 | verify read covers only a bounded window | N3 (a) or (b) (report missing) |
-| verify read starts at `X + 20` and zeroing starts at `X + 20` | report whether anything fails |
+| verify read starts at `X + 20` and zeroing starts at `X + 20` | none (accepted equivalent) |
 | report raised for an all-zero tail | N3 (c), and existing tests asserting `Clean` |
 | report never raised | N3 (a), (b), (d) |
-| clean-end zeroing also applied to sealed segments | N3 (f), N4, `tests/sealed_immutability.rs` |
+| clean-end zeroing also applied to sealed segments | N3 (f), N4 (`tests/sealed_immutability.rs` does not catch it: zeros over zeros) |
+| zeroing skipped when the active segment holds no record | N3 (d) |
+| `first_stale` reports the chunk start, not the byte | N3 (a) |
 | zeroing starts before `X` (for example at `X − 8`) | any round-trip test: name the first |
 | cold start also zeroes | N4 cold-start case |
 
@@ -181,6 +231,13 @@ style of `m_l.py`, plus the README index row):**
   the CI run counts. Tests and fuzz targets reopen constantly; if a suite slows by more than
   about a quarter, report which tests and their segment sizes. Do not change an existing test's
   configuration to hide it.
+- Critic's prototype, this sandbox (ext4, virtual disk): `Wal::open` at 128 MiB 0.13–0.26 ms ⇒
+  154–246 ms; at 1 GiB 0.15–0.7 ms ⇒ 1.27–1.65 s; `tests/single_segment.rs` (1 MiB segments)
+  6.2 ⇒ 10–11.7 s; `tests/book_examples.rs` (default config) 0.01 ⇒ 1.17 s; replica suites and
+  fuzz smoke within about 20 %.
+- State in the spec and the book: every restart rewrites up to one segment. Unwritten extents
+  become written, and snapshot, thin-provisioned or copy-on-write storage takes up to a
+  full-segment delta per restart.
 
 ## Docs
 - Spec: §4 D10 ("enforced by zeroing to EOF at every recovering `open`"), §6 (`TailState`),
@@ -200,8 +257,10 @@ style of `m_l.py`, plus the README index row):**
 scripts, `scripts/m8/fsync-fault.sh`, `scripts/lazyfs-gate.sh all` and `scripts/lazyfs-torn.sh
 run` if LazyFS builds for you (say so if it does not), `cargo test -p open-wal-replica`,
 `-p open-wal-replica-harness`, the fuzz smoke ×4, `shellcheck` on edited scripts.
-**Fuzz clock:** designer decision pending the critique; assume unchanged (no classifier or
-decoder change) and say in the PR if you think otherwise.
+**Fuzz clock (designer decision):** F1 `recovery` resets to this PR's merge commit (the
+commonest recovery path gains a read loop and a write); F2 `decode`, F3 `structure` and F4
+`model` carry over (no classifier or decoder change). Update `fuzz-gate.yml`'s baseline for
+F1 only if it is per-target; if it is one value for all targets, stop and report.
 
 ## PR
 One PR against `main`. In the description: the rule, the diff summary, the list of edited
