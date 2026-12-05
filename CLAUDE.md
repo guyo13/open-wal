@@ -118,6 +118,17 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-05, kickoff N): the F2 fix is DISPATCHED.** Owner decision: verify, report, then always zero. Kickoff `docs/kickoff_n_wal_f2_zero_tail_at_open.md`, agent `session_0179ehuA154rEPGi7TDd7MyQ`, branch `claude/wal-f2-zero-tail-at-open`.
+  - **Rule:** every recovering `open` reads the active segment from the end of records to EOF, always writes zeros over it, and reports `TailState::StaleBytesCleared` if a non-zero byte was found after a clean end. Sealed segments and cold starts are untouched.
+  - **Critique pass 1** (independent, prototype run on `main`): the rule fixes both F2 pins. 2 blockers and 4 majors in the draft, all fixed:
+    - `#[non_exhaustive]` on `TailState` breaks `tests/book_examples.rs`, the F3 fuzz target, the book and the `fuzzing` accessor in `src/lib.rs` ⇒ those edits are authorized, with `StaleBytesCleared ⇒ SegClass::Clean`;
+    - two syncs on the active segment mask each other's mutation ⇒ recovery writes the zeros unsynced (torn path too) and §8.1 step 5 issues the only sync; `m_k.py` rows are re-run;
+    - `tests/sealed_immutability.rs` cannot catch zeroing of a sealed segment (zeros over zeros) ⇒ a case with non-zero bytes beyond a sealed clean end;
+    - bounded-window mutants pass with small segments ⇒ pinned test configuration.
+  - **Limit, to be stated in the spec:** the report's state is byte-identical to a zeroed block inside acknowledged data, and a copy taken while the writer runs produces it too (critic: 1 of 60 hot copies). The records after the hole are erased; the report is the only trace.
+  - **Critic's cost (prototype, this sandbox):** `open` at 128 MiB 0.13–0.26 ms ⇒ 154–246 ms; at 1 GiB ⇒ 1.27–1.65 s; `tests/single_segment.rs` 6.2 ⇒ 10–11.7 s; replica suites and fuzz smoke within about 20 %.
+  - **Fuzz clock (designer decision):** F1 `recovery` resets to the PR's merge commit; F2, F3, F4 carry over.
+  - **Not run by the critic:** LazyFS, the strace scripts, `m_k.py`, MSRV, clippy, macOS.
 - **LATEST (2026-12-05, more owner decisions + F2 cost measured):**
   - **F9:** document only (never remove `LOCK`; no NFS). No code change.
   - **F10:** scan the file; fail loudly if it holds a valid record; otherwise rename it aside instead of unlinking. Issue #71 tracks the temporary-name-then-rename design as a later enhancement.
