@@ -30,11 +30,11 @@ M={
  # R10: the active segment is synced BEFORE recovery's zeroing only (sync dropped from sync_recovered_log)
  'r10_no_active_sync': lambda: sub(W,"    segment::sync_data_fully(active).map_err(|_| WalError::FsyncFailed)?;\n    fsync_dir(dir)\n","    let _ = active;\n    fsync_dir(dir)\n"),
  # R11: a stale-bytes report turns a clean end into a truncation for the classifier accessor
- 'r11_accessor_truncated': lambda: sub(L,"TailState::Clean | TailState::StaleBytesCleared { .. } => SegClass::Clean {","TailState::Clean => SegClass::Clean {"),
+ 'r11_accessor_truncated': lambda: sub(L,"                TailState::TruncatedAt { offset, .. } => SegClass::Truncated {","                TailState::TruncatedAt { offset, .. } | TailState::StaleBytesCleared { offset, .. } => SegClass::Truncated {") or sub(L,"TailState::Clean | TailState::StaleBytesCleared { .. } => SegClass::Clean {","TailState::Clean => SegClass::Clean {"),
  # R12: a verify-read error is swallowed (treated as all zero)
  'r12_verify_err_swallowed': lambda: sub(R,VER,"segment::first_nonzero(file, x, ctx.segment_size).unwrap_or(None)"),
  # R13: stale bytes found => open fails (fatal instead of report)
- 'r13_fatal': lambda: sub(R,"            tail_state = TailState::StaleBytesCleared {","            return Err(WalError::Corruption { segment_base: ctx.base_lsn, offset: first_stale });\n            #[allow(unreachable_code)]\n            tail_state = TailState::StaleBytesCleared {"),
+ 'r13_fatal': lambda: sub(R,"            tail_state = TailState::StaleBytesCleared {","            if first_stale > 0 {\n                return Err(WalError::Corruption { segment: ctx.base_lsn, offset: first_stale, detail: \"stale\" });\n            }\n            tail_state = TailState::StaleBytesCleared {"),
  # R14: zeroing starts at X + 8 (the zero header's own first 8 bytes are skipped)
  'r14_zero_x_plus_8': lambda: sub(R,ZERO,"        segment::zero_to_eof(file, x + 8, ctx.segment_size)?;\n"),
 }

@@ -118,6 +118,14 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-05, kickoff N review): #72 (F2 fix: every recovering `open` verifies, zeroes and reports the active segment's tail) APPROVED at `10893fa` — ready for the owner to merge.**
+  - **Run by the reviewer:** root 219 (222 with `fuzzing`), clippy (both), fmt, the three strace scripts; LazyFS on a local mount: gate 7 + 4 + 4, torn cases 12 of 12 against the manifest (the five F2 cases are `PASS`). CI 25/25 incl. macOS.
+  - **14 reviewer mutations** (`docs/mutation-rows/seed/m72.py`): 13 caught. "Zero only when found" and "zeroing from X + 8" fail the strace script only; "active segment not synced" fails the strace script and three LazyFS tests, not `cargo test`. **Survives, accepted:** a verify-read error swallowed (no test injects a read error).
+  - **Found by the agent, fixed in the PR:** `tests/lazyfs_gate.rs::zeroed_tail_survives_power_loss` (§14.4g durability of zeroing) could not fail: it read the tail after a second `open`, which zeroes again. **The M3 gate entry below therefore never showed durability of zeroing.** The test now reads the image before the second `open`; under "active segment not synced" it fails (reviewer-run).
+  - **Fuzz workflows untouched:** `fuzz-gate.yml` has one baseline for all targets. Follow-up after merge: a per-target baseline, F1 `recovery` reset to the merge commit.
+  - **For the small-findings PR:** the `VIOLATION(F2)` wording left in `scripts/lazyfs-torn.sh`'s banner and the manifest header.
+  - **For the merge:** the commit trailers name a model; squash with a rewritten message.
+  - **Not re-run by the reviewer:** costs (agent: `open` 0.16 ⇒ 213 ms at 128 MiB, 0.27 ms ⇒ 1.61 s at 1 GiB), MSRV, fuzz smoke, replica suites, the agent's own `m_n.py` rows.
 - **LATEST (2026-12-05, kickoff N): the F2 fix is DISPATCHED.** Owner decision: verify, report, then always zero. Kickoff `docs/kickoff_n_wal_f2_zero_tail_at_open.md`, agent `session_0179ehuA154rEPGi7TDd7MyQ`, branch `claude/wal-f2-zero-tail-at-open`.
   - **Rule:** every recovering `open` reads the active segment from the end of records to EOF, always writes zeros over it, and reports `TailState::StaleBytesCleared` if a non-zero byte was found after a clean end. Sealed segments and cold starts are untouched.
   - **Critique pass 1** (independent, prototype run on `main`): the rule fixes both F2 pins. 2 blockers and 4 majors in the draft, all fixed:
