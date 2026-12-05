@@ -145,9 +145,10 @@ enum Kind {
     Contract,
     /// Characterization only (audit F3): report what `open` does.
     F3,
-    /// Kickoff N5: the zeroing of the clean-end path is durable. `open` on the
-    /// crashed state, drop the handle, `clear-cache`, read the image from
-    /// LazyFS's root, reopen.
+    /// Kickoff N5: the zeroing `open` does is durable when `open` returns, on
+    /// the clean-end path (state F2) and on the torn-tail path (any other
+    /// state). `open` on the crashed state, drop the handle, `clear-cache`,
+    /// read the image from LazyFS's root, reopen.
     ZeroingDurable,
 }
 
@@ -319,6 +320,18 @@ fn cases() -> Vec<Case> {
                 intent: Intent::Persist(vec![(4096, ZEROING.batch_end())]),
                 data: Data::Batch,
                 expect: State::F2,
+            }],
+            kind: Kind::ZeroingDurable,
+        },
+        Case {
+            name: "op-hole-zeroing-survives-power-loss",
+            what: "the torn-tail counterpart of kickoff N5: [4096, 16384) of an 80-record batch lost, the next intact record beyond the scan bound; open reports TruncatedAt; after the handle is dropped and LazyFS's cache is cleared, [x, segment_size) is zero in the backing file and a reopen reports Clean. (tests/lazyfs_gate.rs::zeroed_tail_survives_power_loss reads the tail only after a second recovery has zeroed it again, so it cannot see a zeroing that was not durable.)",
+            geom: ZEROING,
+            stages: vec![Stage {
+                procs: vec![SAME_PROCESS],
+                intent: Intent::Persist(vec![(ZEROING.x(), 4096), (16384, ZEROING.batch_end())]),
+                data: Data::Batch,
+                expect: State::LongHole,
             }],
             kind: Kind::ZeroingDurable,
         },
@@ -653,12 +666,14 @@ impl Mount {
     }
 }
 
-/// Kickoff N5 on the fault-free remount of the crashed (F2) state: the zeros
-/// the clean-end path wrote are on stable storage when `open` returns.
+/// Kickoff N5 on the fault-free remount of the crashed state: the zeros
+/// recovery wrote are on stable storage when `open` returns.
 ///
-/// 1. `open` reports `StaleBytesCleared { offset: x, first_stale }` with the
-///    `first_stale` computed here from the crashed image, and `durable_lsn` =
-///    the last acknowledged LSN.
+/// 1. `open` reports, for a zero header at `x` (state F2),
+///    `StaleBytesCleared { offset: x, first_stale }` with the `first_stale`
+///    computed here from the crashed image; for a torn record at `x`,
+///    `TruncatedAt { offset: x }`; and `durable_lsn` = the last acknowledged
+///    LSN.
 /// 2. Drop the handle; `clear-cache` (everything not synced is gone).
 /// 3. The image in LazyFS's **root** is zero over `[x, segment_size)`, is
 ///    `segment_size` long, and is unchanged below `x`.
@@ -670,6 +685,7 @@ fn verify_zeroing_durable(
     seg_in_root: &Path,
     g: &Geom,
     crashed: &[u8],
+    at_x: torn_common::AtX,
     acked: u64,
 ) -> Result<String, String> {
     let x = g.x();
@@ -680,10 +696,16 @@ fn verify_zeroing_durable(
         .find(|&(_, &b)| b != 0)
         .map(|(i, _)| i as u64)
         .ok_or("the crashed image holds no non-zero byte beyond x")?;
-    let want = open_wal::TailState::StaleBytesCleared {
-        segment_base: Lsn(1),
-        offset: x,
-        first_stale,
+    let want = match at_x {
+        torn_common::AtX::ZeroHeader => open_wal::TailState::StaleBytesCleared {
+            segment_base: Lsn(1),
+            offset: x,
+            first_stale,
+        },
+        torn_common::AtX::Torn => open_wal::TailState::TruncatedAt {
+            segment_base: Lsn(1),
+            offset: x,
+        },
     };
     let (wal, rep) = Wal::open(dir, g.cfg()).map_err(|e| format!("open failed (D9): {e:?}"))?;
     let open = format!(
@@ -1422,7 +1444,23 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
     };
     if case.kind == Kind::ZeroingDurable {
         let seg_in_root = run.seg_in_root();
-        let r = verify_zeroing_durable(&mount, &dir, &seg_in_root, g, &final_image, acked);
+        if dump.x != g.x() || dump.stale.is_none() {
+            mount.unmount();
+            return inconclusive(format!(
+                "the case needs stale records beyond x = {}; the image is {}",
+                g.x(),
+                dump.describe()
+            ));
+        }
+        let r = verify_zeroing_durable(
+            &mount,
+            &dir,
+            &seg_in_root,
+            g,
+            &final_image,
+            dump.at_x,
+            acked,
+        );
         mount.unmount();
         return match r {
             Ok(m) => (Verdict::Pass, format!("{detail_head} {m}")),

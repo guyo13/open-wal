@@ -87,6 +87,18 @@ finds and cannot know one is missing or short), and note the two cases where
 a read-only image such as squashfs). In those cases, and when the path you pass
 is a symlink, the directory's own entry is the deployment's responsibility.
 
+A copy of the **active** segment taken while the writer is running can also
+contain a block of zeros followed by later records (the copy read that block
+before the writer filled it). The restoring `open` ends the log at the zeros,
+erases what follows and reports `TailState::StaleBytesCleared`. The WAL cannot
+tell a block the copy missed inside acknowledged data from an unacknowledged
+tail, so after a restore **compare the reported `durable_lsn` with the LSN the
+backup was meant to contain**, and treat a lower value as an incomplete backup.
+See [Recovery](recovery.md#stalebytescleared--what-it-means-for-an-operator).
+Note also that every `open` of an existing log rewrites the active segment's
+tail with zeros, which costs up to one segment of new blocks on snapshot or
+thin-provisioned storage.
+
 A backup taken this way may include a few records that were never durable on
 the primary (the visibility gap above). For backup that is harmless: the
 restore is still an internally consistent log. Only if a backup must match an

@@ -54,7 +54,13 @@
 #        segment. One fdatasync on each remaining segment, and exactly TWO fsyncs
 #        of the directory (the discard's and step 5's). The parent fsync follows
 #        BOTH.
-#   Cases 2–5 all assert the parent fsync the same way (exactly one, last).
+#   6. REOPEN, SEALED SLACK — cases 2–5 use sealed segments that are exactly
+#        full, where a zeroing of `[X, segment_size)` would be empty and so could
+#        not be seen. Here the payload is 180 bytes (a 200-byte frame; 20 fill a
+#        segment and leave 32 zero bytes, a clean end INSIDE each sealed segment),
+#        50 records (20 + 20 + 10): the same assertions as case 2 — in
+#        particular NO pwrite64 on a sealed segment (D12).
+#   Cases 2–6 all assert the parent fsync the same way (exactly one, last).
 #
 # Needs only strace + python3 — no privileges, no specific filesystem — so it runs
 # per-PR (.github/workflows/ci.yml). A missing strace is a FAILURE, never a skip.
@@ -89,16 +95,16 @@ PAYLOAD=200   # frames to 224 bytes; 18 records fill a 4096-byte segment exactly
 
 # run <dir> <total> <batch>: an untraced workload run (used to populate a log).
 run() {
-  "$BIN" "$1" stdout "$2" "$3" "$PAYLOAD" >/dev/null 2>&1 \
+  "$BIN" "$1" stdout "$2" "$3" "${4:-$PAYLOAD}" >/dev/null 2>&1 \
     || die "populating $1 failed (workload exited non-zero)"
 }
 
-# trace_run <tag> <dir> <total> <batch>: one traced workload run, into
+# trace_run <tag> <dir> <total> <batch> [payload]: one traced workload run, into
 # $WORK/trace_<tag>.txt.
 trace_run() {
-  local tag="$1" dir="$2" total="$3" batch="$4"
+  local tag="$1" dir="$2" total="$3" batch="$4" payload="${5:-$PAYLOAD}"
   strace -y -f -e trace=openat,fsync,fdatasync,pwrite64,exit_group -o "$WORK/trace_${tag}.txt" \
-    "$BIN" "$dir" stdout "$total" "$batch" "$PAYLOAD" >/dev/null 2>&1 \
+    "$BIN" "$dir" stdout "$total" "$batch" "$payload" >/dev/null 2>&1 \
     || die "${tag}: the traced workload exited non-zero (see $WORK/trace_${tag}.txt)"
 }
 
@@ -208,7 +214,8 @@ if case == "cold":
         fail(f"a cold start's syncs changed: (fdatasync of the segment, fsync of "
              f"dir, fsync of dir's parent) = {got}, expected (2, 1, 1) — create + "
              f"one commit, the cold-start dir fsync, the §8.4.1 parent fsync")
-elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard"):
+elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard",
+              "reopen-sealed-slack"):
     want_segments = 2 if case == "reopen-empty-active" else 3
     if len(on_disk) != want_segments:
         fail(f"fixture broken: expected {want_segments} segments on disk after the "
@@ -236,8 +243,18 @@ elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard"):
     #   reopen / reopen-discard: segment 37 holds 9 records      => X = 64 + 9*224
     #   reopen-empty-active:     header only                     => X = 64
     #   reopen-torn:             record 45 (the 9th) is invalid  => X = 64 + 8*224
+    #   reopen-sealed-slack:     segment 41 holds 10 200-byte frames => X = 64 + 10*200
     want_x = {"reopen": 64 + 9 * FRAMED, "reopen-discard": 64 + 9 * FRAMED,
-              "reopen-empty-active": 64, "reopen-torn": 64 + 8 * FRAMED}[case]
+              "reopen-empty-active": 64, "reopen-torn": 64 + 8 * FRAMED,
+              "reopen-sealed-slack": 64 + 10 * 200}[case]
+    if case == "reopen-sealed-slack":
+        # Anti-vacuity: each sealed segment really has a clean end before its
+        # last byte (20 frames of 200 bytes end at 4064), with zeros after it.
+        for seg in on_disk[:-1]:
+            tail = open(seg, "rb").read()[64 + 20 * 200:]
+            if len(tail) != 32 or any(tail):
+                fail(f"fixture broken: {os.path.basename(seg)} does not end in 32 zero "
+                     f"bytes after 20 records")
     aw = writes_on(active)
     if not aw:
         fail(f"no pwrite64 on the active segment {os.path.basename(active)}: every "
@@ -363,6 +380,13 @@ cp "$MULTI/$SEG1" "$MULTI/$SEG19" "$MULTI/$SEG37" "$DISCARD/"
 : > "$DISCARD/$(printf '%020d.wal' 46)"
 trace_run reopen_discard "$DISCARD" 45 9
 check reopen-discard "$WORK/trace_reopen_discard.txt" "$DISCARD" || fail=1
+
+log "case 6 REOPEN, SEALED SLACK: three segments of 200-byte frames (20 + 20 + 10 records); each sealed segment has a clean end 32 bytes before its end"
+SLACK="$ROOT/slack/wal"
+mkdir -p "$SLACK"
+run "$SLACK" 50 10 180
+trace_run reopen_slack "$SLACK" 50 10 180
+check reopen-sealed-slack "$WORK/trace_reopen_slack.txt" "$SLACK" || fail=1
 
 [ "$fail" -eq 0 ] || die "§8.1 step 5 K2 / §8.2.1 N4 (open zeroes the active tail and syncs the recovered log) FAILED — see the case output above."
 
