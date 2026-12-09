@@ -118,6 +118,11 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-09): #72 (F2 fix) MERGED to `main` as `48b6c61` (squash, rewritten message), on the owner's instruction.**
+  - **Owner decision (2026-12-09):** `TailState` stays an exhaustive enum (no `#[non_exhaustive]`); adding a variant is a breaking change. The agent's follow-up commit `0afa50a` touched seven files: the attribute, the catch-all arms in `tests/book_examples.rs` and the F3 fuzz target, and docs.
+  - **Re-run by the reviewer on `0afa50a`:** root 219 (222 with `fuzzing`), clippy (both), fmt, `cargo +nightly fuzz build`. CI all green incl. macOS and the LazyFS gate. Not re-run on that head: LazyFS and strace scripts locally (code paths unchanged).
+  - **Fuzz clock:** F1 `recovery` resets to `48b6c61`; F2, F3, F4 carry over. `fuzz-gate.yml` still has one baseline for all targets (follow-up).
+  - **Next:** the small-findings kickoff (F5, F8, F10, F11, F7 / F9 docs, issue #70, the two-write FIFO command, the leftover `VIOLATION(F2)` wording, the per-target fuzz baseline).
 - **LATEST (2026-12-05, kickoff N review): #72 (F2 fix: every recovering `open` verifies, zeroes and reports the active segment's tail) APPROVED at `10893fa` — ready for the owner to merge.**
   - **Run by the reviewer:** root 219 (222 with `fuzzing`), clippy (both), fmt, the three strace scripts; LazyFS on a local mount: gate 7 + 4 + 4, torn cases 12 of 12 against the manifest (the five F2 cases are `PASS`). CI 25/25 incl. macOS.
   - **14 reviewer mutations** (`docs/mutation-rows/seed/m72.py`): 13 caught. "Zero only when found" and "zeroing from X + 8" fail the strace script only; "active segment not synced" fails the strace script and three LazyFS tests, not `cargo test`. **Survives, accepted:** a verify-read error swallowed (no test injects a read error).
