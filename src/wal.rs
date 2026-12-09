@@ -45,7 +45,6 @@ pub struct RecoveryReport {
 /// the end of records to the end of the segment and synced it before it
 /// returned (§8.2.1, §8.1 step 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum TailState {
     /// The tail ended cleanly (sentinel / end of records) and nothing non-zero
     /// followed it; no truncation.

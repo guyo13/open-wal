@@ -67,15 +67,14 @@ match report.tail_state {
              first stale byte at {first_stale}"
         );
     }
-    // `TailState` is `#[non_exhaustive]`.
-    other => eprintln!("tail state: {other:?}"),
 }
 ```
 
 A `TruncatedAt` tail is *normal* after a crash and worth logging, but requires
 no action: nothing at or below any previously returned `durable_lsn` was lost.
 
-`TailState` is `#[non_exhaustive]`: keep a wildcard arm in your `match`.
+`TailState` is an exhaustive enum: match every variant and the compiler tells
+you when a release adds one (which is therefore a breaking change).
 
 ## `StaleBytesCleared` — what it means for an operator
 

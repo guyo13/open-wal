@@ -185,8 +185,6 @@ fn recovery_report() -> Result<(), open_wal::WalError> {
                  first stale byte at {first_stale}"
             );
         }
-        // `TailState` is `#[non_exhaustive]`.
-        other => eprintln!("tail state: {other:?}"),
     }
     // --- end snippet ---
     assert_eq!(report.tail_state, TailState::Clean);

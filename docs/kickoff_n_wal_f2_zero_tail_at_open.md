@@ -105,7 +105,7 @@ StaleBytesCleared {
   read is needed there).
 - If you think a different shape is better (a field on `RecoveryReport`, a different name),
   propose it in the PR but build this one.
-- Make `TailState` `#[non_exhaustive]` in the same change, and say so in the changelog.
+- ~~Make `TailState` `#[non_exhaustive]` in the same change, and say so in the changelog.~~ **Reversed by owner decision, 2026-12-09:** `TailState` stays an exhaustive enum (the owner prefers the compiler check and accepts a breaking release whenever a variant is added). The attribute and the catch-all arms it required were removed on the PR branch.
 - **What the report means (use this wording in the spec and the book; do not write "the log
   is intact"):** non-zero bytes followed the end of records in the active segment and were
   erased. Nothing at or below the reported `durable_lsn` was removed. Three known causes:
@@ -145,8 +145,8 @@ needed, the recovery call site), `src/lib.rs` (the `fuzzing` accessor's mapping 
   only: extend it to capture offset and length. Keep every existing assertion about sealed
   segments (no `pwrite64`, exactly one `fdatasync` each).
 - `tests/book_examples.rs` (line ~165) and `book/src/recovery.md` (line ~52): an exhaustive
-  `match` on `TailState` no longer compiles. Add the `StaleBytesCleared` arm (and a wildcard
-  where the language now requires one); keep book and test in step.
+  `match` on `TailState` no longer compiles. Add the `StaleBytesCleared` arm (no wildcard:
+  the enum is exhaustive, owner decision 2026-12-09); keep book and test in step.
 - `fuzz/fuzz_targets/structure.rs` (two exhaustive matches): add the arm. F3 builds a valid
   dense segment plus one localized mutation, so the new variant must not occur: make it an
   oracle failure (the critic ran 8,000 runs with a panic there, none hit). If you find a

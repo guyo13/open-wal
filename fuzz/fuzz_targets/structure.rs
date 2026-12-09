@@ -213,7 +213,6 @@ fuzz_target!(|s: Scenario| {
                     TailState::StaleBytesCleared { .. } => {
                         panic!("D4: corrupt last record reported as stale bytes after a clean end")
                     }
-                    other => panic!("unexpected tail state {other:?}"),
                 }
             }
         }
@@ -338,7 +337,6 @@ fn dup_max_case(s: &Scenario, cfg: WalConfig) {
             TailState::StaleBytesCleared { .. } => {
                 panic!("control: stale bytes reported after a run followed only by zeros")
             }
-            other => panic!("control: unexpected tail state {other:?}"),
         }
         // Dense, byte-identical base..=u64::MAX (no `durable + 1` arithmetic).
         let got = replay(&wal);
