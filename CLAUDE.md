@@ -118,6 +118,18 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-09, kickoff O): the small-findings kickoff is DRAFTED and critiqued once. NOT dispatched: waits on the owner's yes to the F10 rule.** File: `docs/kickoff_o_wal_small_findings.md`.
+  - **Items, one commit each:** F11 (`FsyncFailed(io::Error)`), F5 (reader bounded by `durable_lsn` at creation), F10, F8 (macOS directory sync), F7 / F9 docs, repairs (issue #70, per-target fuzz baseline, `VIOLATION(F2)` wording).
+  - **F10 as drafted differs from the owner's wording:** any non-zero byte after the header of an invalid-header highest file is fatal; an all-zero body is renamed to `<name>.wal.discarded`. A valid-record scan costs about `segment_size / 8 × max_record_size` bytes of CRC in the worst case.
+  - **Critique pass 1** (independent, with prototypes on `main`): 1 blocker, 5 majors, all folded in:
+    - the reader bound breaks the replica's T8b precondition (`poisoned_primary.rs` reads above `durable_lsn` with `reader_from`) ⇒ one authorized edit, script added to the gates;
+    - the issue #70 move needs the child stub and helpers too; the flake shows only when the whole binary is looped (critic: 2 of 300 on `main`, 0 of 600 after);
+    - **the "two-write FIFO command" recorded in earlier entries is wrong for the three LazyFS files:** `writeln!` with a literal issues one `write` (straced on two toolchains). Kept as a consistency edit only;
+    - the strace script traces no rename or unlink ⇒ it gains both;
+    - a first-chunk-only verify read survives at 64 KiB segments ⇒ pinned test configuration;
+    - `reader_at` has two construction paths ⇒ a second `reader_at` case.
+  - **Critic's prototype** (bound, F10 rule and rename applied together): root 219 (222), replica 168, harness 33; F5 reproduced on `main` under the shim (reader yields 1–6 with `durable = 3`).
+  - **Not checked by the critic:** LazyFS on the prototype, anything on macOS, MSRV, fuzz.
 - **LATEST (2026-12-09): #72 (F2 fix) MERGED to `main` as `48b6c61` (squash, rewritten message), on the owner's instruction.**
   - **Owner decision (2026-12-09):** `TailState` stays an exhaustive enum (no `#[non_exhaustive]`); adding a variant is a breaking change. The agent's follow-up commit `0afa50a` touched seven files: the attribute, the catch-all arms in `tests/book_examples.rs` and the F3 fuzz target, and docs.
   - **Re-run by the reviewer on `0afa50a`:** root 219 (222 with `fuzzing`), clippy (both), fmt, `cargo +nightly fuzz build`. CI all green incl. macOS and the LazyFS gate. Not re-run on that head: LazyFS and strace scripts locally (code paths unchanged).

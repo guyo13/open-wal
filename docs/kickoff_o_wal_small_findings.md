@@ -1,6 +1,6 @@
 # Kickoff O — WAL small findings (audit F5, F8, F10, F11; F7 / F9 docs; test and CI repairs)
 
-**STATUS: DRAFT (2026-12-09). Not dispatched. Waits on one independent critique and the owner's yes to the F10 rule below.**
+**STATUS: DRAFT (2026-12-09), critiqued once (1 blocker, 5 majors, all folded in). Not dispatched. Waits on the owner's yes to the F10 rule below.**
 
 Base: `main` at `48b6c61` or later. Branch: `claude/wal-small-findings`. One PR. Do not merge it.
 
@@ -8,7 +8,7 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 
 ## Rules for this PR
 
-- Six items, each small. Build and commit them **in the order below, one commit per item**, so each can be reviewed and reverted alone.
+- Six items, each small. Build and commit them **in the order below, one commit per item**, so each can be reviewed and reverted alone. Each item's spec, book and changelog edits go **in that item's commit** (item 5 holds only the documentation that belongs to no code item).
 - Run the whole suite green on unmodified `main` before the first edit, and say so in the PR.
 - Never weaken a test. Edits to existing test files are allowed only where this file says so.
 - No change to `append`, `commit`'s write / split / roll logic, `recover_segment`, `classify`, `record::decode`, the sentinel rule or the on-disk format. If an item seems to need one, stop and report.
@@ -27,7 +27,10 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 - `Display` prints the OS error after the existing text. `Error::source()` returns it.
 - Poison behaviour is unchanged: the handle is poisoned exactly where it is today, and later calls still return `Poisoned`.
 
-**Authorized edits to existing tests:** the mechanical pattern change `WalError::FsyncFailed` ⇒ `WalError::FsyncFailed(_)` wherever it is matched (root tests, `crates/`, fuzz targets, book, book example tests). Nothing else in those files.
+**Authorized edits outside `src/`:**
+- the mechanical pattern change `WalError::FsyncFailed` ⇒ `WalError::FsyncFailed(_)` wherever it is matched (root tests, `crates/`, the book). Nothing else in those files;
+- `crates/open-wal-replica/src/error.rs` constructs the variant in a test (about line 211): build it with `io::Error::other(..)`;
+- `docs/mutation-rows/seed/m_k.py` and `m_n.py` substitute the literal text `.map_err(|_| WalError::FsyncFailed)?`. Do not edit them; add one line to `docs/mutation-rows/README.md` saying those two scripts apply to their own commits only.
 
 **Tests.**
 - O1a: in `tests/fsync_fault_gate.rs` (runs under `scripts/m8/fsync-fault.sh`), every case that today expects `FsyncFailed` also asserts `raw_os_error() == Some(EIO)`. This is an added assertion, not a replacement.
@@ -52,10 +55,10 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 - No allocation is added to `next` (`tests/zero_alloc.rs` and `tests/zero_alloc_position.rs` pass unedited).
 
 **Tests** (new file `tests/reader_durable_bound.rs` for the shim-free one; the shim ones go in `tests/fsync_fault_gate.rs`).
-- O2a (under the EIO shim): 3 records committed; 3 more appended; the commit's sync fails ⇒ `FsyncFailed`. On the same handle: `reader_from(Lsn(0))` yields exactly 1–3; `durable_lsn() == 3`. Before the assertion, prove from the file image that records 4–6 are on the file and CRC-valid (otherwise the test is vacuous).
-- O2b (under the EIO shim): a split batch whose **second** segment's sync fails: the reader yields exactly up to the first segment's last record, and never opens a record of the second segment. Prove from the images that the second segment holds valid records.
+- O2a (under the EIO shim): 3 records committed; a `ReaderPos` taken at the end of the log; 3 more appended; the commit's sync fails ⇒ `FsyncFailed`. On the same handle: `reader_from(Lsn(0))` yields exactly 1–3 and then `position() == None`; `reader_at(pos)` yields nothing and then `position() == None`; `durable_lsn() == 3`. Before the assertions, prove from the file image that records 4–6 are on the file and CRC-valid (otherwise the test is vacuous).
+- O2b (under the EIO shim): a `ReaderPos` taken at the end of the first segment before the commit; then a split batch whose **second** segment's sync fails. The reader yields exactly up to the first segment's last record and **yields no record of the second segment** (it does open that segment and read its first record: that is how it meets the bound); `position() == None` afterwards. `reader_at(pos)` yields nothing: after the roll that position names the new segment's base, so it is built by `reader_at`'s rule 2 (`Reader::new`), the path O2a's position (rule 4, `Reader::new_at`) does not reach. Prove from the images that the second segment holds valid records.
 - O2c (no shim): property or table test that on healthy handles `reader_from` yields exactly `from..=durable` across segment boundaries, and that `position()` at the end is `Some` and resumes to an empty stream. This pins "no behaviour change when nothing is above `B`".
-- The replica suites (`-p open-wal-replica`, `-p open-wal-replica-harness`) pass unedited.
+- The replica suites (`-p open-wal-replica`, `-p open-wal-replica-harness`) pass unedited, **with one authorized exception:** `crates/open-wal-replica/tests/poisoned_primary.rs` (T8b, `#[ignore]`, run by `scripts/replica/poisoned-primary.sh` and the CI job `replica — T8b under the EIO shim`) proves its precondition with `wal.reader_from(Lsn(durable + 1))` and asserts it sees at least one record. With the bound that reader yields nothing and both tests fail (critic, by prototype). Replace that precondition with a check of the segment's bytes (decode the records from the file image), keep `exposed >= 1`, and correct the header comment that says `reader_from` exposes them. Nothing else in that file.
 
 **Mutation rows.**
 | Mutation | Must fail |
@@ -63,7 +66,8 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 | bound check removed | O2a, O2b |
 | bound is `B + 1` | O2a |
 | bound taken from `last_lsn` (the staged watermark) instead of `durable_lsn` | O2a |
-| bound applied in `reader_from` only | a `reader_at` case in O2a (add one: a genuine position taken before the failed commit) |
+| bound applied in `reader_from` only | the `reader_at` cases of O2a and O2b |
+| bound missing on `reader_at`'s rule-2 path only | O2b's `reader_at` case |
 | stopping at the bound leaves `position()` `Some` | O2a |
 | bound `B − 1` | O2c |
 
@@ -81,16 +85,20 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 3. Size ≥ 64 ⇒ read `[64, segment_size)` once with `segment::first_nonzero`. **All zero ⇒ incomplete create. Any non-zero byte ⇒ fatal `BadSegmentHeader`.**
 4. An incomplete create is **renamed** to `<name>.discarded` in the same directory (replacing an older file of that name), then the directory is fsynced. It is never unlinked. `<20 digits>.wal.discarded` is not matched by segment discovery, is never touched by recovery or `checkpoint`, and is the operator's to delete.
 
-**Note for the owner (deviation).** The decision says "holds a valid record". Finding a valid record anywhere means a decode attempt at every 8-aligned offset; on arbitrary bytes that is up to `segment_size / 8` CRC computations of up to `max_record_size` bytes each, which is not a bounded cost for `open` (D11). "Any non-zero byte after the header" is one sequential read, and it is stricter: a real incomplete create is always all zero there, because `segment::create` writes and syncs the header before any record can be written. What it costs: on a file system that can expose stale blocks in a newly extended file (the F7 configurations, unsupported), a crashed create now fails `open` with `BadSegmentHeader` where today it is discarded. Nothing is deleted in either case.
+**Note for the owner (deviation).** The decision says "holds a valid record". Finding a valid record anywhere means a decode attempt at every 8-aligned offset; the length bound is checked before the CRC, but bytes with a small length field still pay a CRC, so the worst case is about `segment_size / 8 × max_record_size` bytes of CRC. That is bounded but impractical for `open`. "Any non-zero byte after the header" is one sequential read, and it is stricter: a real incomplete create is always all zero there, because `segment::create` writes and syncs the header before any record can be written. What it costs: on a file system that can expose stale blocks in a newly extended file (the F7 configurations, unsupported), a crashed create now fails `open` with `BadSegmentHeader` where today it is discarded. Nothing is deleted in either case. The critic walked every state a crash inside `segment::create` can leave (size 0; full size, all zero; full size with a torn or complete header and a zero body; on the zero-fill path, a short all-zero file, which `first_nonzero` reads as zero): none has a non-zero body, on `fallocate` file systems and on LazyFS alike.
 
-**Tests** (extend the existing `wal.rs` discard tests; new cases, no existing assertion removed. Where an existing test asserts the file is **gone**, it now asserts the `.wal` name is gone and `.wal.discarded` exists with identical bytes: authorized edit).
+**Limits to state in the spec and the book:** a `.discarded` file is full size, one accumulates per crashed create at a distinct base, and nothing reclaims it; a file longer than the configured `segment_size` is checked only up to `segment_size`; if `<name>.wal.discarded` exists as a directory the rename fails and `open` returns `Io`.
+
+**Test configuration:** `first_nonzero` reads in 64 KiB chunks and the `wal.rs` unit-test `cfg()` has a 64 KiB segment, so one chunk covers the whole body. O3a, O3b and O3c use `segment_size ≥ 4 × 64 KiB`.
+
+**Tests** (extend the existing `wal.rs` discard tests; new cases, no existing assertion removed. The existing "the file is gone" assertions still hold after a rename; add next to them that `.wal.discarded` exists with the original bytes: an addition, authorized).
 - O3a: header invalid, first slot zero, a CRC-valid record at a later offset ⇒ `BadSegmentHeader`; the file is untouched (bytes identical, same name).
-- O3b: header invalid, one non-zero byte in the last byte of the file ⇒ `BadSegmentHeader`.
+- O3b: header invalid, one non-zero byte at `segment_size − 1` ⇒ `BadSegmentHeader`; a second case with the byte in a middle chunk.
 - O3c: header invalid, rest zero ⇒ `open` succeeds on the previous segment; `<name>.wal.discarded` holds the original bytes; a second `open` is clean and does not touch the `.discarded` file.
 - O3d: size-0 highest file ⇒ renamed, not unlinked.
 - O3e: an older `.discarded` of the same name is replaced.
 - O3f: `checkpoint` and a later roll to the same base never touch or collide with the `.discarded` file. (A roll can recreate the same base name; show it works.)
-- `scripts/m8/open-sync-presence.sh` discard case: update its expectation from `unlink` to `rename` (authorized), still two directory fsyncs.
+- `scripts/m8/open-sync-presence.sh` discard case (authorized edit): the script traces no rename or unlink today and passes unedited with either. Add `rename,renameat,renameat2,unlink,unlinkat` to the trace and assert, in the discard case: exactly one rename of the highest `.wal` to the same name plus `.discarded`; no unlink of any `.wal`; the rename before the first directory fsync; still two directory fsyncs. The other cases assert no rename and no unlink.
 - The SIGKILL sweeps (`tests/process_crash.rs`, `tests/seeded_process_crash.rs`) pass unedited: a kill inside `segment::create` still recovers.
 
 **Mutation rows.**
@@ -98,10 +106,11 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 |---|---|
 | only the first record slot is examined (today's rule) | O3a, O3b |
 | verify read stops before the last chunk | O3b |
-| unlink instead of rename | O3c, O3d |
+| verify read covers the first chunk only | O3b (both cases) |
+| unlink instead of rename | O3c, O3d, the strace discard case |
 | rename without the directory fsync | the strace discard case |
 | non-zero content ⇒ rename aside instead of fatal | O3a, O3b |
-| size-0 file ⇒ fatal | O3d and the SIGKILL sweeps |
+| size-0 file ⇒ fatal | O3d and `wal::tests::v7_crash_after_create_before_fallocate_recovers` |
 
 ---
 
@@ -112,7 +121,8 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 **This cannot be verified in the sandbox.** It is verified by the `H4 Half A (macOS F_FULLFSYNC routing/smoke)` CI job on the PR. A directory descriptor is read-only, and whether `F_FULLFSYNC` accepts it is not established here. **If that job fails with an errno from the directory call, stop and report the errno. Do not add a fallback on your own.**
 
 - O4: in `tests/macos_fullfsync.rs` (macOS only), a test that opens a WAL in a fresh nested directory, commits across a roll, checkpoints, and reopens: every one of those paths goes through `fsync_dir_file`.
-- State in the PR that the owner-run `dtruss` proof (H4 Half B) will now show more `F_FULLFSYNC` calls, and that nobody has re-run it.
+- The owner-run `dtruss` proof (H4 Half B, `tests/macos_fullfsync.rs`, `#[ignore]`) passes on **any** `F_FULLFSYNC` line. After this item the directory calls satisfy it even if the data sync regressed to plain `fsync`. Tighten it (authorized edit): require an `F_FULLFSYNC` on the descriptor of a `.wal` file, and separately one on a directory descriptor. Nobody can run it from the sandbox or in CI; say so, and say the owner's earlier run does not cover the new assertion.
+- Whether an unsupported file system returns `EINVAL` for `F_FULLFSYNC` on a directory, as Linux does for `fsync`, is not known. Leave `fsync_parent_of`'s tolerance matching on `EINVAL` only and state this as not verified.
 - The `EINVAL` tolerance of `fsync_parent_of` (§8.4.1) stays as it is on both platforms.
 
 No mutation row can be observed off macOS. Say so.
@@ -131,15 +141,15 @@ No mutation row can be observed off macOS. Say so.
 
 ## Item 6 — test and CI repairs
 
-1. **Issue #70** (`tests/parent_dir_fsync.rs`): the test that spawns a child (`f1_bare_relative_directory_name`) moves, unchanged, to its own file `tests/parent_dir_fsync_child.rs`, so no other test in the binary holds a `LOCK` descriptor across its `fork`. Show the flake first (the `f1_pre_existing_empty_directory…` test in a loop on `main`, with a count), then the same loop after. If you cannot reproduce it on `main`, say so and still make the move.
-2. **FIFO command in one `write`:** `tests/lazyfs_gate.rs`, `tests/lazyfs_v7.rs`, `tests/lazyfs_recovered_tail.rs` send `lazyfs::clear-cache` with `writeln!`, which can issue two writes; LazyFS can read between them. Replace with one `write_all(b"lazyfs::clear-cache\n")`, as `tests/lazyfs_torn.rs` already does. Run `scripts/lazyfs-gate.sh` (mount / run / unmount) and report the counts.
-3. **Per-target fuzz baseline** (`.github/workflows/fuzz-gate.yml`): replace the single `format_baseline` input with one per target: `recovery` = `48b6c61`, `structure` = `d844d5f`, `decode` = `2b198e7`, `model` = `2b198e7`. The ancestry check runs for each; the evidence JSON records each target's own baseline. Update `fuzz/README.md` and spec §14.13 to match. Run `actionlint`. Nobody can run this workflow from the sandbox; say so.
+1. **Issue #70** (`tests/parent_dir_fsync.rs`): the spawner `f1_bare_relative_directory_name` re-executes the test binary with `--exact f1_bare_relative_child`. Move the spawner, its child stub and the helpers they need (`CHILD_ENV`, `cfg()`, `write_reopen_replay`; duplicate a helper the remaining tests also use) to a new file `tests/parent_dir_fsync_child.rs`, bodies unchanged, and fix the imports in both files. Then no other test holds a `LOCK` descriptor across the `fork`. Show the flake first by looping the **whole test binary** on `main` (a single filtered test cannot race; the critic saw 2 failures in 300 runs, `reopen: Locked`), then the same loop on both binaries after (critic's prototype: 0 in 600).
+2. **FIFO command, consistency only:** `tests/lazyfs_gate.rs`, `tests/lazyfs_v7.rs`, `tests/lazyfs_recovered_tail.rs` send the command with `writeln!(f, "lazyfs::clear-cache")`. The critic straced it on two toolchains: a literal with no argument issues **one** `write`; only the interpolated form issues two. So there is no race in these three files. Replace with `write_all(b"lazyfs::clear-cache\n")` anyway, so the single write does not depend on how `writeln!` expands, and correct the comment in `tests/lazyfs_torn.rs` (about line 622) to say which form issues two writes. Do not describe this as a fix. Run `scripts/lazyfs-gate.sh` (mount / run / unmount) and report the counts.
+3. **Per-target fuzz baseline** (`.github/workflows/fuzz-gate.yml`): replace the single `format_baseline` input with one per target: `recovery` = `48b6c61`, `structure` = `d844d5f`, `decode` = `2b198e7`, `model` = `2b198e7`. The ancestry check runs for each; the evidence JSON records each target's own baseline. Update `fuzz/README.md` and spec §14.13 to match. The gate still runs all four targets for the full hours whatever the baselines say; do not change that. Run `actionlint`. Nobody can run this workflow from the sandbox; say so.
 
 ---
 
 ## Gates before the PR
 
-`cargo test` and `--features fuzzing`; clippy `--all-targets -D warnings` (both); fmt; MSRV 1.85 check (both); `cargo bench --no-run`; `cargo +nightly fuzz build` and the four smoke runs at the CI counts; `-p open-wal-replica` and `-p open-wal-replica-harness` tests; the three strace scripts; `scripts/m8/fsync-fault.sh`; `scripts/lazyfs-gate.sh` and `scripts/lazyfs-torn.sh run`; `shellcheck`; `actionlint`. List separately what was not run and why.
+`cargo test` and `--features fuzzing`; clippy `--all-targets -D warnings` (both); fmt; MSRV 1.85 check (both); `cargo bench --no-run`; `cargo +nightly fuzz build` and the four smoke runs at the CI counts; `-p open-wal-replica` and `-p open-wal-replica-harness` tests; `scripts/replica/poisoned-primary.sh run` and `scripts/replica/reseed-dirops.sh`; the three strace scripts; `scripts/m8/fsync-fault.sh`; `mdbook build` if installed; `scripts/lazyfs-gate.sh` and `scripts/lazyfs-torn.sh run`; `shellcheck`; `actionlint`. List separately what was not run and why.
 
 **Fuzz clock (designer decision):** item 3 changes which files `open` accepts, a path F1 `recovery` reaches ⇒ F1 resets again to this PR's merge commit (text only; the per-target default is updated after merge). F2, F3, F4 carry over.
 
