@@ -209,9 +209,12 @@ jobs:
     # before it reports `durable_lsn` (D1, D3). Straces an `open` that recovers and
     # does nothing else, over a three-segment log and over a log whose active
     # segment is empty: exactly one fdatasync on each `.wal`, exactly one fsync of
-    # the directory, no pwrite64 on any `.wal`; over a torn-tail log (the sync is
-    # unconditional) and the §8.4 discard path; plus a cold-start control whose
-    # syncs must be what they were before the rule. Every reopen case also asserts
+    # the directory, no pwrite64 on any SEALED `.wal`; over a torn-tail log (the
+    # sync is unconditional), the §8.4 discard path and a log whose sealed segments
+    # have slack; plus a cold-start control whose syncs and writes must be what
+    # they were before the rule. §8.2.1 / §14.4j N4 (D10): in every reopen case the
+    # ACTIVE segment is zeroed from the end of records to segment_size, also when
+    # that tail is already zero, and its one fdatasync follows the last pwrite64. Every reopen case also asserts
     # §8.4.1 rule 3: exactly one fsync of dir's PARENT, as the last sync of `open`
     # (after every `.wal` sync and after the last fsync of dir). The data half also has a
     # behavioural power-loss test (K1, in the LazyFS gate); the directory fsync is
@@ -226,7 +229,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install strace
         run: sudo apt-get update -y && sudo apt-get install -y strace
-      - name: open-sync presence (one sync per recovered segment + one dir fsync, then one parent fsync last; cold start unchanged)
+      - name: open-sync presence (active tail zeroed to EOF, then one sync per recovered segment + one dir fsync, then one parent fsync last; cold start unchanged)
         run: scripts/m8/open-sync-presence.sh
 
   book:

@@ -9,18 +9,14 @@
 //! The same states are reached through LazyFS `torn-op` / `torn-seq` by
 //! `tests/lazyfs_torn.rs` (`scripts/lazyfs-torn.sh`).
 //!
-//! # The two `known_failing_f2_…` tests
+//! # The two `f2_…` tests
 //!
 //! They assert the contract (D10: no stale record is ever resurrected; D6:
-//! replay returns exactly what was appended) and **the contract does not hold
-//! today**. They are marked `#[should_panic(expected = "AUDIT-F2:")]`:
-//!
-//! - they are **green while the defect exists** (the D10 assertion fails with a
-//!   message that starts with that tag);
-//! - they go **red when the defect is fixed** (no panic), which is the signal
-//!   to remove the attribute;
-//! - they go **red on any other failure** (every other assertion panics with a
-//!   message that does not contain the tag).
+//! replay returns exactly what was appended). Until kickoff N they were
+//! `known_failing_f2_…` and `#[should_panic(expected = "AUDIT-F2:")]`: a pinned
+//! reproduction of audit finding F2. Every recovering `open` now zeroes the
+//! active segment from the end of records to EOF (§8.2.1), so they pass, and a
+//! failure with the `AUDIT-F2:` tag means the defect is back.
 //!
 //! The tag is given to three things only (`torn_common::Outcome::F2`): stale
 //! bytes left beyond the write offset by a recovery that reported a clean tail;
@@ -33,9 +29,6 @@
 //! gives recovery another look at the tail: a "fix" that cleans only a window
 //! ahead of the write offset passes the first and fails the second (and the
 //! image assertion).
-//!
-//! A green `known_failing_f2_…` test is therefore **not** coverage of D10. It is
-//! a pinned reproduction of a violation.
 
 mod torn_common;
 
@@ -200,21 +193,20 @@ fn hole_longer_than_scan_bound_is_truncated_and_holds_m4() {
     assert_eq!(after.state, State::CleanNoStale, "{}", after.describe());
 }
 
-/// **Audit F2 (D10, D6). Known failing: green while the defect exists.**
+/// **Audit F2 (D10, D6). Fixed by kickoff N; was `known_failing_f2_…`.**
 ///
 /// The first 4 KiB block the batch touched, `[3136, 4096)`, did not persist;
 /// the rest of the batch did. The tear is on a 4096-byte file offset. Record
-/// 4's header is zero, so recovery reports a clean tail at 3136 and leaves
-/// records 5–13 in place. The first new record committed at 3136 is followed
-/// on disk by the old record 5, and the log bridges to the old timeline.
+/// 4's header is zero, so recovery sees a clean end at 3136. Before the fix it
+/// left records 5–13 in place: the first new record committed at 3136 was
+/// followed on disk by the old record 5, and the log bridged to the old
+/// timeline.
 ///
 /// The assertions are the contract's: recovery leaves nothing beyond the
 /// write offset; after `commit` returns `Ok(n)` the reader ends at `n`; a
-/// reopen reports `durable_lsn == n`. See the module docs for what
-/// `should_panic` means here.
+/// reopen reports `durable_lsn == n`.
 #[test]
-#[should_panic(expected = "AUDIT-F2:")]
-fn known_failing_f2_first_block_lost_resurrects_stale_records() {
+fn f2_first_block_lost_resurrects_stale_records() {
     let d = tempfile::tempdir().unwrap();
     let dir = wal_dir(&d);
     let cfg = cfg(64 * 1024, 8192);
@@ -231,7 +223,7 @@ fn known_failing_f2_first_block_lost_resurrects_stale_records() {
     enforce(verify(&d, &plan));
 }
 
-/// **Audit F2(b) (D10, D6). Known failing: green while the defect exists.**
+/// **Audit F2(b) (D10, D6). Fixed by kickoff N; was `known_failing_f2b_…`.**
 ///
 /// A crash inside recovery's own zeroing. The batch 4–83 lost `[4096, 16384)`;
 /// the next intact record (17, at 16448) is beyond the scan bound, so recovery
@@ -239,11 +231,11 @@ fn known_failing_f2_first_block_lost_resurrects_stale_records() {
 /// 64 KiB chunks in ascending order and syncs once at the end. A process crash
 /// after the first chunk leaves `[3136, 68672)` zero and records 68–83 intact
 /// (the segment is 256 KiB, so more than one chunk was owed). The next `open`
-/// sees a zero header at 3136, reports a clean tail, and never finishes the
-/// zeroing. Sixty-four new records later the log bridges to the old record 68.
+/// sees a zero header at 3136. Before the fix it reported a clean tail and never
+/// finished the zeroing; sixty-four new records later the log bridged to the
+/// old record 68.
 #[test]
-#[should_panic(expected = "AUDIT-F2:")]
-fn known_failing_f2b_crash_inside_zeroing_resurrects_stale_records() {
+fn f2b_crash_inside_zeroing_resurrects_stale_records() {
     let d = tempfile::tempdir().unwrap();
     let dir = wal_dir(&d);
     let cfg = cfg(256 * 1024, 8192);

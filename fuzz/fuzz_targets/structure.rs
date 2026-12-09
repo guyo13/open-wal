@@ -170,6 +170,14 @@ fuzz_target!(|s: Scenario| {
             let replay = replay(&wal);
             check_dense_prefix(&replay, base, report.durable_lsn.0, &origs);
 
+            // F3 builds a valid dense segment and applies one localized mutation:
+            // nothing non-zero can follow a clean end, so the report of kickoff N
+            // must never be raised here.
+            assert!(
+                !matches!(report.tail_state, TailState::StaleBytesCleared { .. }),
+                "stale bytes reported for a dense segment with one localized mutation: {:?}",
+                report.tail_state
+            );
             // Idempotence + durable zeroing (D7/D10): reopen must succeed, agree on
             // the watermarks, and present a clean tail.
             drop(wal);
@@ -200,6 +208,11 @@ fuzz_target!(|s: Scenario| {
                         assert_eq!(offset, off_m as u64, "D4: truncation offset wrong");
                     }
                     TailState::Clean => panic!("D4: corrupt last record not reported as truncated"),
+                    // A valid dense segment plus one localized mutation leaves
+                    // nothing non-zero beyond a clean end (kickoff N).
+                    TailState::StaleBytesCleared { .. } => {
+                        panic!("D4: corrupt last record reported as stale bytes after a clean end")
+                    }
                 }
             }
         }
@@ -319,6 +332,10 @@ fn dup_max_case(s: &Scenario, cfg: WalConfig) {
             TailState::TruncatedAt { offset, .. } => {
                 assert!((s.trailing_zeros as usize) < 20, "control: truncated despite a full zero header");
                 assert_eq!(offset, dup_off as u64, "control: torn tail must be at the end of the run");
+            }
+            // Only zeros (or nothing) follow the run in the control (kickoff N).
+            TailState::StaleBytesCleared { .. } => {
+                panic!("control: stale bytes reported after a run followed only by zeros")
             }
         }
         // Dense, byte-identical base..=u64::MAX (no `durable + 1` arithmetic).

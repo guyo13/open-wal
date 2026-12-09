@@ -80,6 +80,12 @@ so the next format change has a precedent:
   single-record decoder is byte-identical, and F4 has no seed so it cannot construct a
   `u64::MAX` log. The 24-CPU-h gate was met at `2b198e7` for all four; F1 + F3 re-run
   pending (~48 CPU-h). `fuzz-gate.yml` defaults `format_baseline` to `d844d5f`.
+- **Audit-F2 fix (kickoff N: every recovering `open` zeroes the active segment's tail)** —
+  no corpus regrow (no format, classifier or decoder change). Rule (designer decision
+  2026-12-05): the **F1 `recovery` clock resets to the merge commit of the F2 fix**;
+  F2 `decode`, F3 `structure` and F4 `model` carry over from their current baselines.
+  `fuzz-gate.yml` still has one `format_baseline` for all targets; a per-target
+  baseline is a follow-up after that merge.
 
 ## Coverage & regression trust model
 

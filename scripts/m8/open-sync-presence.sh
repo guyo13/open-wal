@@ -6,8 +6,10 @@
 # The regression guard for "when `open` recovers an existing log it syncs EVERY
 # retained segment and fsyncs the WAL directory before it reports `durable_lsn`"
 # (§8.1 step 5; D1, D3), and — test L1 — for "it then fsyncs the directory's
-# PARENT, as the last sync of `open`" (§8.4.1 rule 3; D1). It asserts the SYSCALL
-# TRACE of an `open` that recovers and then does nothing else.
+# PARENT, as the last sync of `open`" (§8.4.1 rule 3; D1), and — test N4 — for
+# "it zeroes the ACTIVE segment from the end of records to the end of the
+# segment, unconditionally, before that segment's one sync" (§8.2.1; D10). It
+# asserts the SYSCALL TRACE of an `open` that recovers and then does nothing else.
 #
 # SCOPE / BOUNDARY: this proves the syncs are ISSUED, once per segment and once
 # on the directory. The data half has a behavioural power-loss test too (K1,
@@ -21,29 +23,44 @@
 #   1. COLD (control) — pre-existing empty dir, 6 records in one commit:
 #        the syncs are what a cold start has always issued — 2 fdatasyncs of the
 #        one segment (create + the commit), 1 fsync of dir, 1 fsync of dir's
-#        parent. The rule adds nothing to a cold start.
+#        parent. The rule adds nothing to a cold start: its pwrite64 calls on
+#        the segment are exactly the header and the one commit (plus the
+#        whole-file zero fill where the file system has no fallocate).
 #   2. REOPEN, three segments — a log of 45 records (18 + 18 + 9) opened with
 #        total = 45, so the workload opens, appends nothing and exits:
-#        no segment is created; no pwrite64 on any `.wal`; exactly ONE fdatasync
-#        on EACH `.wal` in the directory; exactly ONE fsync of the directory;
+#        no segment is created; no pwrite64 on any SEALED `.wal`; on the ACTIVE
+#        segment, whose tail is already zero, pwrite64 calls that cover exactly
+#        [X, segment_size) (X = the end of records; contiguous, the first at X,
+#        the last ending at segment_size) — the zeroing is unconditional (N4);
+#        exactly ONE fdatasync on EACH `.wal` in the directory, the active
+#        segment's coming AFTER its last pwrite64; exactly ONE fsync of the directory;
 #        exactly ONE fsync of dir's parent, and it is the LAST sync event (after
 #        every `.wal` fdatasync and after the last fsync of the directory); every
 #        sync returns 0 and precedes exit.
 #   3. REOPEN, empty active segment — a full first segment plus a second segment
 #        that holds a valid header and no record (what a crash in `roll` leaves),
-#        opened with total = 18: the same assertions. The empty active segment
-#        must be synced too.
+#        opened with total = 18: the same assertions (X = 64). The empty active
+#        segment must be zeroed and synced too.
 #   4. REOPEN, TORN TAIL — the three-segment log with its last record corrupted,
 #        so recovery truncates and zeroes the active segment's tail (§8.2.1):
 #        the sync is UNCONDITIONAL — one fdatasync on each sealed segment, exactly
-#        two on the active segment (the zeroing's own and step 5's), one fsync of
-#        the directory, and pwrite64 on the active segment ONLY.
+#        ONE on the active segment (step 5's: recovery writes the zeros and does
+#        not sync them itself), after the zeroing's last pwrite64; one fsync of
+#        the directory; pwrite64 on the active segment ONLY, from the truncation
+#        point X = 1856 to segment_size.
 #   5. REOPEN, DISCARD — the three-segment log plus a zero-length highest `.wal`
 #        (a crashed segment create, §8.4): the file is unlinked and what was a
-#        sealed segment becomes the active one. One fdatasync on each remaining
-#        segment, no pwrite64, and exactly TWO fsyncs of the directory (the
-#        discard's and step 5's). The parent fsync follows BOTH.
-#   Cases 2–5 all assert the parent fsync the same way (exactly one, last).
+#        sealed segment becomes the active one and is zeroed like any active
+#        segment. One fdatasync on each remaining segment, and exactly TWO fsyncs
+#        of the directory (the discard's and step 5's). The parent fsync follows
+#        BOTH.
+#   6. REOPEN, SEALED SLACK — cases 2–5 use sealed segments that are exactly
+#        full, where a zeroing of `[X, segment_size)` would be empty and so could
+#        not be seen. Here the payload is 180 bytes (a 200-byte frame; 20 fill a
+#        segment and leave 32 zero bytes, a clean end INSIDE each sealed segment),
+#        50 records (20 + 20 + 10): the same assertions as case 2 — in
+#        particular NO pwrite64 on a sealed segment (D12).
+#   Cases 2–6 all assert the parent fsync the same way (exactly one, last).
 #
 # Needs only strace + python3 — no privileges, no specific filesystem — so it runs
 # per-PR (.github/workflows/ci.yml). A missing strace is a FAILURE, never a skip.
@@ -78,16 +95,16 @@ PAYLOAD=200   # frames to 224 bytes; 18 records fill a 4096-byte segment exactly
 
 # run <dir> <total> <batch>: an untraced workload run (used to populate a log).
 run() {
-  "$BIN" "$1" stdout "$2" "$3" "$PAYLOAD" >/dev/null 2>&1 \
+  "$BIN" "$1" stdout "$2" "$3" "${4:-$PAYLOAD}" >/dev/null 2>&1 \
     || die "populating $1 failed (workload exited non-zero)"
 }
 
-# trace_run <tag> <dir> <total> <batch>: one traced workload run, into
+# trace_run <tag> <dir> <total> <batch> [payload]: one traced workload run, into
 # $WORK/trace_<tag>.txt.
 trace_run() {
-  local tag="$1" dir="$2" total="$3" batch="$4"
+  local tag="$1" dir="$2" total="$3" batch="$4" payload="${5:-$PAYLOAD}"
   strace -y -f -e trace=openat,fsync,fdatasync,pwrite64,exit_group -o "$WORK/trace_${tag}.txt" \
-    "$BIN" "$dir" stdout "$total" "$batch" "$PAYLOAD" >/dev/null 2>&1 \
+    "$BIN" "$dir" stdout "$total" "$batch" "$payload" >/dev/null 2>&1 \
     || die "${tag}: the traced workload exited non-zero (see $WORK/trace_${tag}.txt)"
 }
 
@@ -102,12 +119,16 @@ parent = os.path.dirname(wal_dir)
 # Sync calls are matched whatever they return, so a failing one is seen too.
 FSYNC = re.compile(r'\bfsync\(\d+<([^>]+)>\)\s+= (-?\d+)')
 FDATA = re.compile(r'\bfdatasync\(\d+<([^>]+)>\)\s+= (-?\d+)')
-PWRITE = re.compile(r'\bpwrite64\(\d+<([^>]+)>')
+# pwrite64(fd<path>, "…"..., LENGTH, OFFSET) = RETURNED
+PWRITE = re.compile(r'\bpwrite64\(\d+<([^>]+)>, .*, (\d+), (\d+)\)\s+= (-?\d+)')
+SEGMENT_SIZE = 4096
+FRAMED = 224  # a 200-byte payload
 WALCREATE = re.compile(r'\bopenat\([^"]*"([^"]+\.wal)", [^)]*O_CREAT[^)]*\)\s+= \d+')
 WALOPEN = re.compile(r'\bopenat\([^"]*"([^"]+\.wal)", [^)]*\)\s+= \d+')
 EXIT = re.compile(r'\bexit_group\(')
 
 events = []  # (kind, path, rc) in trace order
+pw = {}      # event index of a pwrite -> (offset, length, returned)
 for line in open(trace, encoding="utf-8", errors="replace"):
     line = line.rstrip("\n")
     if EXIT.search(line):
@@ -118,6 +139,8 @@ for line in open(trace, encoding="utf-8", errors="replace"):
         m = rx.search(line)
         if m:
             rc = int(m.group(2)) if kind in ("fsync", "fdatasync") else 0
+            if kind == "pwrite":
+                pw[len(events)] = (int(m.group(3)), int(m.group(2)), int(m.group(4)))
             events.append((kind, os.path.normpath(m.group(1)), rc))
             break
 
@@ -126,7 +149,10 @@ def fail(msg):
     print(f"  dir    = {wal_dir}\n  parent = {parent}", file=sys.stderr)
     print("  ordered events:", file=sys.stderr)
     for i, (k, p, rc) in enumerate(events):
-        print(f"    {i:3d} {k:9s} {p} = {rc}", file=sys.stderr)
+        extra = ""
+        if i in pw:
+            extra = f"  offset={pw[i][0]} length={pw[i][1]} returned={pw[i][2]}"
+        print(f"    {i:3d} {k:9s} {p} = {rc}{extra}", file=sys.stderr)
     sys.exit(1)
 
 def in_dir(p):
@@ -157,6 +183,12 @@ other_wal_sync = [(k, p) for k, p, _ in events
 dir_fsyncs = sum(1 for k, p, _ in events if k == "fsync" and p == wal_dir)
 parent_fsyncs = sum(1 for k, p, _ in events if k == "fsync" and p == parent)
 wal_pwrites = [p for k, p, _ in events if k == "pwrite" and p.endswith(".wal")]
+if "pwrite64(" in open(trace, encoding="utf-8", errors="replace").read() and not pw:
+    fail("pwrite64 lines are in the trace but none parsed — the PWRITE pattern is broken")
+
+def writes_on(seg):
+    """[(event index, offset, length, returned)] of the pwrite64 calls on seg."""
+    return [(i, *pw[i]) for i, (k, p, _) in enumerate(events) if k == "pwrite" and p == seg]
 
 if case == "cold":
     # Control: what a cold start issued before the rule, pinned exactly.
@@ -166,13 +198,24 @@ if case == "cold":
     seg = on_disk[0]
     if not any(p == seg for p in wal_pwrites):
         fail("no pwrite64 on the segment — the pwrite trace is broken, so the "
-             "reopen cases' 'no pwrite64' check would be meaningless")
+             "reopen cases' pwrite64 checks would be meaningless")
+    # N4: a cold start writes the header and the commit, nothing else. (Where
+    # the file system has no fallocate, segment creation zero-fills the whole
+    # file first, §5.4.) In particular it does not zero the tail again.
+    got_w = [(off, ln) for _, off, ln, _ in writes_on(seg)]
+    header_and_commit = [(0, 64), (64, 6 * FRAMED)]
+    if got_w not in (header_and_commit, [(0, SEGMENT_SIZE)] + header_and_commit):
+        fail(f"a cold start's pwrite64 calls on the segment changed: (offset, length) "
+             f"= {got_w}, expected {header_and_commit} (the header and the one "
+             f"commit; a cold start does not zero the tail of the segment it just "
+             f"created)")
     got = (wal_fdatasync.get(seg, 0), dir_fsyncs, parent_fsyncs)
     if got != (2, 1, 1):
         fail(f"a cold start's syncs changed: (fdatasync of the segment, fsync of "
              f"dir, fsync of dir's parent) = {got}, expected (2, 1, 1) — create + "
              f"one commit, the cold-start dir fsync, the §8.4.1 parent fsync")
-elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard"):
+elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard",
+              "reopen-sealed-slack"):
     want_segments = 2 if case == "reopen-empty-active" else 3
     if len(on_disk) != want_segments:
         fail(f"fixture broken: expected {want_segments} segments on disk after the "
@@ -189,31 +232,68 @@ elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard"):
     elif opened != set(on_disk):
         fail(f"the open did not open exactly the segments on disk: opened "
              f"{short(opened)}, on disk {short(on_disk)}")
-    if case == "reopen-torn":
-        # Anti-vacuity: recovery really zeroed a torn tail, on the active segment.
-        if active not in wal_pwrites:
-            fail("no pwrite64 on the active segment — the fixture did not produce a "
-                 "torn tail, so this case proves nothing about a torn-tail open")
-        sealed_writes = [p for p in wal_pwrites if p != active]
-        if sealed_writes:
-            fail(f"pwrite64 on a SEALED segment ({short(sealed_writes)}): only the "
-                 f"active segment may be written, and only to zero its torn tail (D12)")
-    elif wal_pwrites:
-        fail(f"pwrite64 on a .wal during a clean reopen ({short(wal_pwrites)}): "
-             f"recovering a clean log must not write (D7, D12)")
+    # D12: a sealed segment is never written, whatever the active segment needs.
+    sealed_writes = [p for p in wal_pwrites if p != active]
+    if sealed_writes:
+        fail(f"pwrite64 on a SEALED segment ({short(sealed_writes)}): only the "
+             f"active segment may be written, and only to zero its tail (D12)")
+    # N4 (§8.2.1, D10): every recovering open zeroes the active segment from the
+    # end of records X to the end of the segment — also when the tail is already
+    # zero — and syncs it once, afterwards.
+    #   reopen / reopen-discard: segment 37 holds 9 records      => X = 64 + 9*224
+    #   reopen-empty-active:     header only                     => X = 64
+    #   reopen-torn:             record 45 (the 9th) is invalid  => X = 64 + 8*224
+    #   reopen-sealed-slack:     segment 41 holds 10 200-byte frames => X = 64 + 10*200
+    want_x = {"reopen": 64 + 9 * FRAMED, "reopen-discard": 64 + 9 * FRAMED,
+              "reopen-empty-active": 64, "reopen-torn": 64 + 8 * FRAMED,
+              "reopen-sealed-slack": 64 + 10 * 200}[case]
+    if case == "reopen-sealed-slack":
+        # Anti-vacuity: each sealed segment really has a clean end before its
+        # last byte (20 frames of 200 bytes end at 4064), with zeros after it.
+        for seg in on_disk[:-1]:
+            tail = open(seg, "rb").read()[64 + 20 * 200:]
+            if len(tail) != 32 or any(tail):
+                fail(f"fixture broken: {os.path.basename(seg)} does not end in 32 zero "
+                     f"bytes after 20 records")
+    aw = writes_on(active)
+    if not aw:
+        fail(f"no pwrite64 on the active segment {os.path.basename(active)}: every "
+             f"recovering open must zero [X, segment_size) of the active segment, "
+             f"whether or not its tail is already zero (§8.2.1, D10)")
+    short_w = [(off, ln, ret) for _, off, ln, ret in aw if ret != ln]
+    if short_w:
+        fail(f"a pwrite64 on the active segment was short or failed: {short_w}")
+    if aw[0][1] != want_x:
+        fail(f"the first pwrite64 on the active segment is at offset {aw[0][1]}, "
+             f"expected the end of records X = {want_x}; (offset, length) = "
+             f"{[(o, l) for _, o, l, _ in aw]}")
+    for (_, o1, l1, _), (_, o2, _, _) in zip(aw, aw[1:]):
+        if o2 != o1 + l1:
+            fail(f"the pwrite64 calls on the active segment do not cover one "
+                 f"contiguous range: (offset, length) = {[(o, l) for _, o, l, _ in aw]}")
+    if aw[-1][1] + aw[-1][2] != SEGMENT_SIZE:
+        fail(f"the zeroing of the active segment ends at offset "
+             f"{aw[-1][1] + aw[-1][2]}, expected segment_size = {SEGMENT_SIZE} (to "
+             f"EOF, never a bounded window); (offset, length) = "
+             f"{[(o, l) for _, o, l, _ in aw]}")
+    active_syncs = [i for i, k, p, _ in syncs if k == "fdatasync" and p == active]
+    if active_syncs and active_syncs[0] < aw[-1][0]:
+        fail(f"the fdatasync of the active segment precedes its last pwrite64: the "
+             f"zeros written after it are not made durable before open returns "
+             f"(§8.1 step 5 must follow the zeroing)")
     if other_wal_sync:
         fail(f"unexpected fsync (not fdatasync) on a segment: {other_wal_sync}")
     counts = {os.path.basename(s): wal_fdatasync.get(s, 0) for s in on_disk}
     for seg in on_disk:
         n = wal_fdatasync.get(seg, 0)
-        want = 2 if (case == "reopen-torn" and seg == active) else 1
+        want = 1
         if n != want:
             role = "the ACTIVE segment" if seg == active else "a SEALED segment"
             note = ""
             if case == "reopen-empty-active" and seg == active:
                 note = " (which holds no record)"
             elif case == "reopen-torn" and seg == active:
-                note = " (the torn-tail zeroing's sync plus the unconditional sync of step 5)"
+                note = " (step 5's sync is the only one: the torn-tail zeroing does not sync on its own)"
             elif case == "reopen-torn":
                 note = " (the sync is unconditional: a torn tail on the active segment does not excuse it)"
             elif case == "reopen-discard" and seg == active:
@@ -301,6 +381,13 @@ cp "$MULTI/$SEG1" "$MULTI/$SEG19" "$MULTI/$SEG37" "$DISCARD/"
 trace_run reopen_discard "$DISCARD" 45 9
 check reopen-discard "$WORK/trace_reopen_discard.txt" "$DISCARD" || fail=1
 
-[ "$fail" -eq 0 ] || die "§8.1 step 5 K2 (open syncs the recovered log) FAILED — see the case output above."
+log "case 6 REOPEN, SEALED SLACK: three segments of 200-byte frames (20 + 20 + 10 records); each sealed segment has a clean end 32 bytes before its end"
+SLACK="$ROOT/slack/wal"
+mkdir -p "$SLACK"
+run "$SLACK" 50 10 180
+trace_run reopen_slack "$SLACK" 50 10 180
+check reopen-sealed-slack "$WORK/trace_reopen_slack.txt" "$SLACK" || fail=1
 
-log "PASS: a recovering open syncs every retained segment and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — and a cold start's syncs are unchanged."
+[ "$fail" -eq 0 ] || die "§8.1 step 5 K2 / §8.2.1 N4 (open zeroes the active tail and syncs the recovered log) FAILED — see the case output above."
+
+log "PASS: a recovering open zeroes the active segment from the end of records to the end of the segment and writes no sealed segment, syncs every retained segment once (the active one after its zeroing) and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — and a cold start's syncs and writes are unchanged."
