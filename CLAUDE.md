@@ -118,6 +118,9 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-11, kickoff O): DISPATCHED.** The owner accepted the F10 rule as drafted (any non-zero byte after the header is fatal; an all-zero body is renamed aside). Agent `session_0179ehu8dWkcxmECmP3AayvH`, branch `claude/wal-small-findings`.
+  - **macOS (F8):** the owner runs the macOS tests, including the tightened `dtruss` proof. The item is not verified until the owner reports the result.
+  - **Next:** review the PR (suites, own mutations in a separate worktree, LazyFS on the head).
 - **LATEST (2026-12-09, kickoff O): the small-findings kickoff is DRAFTED and critiqued once. NOT dispatched: waits on the owner's yes to the F10 rule.** File: `docs/kickoff_o_wal_small_findings.md`.
   - **Items, one commit each:** F11 (`FsyncFailed(io::Error)`), F5 (reader bounded by `durable_lsn` at creation), F10, F8 (macOS directory sync), F7 / F9 docs, repairs (issue #70, per-target fuzz baseline, `VIOLATION(F2)` wording).
   - **F10 as drafted differs from the owner's wording:** any non-zero byte after the header of an invalid-header highest file is fatal; an all-zero body is renamed to `<name>.wal.discarded`. A valid-record scan costs about `segment_size / 8 × max_record_size` bytes of CRC in the worst case.
