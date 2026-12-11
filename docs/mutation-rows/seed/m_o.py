@@ -21,9 +21,10 @@
 #   f5_not_rule2                 O2b's reader_at case
 #   f5_position_stays_some       O2a
 #   f5_bound_minus_one           O2c
-#   f10_first_slot_only          O3a, O3b
-#   f10_verify_stops_early       O3b (last byte)
-#   f10_verify_first_chunk       O3b (both cases)
+#   f10_first_slot_only          O3a, O3b (both tests)
+#   f10_verify_stops_early       O3b (last byte); with a segment of one chunk nothing is verified, so
+#                                wal::tests::recover_corrupt_header_on_populated_highest_is_fatal fails too
+#   f10_verify_first_chunk       O3b (both tests), O3a
 #   f10_unlink                   O3c, O3d, strace
 #   f10_no_dir_fsync             strace
 #   f10_nonzero_set_aside        O3a, O3b
@@ -50,6 +51,10 @@ BOUND_STOP="""                    if lsn > self.bound {
                         self.done = true;
                         self.resumable = false;
 """
+VERIFY="""                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+                    return Err(WalError::BadSegmentHeader);
+                }
+"""
 ROWS={
  'f11_fabricated_commit': lambda: sub(W,"return Err(WalError::FsyncFailed(e));",
     "let _ = e;\n                    return Err(WalError::FsyncFailed(io::Error::other(\"sync\")));"),
@@ -71,6 +76,26 @@ ROWS={
                                  sub(W,RULE4,RULE4.replace("self.durable_lsn","Lsn(u64::MAX)"))),
  'f5_not_rule2': lambda: sub(W,RULE2,RULE2.replace("self.durable_lsn","Lsn(u64::MAX)")),
  'f5_position_stays_some': lambda: sub(R,BOUND_STOP,BOUND_STOP.replace("                        self.resumable = false;\n","")),
+ # --- F10: the incomplete highest segment ---
+ 'f10_first_slot_only': lambda: sub(W,VERIFY,'''                let mut buf = Vec::new();
+                let first = segment::read_record_at(
+                    &file,
+                    HEADER_SIZE,
+                    config.segment_size,
+                    config.max_record_size,
+                    &mut buf,
+                )?;
+                if matches!(first, segment::ScanOutcome::Record { .. }) {
+                    return Err(WalError::BadSegmentHeader);
+                }
+'''),
+ 'f10_verify_stops_early': lambda: sub(W,VERIFY,VERIFY.replace("config.segment_size)?","config.segment_size.saturating_sub(64 * 1024).max(HEADER_SIZE))?")),
+ 'f10_verify_first_chunk': lambda: sub(W,VERIFY,VERIFY.replace("config.segment_size)?","config.segment_size.min(HEADER_SIZE + 64 * 1024))?")),
+ 'f10_unlink': lambda: sub(W,"        std::fs::rename(&path, dir.join(discarded_name(&name)))?;\n","        std::fs::remove_file(&path)?;\n"),
+ 'f10_no_dir_fsync': lambda: sub(W,"        std::fs::rename(&path, dir.join(discarded_name(&name)))?;\n        fsync_dir(dir)?;\n","        std::fs::rename(&path, dir.join(discarded_name(&name)))?;\n"),
+ 'f10_nonzero_set_aside': lambda: sub(W,VERIFY,VERIFY.replace("                    return Err(WalError::BadSegmentHeader);\n","")),
+ 'f10_size0_fatal': lambda: sub(W,"                if file.metadata()?.len() != 0 {\n                    return Err(WalError::BadSegmentHeader);\n                }\n",
+                                    "                return Err(WalError::BadSegmentHeader);\n"),
 }
 if __name__=='__main__':
     ROWS[sys.argv[1]]()
