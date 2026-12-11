@@ -81,6 +81,27 @@ fn assert_injection_fired(expected_at_least: u64) {
     );
 }
 
+/// `EIO` as [`std::io::Error::raw_os_error`] reports it — what the shim sets.
+const EIO: i32 = rustix::io::Errno::IO.raw_os_error();
+
+/// O1a (audit F11): `FsyncFailed` carries the OS error of the failed sync. The
+/// shim fails the sync with `EIO`, so that — not a fabricated error — is what
+/// the variant must hold and what `source()` must return.
+fn assert_carries_eio(e: &WalError, what: &str) {
+    let WalError::FsyncFailed(io) = e else {
+        panic!("{what}: expected FsyncFailed, got {e:?}");
+    };
+    assert_eq!(
+        io.raw_os_error(),
+        Some(EIO),
+        "{what}: FsyncFailed must carry the errno of the failed sync (EIO), got {io:?}"
+    );
+    let source = std::error::Error::source(e)
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .unwrap_or_else(|| panic!("{what}: FsyncFailed must expose the OS error as source()"));
+    assert_eq!(source.raw_os_error(), Some(EIO), "{what}: source()");
+}
+
 fn tmp_wal_dir(tag: &str) -> PathBuf {
     // H3 is a logic test of the §12 state machine, so the WAL dir does not need
     // durable storage — std temp (ext4 here) is fine. Unique per test/pid.
@@ -110,9 +131,10 @@ fn single_segment_fsync_failure_poisons() {
     let r = wal.commit();
 
     assert!(
-        matches!(r, Err(WalError::FsyncFailed)),
+        matches!(r, Err(WalError::FsyncFailed(_))),
         "expected FsyncFailed, got {r:?}"
     );
+    assert_carries_eio(r.as_ref().unwrap_err(), "single-segment commit");
     assert_eq!(wal.durable_lsn(), Lsn(0), "durable_lsn must not advance");
     assert!(matches!(wal.append(b"x"), Err(WalError::Poisoned)));
     assert!(matches!(wal.commit(), Err(WalError::Poisoned)));
@@ -146,9 +168,10 @@ fn split_batch_second_segment_fsync_failure_rests_at_seg1_max() {
     let r = wal.commit();
 
     assert!(
-        matches!(r, Err(WalError::FsyncFailed)),
+        matches!(r, Err(WalError::FsyncFailed(_))),
         "expected FsyncFailed at seg2 record sync, got {r:?}"
     );
+    assert_carries_eio(r.as_ref().unwrap_err(), "split commit, second segment");
     assert_eq!(
         wal.durable_lsn(),
         Lsn(1),
@@ -245,11 +268,16 @@ fn open_sync_failure_fails_open_and_releases_the_lock() {
         arm(k); // pass the syncs of segments 1..=k, fail segment k + 1's
         let r = Wal::open(&dir, cfg);
         assert!(
-            matches!(r, Err(WalError::FsyncFailed)),
+            matches!(r, Err(WalError::FsyncFailed(_))),
             "arm({k}): open must fail with FsyncFailed when the sync of segment {} fails, got {:?}",
             k + 1,
             r.as_ref().map(|(_, report)| report.durable_lsn)
         );
+        // `k = 0, 1` fail a sealed segment's sync, `k = 2` the active one's:
+        // the two sites of `sync_recovered_log`.
+        if let Err(e) = &r {
+            assert_carries_eio(e, &format!("arm({k}): open"));
+        }
         drop(r);
         assert_eq!(
             injection_count(),

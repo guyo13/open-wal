@@ -184,7 +184,9 @@ impl ReplError {
             ReplError::Contiguity { .. } => Some(ErrCode::Contiguity),
             ReplError::WireCrc => Some(ErrCode::WireCrc),
             ReplError::Protocol(_) => Some(ErrCode::Protocol),
-            ReplError::Wal(WalError::FsyncFailed | WalError::Poisoned) => Some(ErrCode::Poisoned),
+            ReplError::Wal(WalError::FsyncFailed(_) | WalError::Poisoned) => {
+                Some(ErrCode::Poisoned)
+            }
             _ => None,
         }
     }
@@ -208,7 +210,7 @@ mod tests {
     fn err_codes_map_in_band_errors_only() {
         assert_eq!(ReplError::WireCrc.err_code(), Some(ErrCode::WireCrc));
         assert_eq!(
-            ReplError::Wal(WalError::FsyncFailed).err_code(),
+            ReplError::Wal(WalError::FsyncFailed(std::io::Error::other("sync"))).err_code(),
             Some(ErrCode::Poisoned)
         );
         assert_eq!(ReplError::Io(std::io::Error::other("x")).err_code(), None);

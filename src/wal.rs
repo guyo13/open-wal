@@ -540,9 +540,9 @@ impl<O: DurabilityObserver> Wal<O> {
                     self.poisoned = true;
                     return Err(WalError::Io(e));
                 }
-                if segment::sync_data_fully(&self.active).is_err() {
+                if let Err(e) = segment::sync_data_fully(&self.active) {
                     self.poisoned = true;
-                    return Err(WalError::FsyncFailed);
+                    return Err(WalError::FsyncFailed(e));
                 }
                 self.write_offset += (scan - pos) as u64;
                 self.durable_lsn = prefix_last_lsn;
@@ -861,9 +861,9 @@ fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
             .read(true)
             .write(true)
             .open(dir.join(segment::filename_for(Lsn(base))))?;
-        segment::sync_data_fully(&file).map_err(|_| WalError::FsyncFailed)?;
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
     }
-    segment::sync_data_fully(active).map_err(|_| WalError::FsyncFailed)?;
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     fsync_dir(dir)
 }
 

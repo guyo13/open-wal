@@ -7,6 +7,12 @@
 
 ---
 
+## Changelog (v7.2 small findings — audit F11, F5, F10, F8 fixed; F7, F9 documented)
+
+One entry per item of `docs/kickoff_o_wal_small_findings.md`. No on-disk-format change; `append`, `commit`'s write / split / roll logic, `recover_segment`, `classify`, `record::decode` and the sentinel rule are untouched. The mutation rows are `docs/mutation-rows/seed/m_o.py`.
+
+- **F11 — `WalError::FsyncFailed` carries the OS error (§10, §12; owner decision 2026-12-05).** The variant was a unit variant and every failed data sync discarded its errno. It is now `FsyncFailed(std::io::Error)`: the three sites that produce it (the per-segment sync of `commit`, and the sealed-segment and active-segment syncs of §8.1 step 5) pass through the error the sync returned; none builds one. `Display` prints the OS error after the fixed text and `Error::source()` returns it. **API change** (a pattern `WalError::FsyncFailed` becomes `WalError::FsyncFailed(_)`; the enum is `#[non_exhaustive]` and the crate is pre-1.0). Poison behaviour is unchanged: the handle is poisoned exactly where it was, and later calls return `Poisoned`. A failed sync inside `segment::create` (cold start, roll) is still `Io`, as before. **Tests:** O1a — every `FsyncFailed` case of `tests/fsync_fault_gate.rs` (the EIO shim, `scripts/m8/fsync-fault.sh`) also asserts `raw_os_error() == Some(EIO)` and that `source()` is that error; O1b — `error::tests::fsync_failed_carries_the_os_error`.
+
 ## Changelog (v7.2 durability fix — every recovering `open` clears the active segment's tail; audit F2)
 
 - **On every `open` that recovers an existing log, the active segment is zeroed from the end of records to the end of the segment, whether its tail was torn or clean (§8.2 step 1 and §8.2.1 rewritten; §4 D10, §6, §8.1 step 5, §12, §14.4b, §14.4g, §14.4i, §14.4j (new), §14.12, §15.6, §17 Decision 10, §18).** A fix for **D10** and **D6** (audit finding F2, `docs/research/crash_consistency_audit.md`) with **no on-disk-format change**; one API change: `TailState` gains a third variant, `StaleBytesCleared`. **`TailState` stays an exhaustive enum (owner decision 2026-12-09):** the owner prefers the compiler check, so adding this variant — and any later one — is a breaking change for code that matches on it, released as such (0.3.0 is pre-1.0 and already breaking). The kickoff asked for `#[non_exhaustive]`; that was built and then removed on this decision. Kickoff: `docs/kickoff_n_wal_f2_zero_tail_at_open.md`.
@@ -666,7 +672,7 @@ Consequences:
 ---
 
 ## 10. Error handling (NORMATIVE)
-`WalError` is a non-panicking enum with at least: `Io`, `Corruption { segment, offset, detail }`, `TornMidLog { segment, offset }`, `RecordTooLarge`, `InvalidConfig`, `BadSegmentHeader`, `Locked`, `FsyncFailed`, `ContiguityViolation`, `Poisoned`, **(v7.1)** `LsnExhausted` (an `append` at `last_lsn == u64::MAX`; non-poisoning — §7.1, §12), and **(v7.2)** `InvalidPosition` (a `reader_at` position that is not a record boundary of this log; non-poisoning — §8.7, §12). `FsyncFailed` is returned by `commit` (where it poisons the handle, §12) and by `open` (a failed sync of the recovered log, §8.1 step 5, or of the torn-tail zeroing, §8.2.1 — no handle exists, nothing is poisoned). The recovery parser MUST return errors, never panic, for all inputs (D11).
+`WalError` is a non-panicking enum with at least: `Io`, `Corruption { segment, offset, detail }`, `TornMidLog { segment, offset }`, `RecordTooLarge`, `InvalidConfig`, `BadSegmentHeader`, `Locked`, `FsyncFailed(io::Error)`, `ContiguityViolation`, `Poisoned`, **(v7.1)** `LsnExhausted` (an `append` at `last_lsn == u64::MAX`; non-poisoning — §7.1, §12), and **(v7.2)** `InvalidPosition` (a `reader_at` position that is not a record boundary of this log; non-poisoning — §8.7, §12). `FsyncFailed` is returned by `commit` (where it poisons the handle, §12) and by `open` (a failed sync of the recovered log, §8.1 step 5, or of the torn-tail zeroing, §8.2.1 — no handle exists, nothing is poisoned). It **carries the OS error of the failed sync** (audit F11): the error the sync call returned is passed through unchanged, `Display` prints it and `Error::source()` returns it; no site may fabricate one. The recovery parser MUST return errors, never panic, for all inputs (D11).
 
 ---
 
@@ -683,7 +689,7 @@ Consequences:
 A failed `fdatasync`/`F_FULLFSYNC` is dangerous: on Linux a failed `fsync` may already have discarded the dirty pages (the PostgreSQL *fsyncgate*), so a naive retry can "succeed" against data that is gone. For a dense-LSN log there is **no safe way to resume**, because the API has no operation to rewrite a lost LSN slot, and continuing past it would create a permanent internal gap (violating D2). Therefore there is exactly one policy:
 
 - A failed `write`/`fdatasync` (or directory fsync during roll) **poisons** the handle.
-- The failing call returns `Err` (`FsyncFailed`/`Io`). All subsequent `append`/`commit` return `Poisoned`.
+- The failing call returns `Err` (`FsyncFailed`/`Io`). All subsequent `append`/`commit` return `Poisoned`. `FsyncFailed` holds the OS error of the failed sync (§10); it is there for diagnosis and logging, and no errno makes the handle usable again.
 - **State on failure is defined:** `durable_lsn` reflects only segments whose `fdatasync` succeeded (monotonic, never regresses — important for the split-batch case in §7.3, where the first segment may be durable while the second failed). The staging buffer and `last_lsn` are left as-is but are unusable (handle poisoned). The only recovery path is to drop the handle, `open` afresh (which truncates any torn tail), and have the integrator rebuild forward state from its snapshot + the recovered durable suffix.
 - A retry-forever policy is **forbidden** — indistinguishable from a deadlock to the publish side and may silently lie about durability.
 
