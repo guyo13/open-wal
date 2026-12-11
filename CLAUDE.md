@@ -118,6 +118,13 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-11, kickoff O review): #73 (WAL small findings: F11, F5, F10, F8, docs, repairs) APPROVED at `c2bfd9b` — ready for the owner to merge. Item 4 (F8, macOS) is not verified until the owner runs the `dtruss` proof.**
+  - **Run by the reviewer:** root 231 (234 with `fuzzing`), clippy (both), fmt, replica 168, T8b script, `fsync-fault.sh` (7), `open-sync-presence.sh`; LazyFS on a local mount: gate 7 + 4 + 4, torn cases 12 of 12. CI all green incl. macOS `H4 Half A` (the directory `F_FULLFSYNC` call succeeds on the hosted runner).
+  - **18 reviewer mutations** (`docs/mutation-rows/seed/m73.py`): 18 caught. "Directory fsync before the rename" and "copy + unlink instead of rename" fail the strace script only.
+  - **O2b:** the rule-2 `reader_at` case needs an empty-prefix roll (kickoff wording error, designer); the agent added a third test for a batch that really splits. Accepted.
+  - **Requested, not blocking:** `fuzz.yml` still names `d844d5f` for F1 in a comment and a warning.
+  - **For the merge:** the commit trailers name a model; squash with a rewritten message. Then move `baseline_recovery` to the merge commit.
+  - **Not run by the reviewer:** MSRV, fuzz smoke, the harness suite (green in CI), the agent's `m_o.py` rows, the issue #70 loop, anything on macOS.
 - **LATEST (2026-12-11, kickoff O): DISPATCHED.** The owner accepted the F10 rule as drafted (any non-zero byte after the header is fatal; an all-zero body is renamed aside). Agent `session_0179ehu8dWkcxmECmP3AayvH`, branch `claude/wal-small-findings`.
   - **macOS (F8):** the owner runs the macOS tests, including the tightened `dtruss` proof. The item is not verified until the owner reports the result.
   - **Next:** review the PR (suites, own mutations in a separate worktree, LazyFS on the head).
