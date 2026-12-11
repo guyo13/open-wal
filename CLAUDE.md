@@ -125,6 +125,7 @@ The entire value of this component is **correct behavior under crashes and fault
   - **Requested, not blocking:** `fuzz.yml` still names `d844d5f` for F1 in a comment and a warning.
   - **For the merge:** the commit trailers name a model; squash with a rewritten message. Then move `baseline_recovery` to the merge commit.
   - **Not run by the reviewer:** MSRV, fuzz smoke, the harness suite (green in CI), the agent's `m_o.py` rows, the issue #70 loop, anything on macOS.
+  - **Head moved to `83a0c9c` (2026-12-11):** the requested `fuzz.yml` text fix, three lines, nothing else (diff read by the reviewer). CI 25/25 on that head. Suites not re-run on it.
 - **LATEST (2026-12-11, kickoff O): DISPATCHED.** The owner accepted the F10 rule as drafted (any non-zero byte after the header is fatal; an all-zero body is renamed aside). Agent `session_0179ehu8dWkcxmECmP3AayvH`, branch `claude/wal-small-findings`.
   - **macOS (F8):** the owner runs the macOS tests, including the tightened `dtruss` proof. The item is not verified until the owner reports the result.
   - **Next:** review the PR (suites, own mutations in a separate worktree, LazyFS on the head).
