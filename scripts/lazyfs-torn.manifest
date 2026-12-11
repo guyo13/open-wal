@@ -6,11 +6,14 @@
 # case that prints no verdict, on any INCONCLUSIVE, and on any case the test
 # binary knows that is missing here (or the reverse).
 #
-# VIOLATION(F2) and UNDECIDED(F3:<class>) are NOT passes. They pin a defect
-# (audit F2: D10 / D6) and an open contract question (audit F3: D9 against D5)
-# so that the job goes red the day the behaviour changes; on that day the entry
-# is changed in the same change that fixes or decides it. A case listed as
-# VIOLATION(F2) or UNDECIDED(F3:...) is not coverage of the invariant it names.
+# UNDECIDED(F3:<class>) is NOT a pass. It pins an open contract question (audit
+# F3: D9 against D5) so that the job goes red the day the behaviour changes; on
+# that day the entry is changed in the same change that decides it. A case
+# listed as UNDECIDED(F3:...) is not coverage of the invariant it names.
+#
+# No case is listed as VIOLATION(F2) any more: audit F2 (D10 / D6) was fixed and
+# those entries are PASS. The script still accepts the verdict keyword, and a
+# case that reports it is a mismatch against this file.
 #
 # UNDECIDED(F3:<class>) carries what `open` did in the F3 state: the WalError
 # variant, or `Ok`. `TornMidLog` is the behaviour observed when this was
