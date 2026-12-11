@@ -33,6 +33,23 @@ import sys
 E='src/error.rs'; W='src/wal.rs'; R='src/reader.rs'
 def sub(p,a,b,n=1):
     s=open(p).read(); assert s.count(a)==n,(p,s.count(a),a[:60]); open(p,'w').write(s.replace(a,b))
+RULE2="""                next,
+                self.segment_size,
+                self.max_record_size,
+                self.durable_lsn,
+            ));"""
+RULE4="""            self.max_record_size,
+            self.durable_lsn,
+            buf,
+        ))"""
+BOUND_STOP="""                    if lsn > self.bound {
+                        // Written but not durable (§15.2, audit F5): only a
+                        // handle whose last commit failed has such a record.
+                        // The stream ends here; the offset is not advanced and
+                        // the reader is not resumable.
+                        self.done = true;
+                        self.resumable = false;
+"""
 ROWS={
  'f11_fabricated_commit': lambda: sub(W,"return Err(WalError::FsyncFailed(e));",
     "let _ = e;\n                    return Err(WalError::FsyncFailed(io::Error::other(\"sync\")));"),
@@ -41,6 +58,19 @@ ROWS={
  'f11_fabricated_open_active': lambda: sub(W,"segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;",
     "segment::sync_data_fully(active)\n        .map_err(|_| WalError::FsyncFailed(io::Error::other(\"sync\")))?;"),
  'f11_no_source': lambda: sub(E,"WalError::Io(e) | WalError::FsyncFailed(e) => Some(e),","WalError::Io(e) => Some(e),"),
+ # --- F5: the reader's durable bound ---
+ 'f5_no_bound': lambda: sub(R,"if lsn > self.bound {","if false && lsn > self.bound {"),
+ 'f5_bound_plus_one': lambda: sub(R,"if lsn > self.bound {","if lsn.0 > self.bound.0.saturating_add(1) {"),
+ 'f5_bound_minus_one': lambda: sub(R,"if lsn > self.bound {","if lsn.0 > self.bound.0.saturating_sub(1) {"),
+ # the bound passed by all three sites is the staged watermark
+ 'f5_bound_last_lsn': lambda: (sub(W,"                self.durable_lsn,\n            ));","                self.last_lsn,\n            ));"),
+                               sub(W,"            self.durable_lsn,\n        ))","            self.last_lsn,\n        ))"),
+                               sub(W,"            self.durable_lsn,\n            buf,","            self.last_lsn,\n            buf,")),
+ # reader_at's two paths (rule 2, rule 4) pass no bound
+ 'f5_reader_from_only': lambda: (sub(W,RULE2,RULE2.replace("self.durable_lsn","Lsn(u64::MAX)")),
+                                 sub(W,RULE4,RULE4.replace("self.durable_lsn","Lsn(u64::MAX)"))),
+ 'f5_not_rule2': lambda: sub(W,RULE2,RULE2.replace("self.durable_lsn","Lsn(u64::MAX)")),
+ 'f5_position_stays_some': lambda: sub(R,BOUND_STOP,BOUND_STOP.replace("                        self.resumable = false;\n","")),
 }
 if __name__=='__main__':
     ROWS[sys.argv[1]]()

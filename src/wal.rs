@@ -617,6 +617,11 @@ impl<O: DurabilityObserver> Wal<O> {
 
     /// A streaming replay [`Reader`] starting at `from` (§6).
     ///
+    /// The reader never yields a record above [`durable_lsn`](Wal::durable_lsn)
+    /// as it is when this is called (§15.2). That matters only on a handle
+    /// whose last `commit` failed: the records it wrote and could not sync are
+    /// in the files, and no reader on that handle yields them.
+    ///
     /// `from == Lsn(0)` means "from the beginning". A `from` below the oldest
     /// available LSN is a fatal gap (§15.4) — the needed records were
     /// checkpointed away; never a silent skip.
@@ -643,6 +648,7 @@ impl<O: DurabilityObserver> Wal<O> {
             effective_from,
             self.segment_size,
             self.max_record_size,
+            self.durable_lsn,
         ))
     }
 
@@ -659,6 +665,9 @@ impl<O: DurabilityObserver> Wal<O> {
     /// across `append`, `commit`, roll and `checkpoint` on the same handle. After
     /// closing and reopening the directory, discard every position whose
     /// `next_lsn()` is above the recovered `durable_lsn + 1`.
+    ///
+    /// Like [`reader_from`](Wal::reader_from), the reader never yields a record
+    /// above the current `durable_lsn` (§15.2).
     ///
     /// Any other value (e.g. one from a different log) yields
     /// [`InvalidPosition`](WalError::InvalidPosition) or a dense (possibly
@@ -689,6 +698,7 @@ impl<O: DurabilityObserver> Wal<O> {
                 next,
                 self.segment_size,
                 self.max_record_size,
+                self.durable_lsn,
             ));
         }
 
@@ -733,6 +743,7 @@ impl<O: DurabilityObserver> Wal<O> {
             next,
             self.segment_size,
             self.max_record_size,
+            self.durable_lsn,
             buf,
         ))
     }
