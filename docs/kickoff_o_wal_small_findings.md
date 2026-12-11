@@ -1,6 +1,6 @@
 # Kickoff O — WAL small findings (audit F5, F8, F10, F11; F7 / F9 docs; test and CI repairs)
 
-**STATUS: DRAFT (2026-12-09), critiqued once (1 blocker, 5 majors, all folded in). Not dispatched. Waits on the owner's yes to the F10 rule below.**
+**STATUS: DISPATCHED (2026-12-11). Critiqued once (1 blocker, 5 majors, all folded in). The owner accepted the F10 rule below on 2026-12-11.**
 
 Base: `main` at `48b6c61` or later. Branch: `claude/wal-small-findings`. One PR. Do not merge it.
 
@@ -122,6 +122,7 @@ Read first: `CLAUDE.md` (root), `docs/research/crash_consistency_audit.md` (§3 
 
 - O4: in `tests/macos_fullfsync.rs` (macOS only), a test that opens a WAL in a fresh nested directory, commits across a roll, checkpoints, and reopens: every one of those paths goes through `fsync_dir_file`.
 - The owner-run `dtruss` proof (H4 Half B, `tests/macos_fullfsync.rs`, `#[ignore]`) passes on **any** `F_FULLFSYNC` line. After this item the directory calls satisfy it even if the data sync regressed to plain `fsync`. Tighten it (authorized edit): require an `F_FULLFSYNC` on the descriptor of a `.wal` file, and separately one on a directory descriptor. Nobody can run it from the sandbox or in CI; say so, and say the owner's earlier run does not cover the new assertion.
+- **The owner runs the macOS tests** (2026-12-11), including this tightened `dtruss` proof. The PR must give the exact commands for the owner to run, and must list item 4 as **not verified until the owner reports the result**. The CI job covers the smoke half only.
 - Whether an unsupported file system returns `EINVAL` for `F_FULLFSYNC` on a directory, as Linux does for `fsync`, is not known. Leave `fsync_parent_of`'s tolerance matching on `EINVAL` only and state this as not verified.
 - The `EINVAL` tolerance of `fsync_parent_of` (§8.4.1) stays as it is on both platforms.
 
