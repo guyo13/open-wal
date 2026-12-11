@@ -907,8 +907,20 @@ fn fsync_dir(dir: &Path) -> Result<()> {
 /// The fsync half of [`fsync_dir`], on an already-open directory. Split out so
 /// the parent fsync of `open` (§8.4.1) can tell "the parent cannot be opened"
 /// apart from "the fsync failed" while issuing the very same call.
+///
+/// On macOS this is `fcntl(F_FULLFSYNC)` — the call [`segment::sync_data_fully`]
+/// uses — because a plain `fsync` does not flush the drive cache there (§8.3,
+/// audit F8). Everywhere else it is `fsync`, unchanged.
+#[cfg(not(target_os = "macos"))]
 fn fsync_dir_file(dir_file: &File) -> Result<()> {
     rustix::fs::fsync(dir_file).map_err(io::Error::from)?;
+    Ok(())
+}
+
+/// See the non-macOS variant above.
+#[cfg(target_os = "macos")]
+fn fsync_dir_file(dir_file: &File) -> Result<()> {
+    rustix::fs::fcntl_fullfsync(dir_file).map_err(io::Error::from)?;
     Ok(())
 }
 
