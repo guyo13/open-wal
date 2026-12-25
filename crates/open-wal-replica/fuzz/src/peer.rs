@@ -136,7 +136,9 @@ pub enum Step {
     /// Frames a primary never sends.
     Hello,
     Ack(u8),
-    /// Sleep 2 ms (lets a short `batch_interval` fire); at most three per script.
+    /// Under a short `batch_interval`: if records are pending, wait for the
+    /// timer's commit and its ACK, sending nothing; otherwise sleep 2 ms. At
+    /// most three per script. Nothing under a long interval.
     Pause,
 }
 

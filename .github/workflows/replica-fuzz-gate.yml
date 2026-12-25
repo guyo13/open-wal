@@ -10,8 +10,9 @@ name: Replica fuzz gate (self-hosted, replica §15.6)
 #
 # The gate clock is PER TARGET and starts at the last commit that changed the
 # code the target is about:
-#   wire_decode, receiver_peer   crates/open-wal-replica/src/wire.rs
-#   model                        crates/open-wal-replica/src/{shipper,slot,receiver,ring}.rs
+#   wire_decode     crates/open-wal-replica/src/wire.rs
+#   receiver_peer   crates/open-wal-replica/src/{wire,receiver,timed}.rs
+#   model           crates/open-wal-replica/src/{shipper,slot,receiver,ring,timed}.rs
 # By default each baseline is read from git history at the checked-out commit
 # (so it cannot go stale); an input overrides it. Every baseline is recorded in
 # the evidence. A run at HEAD is by construction at or after its baselines.
@@ -31,11 +32,11 @@ on:
         required: false
         default: ""
       baseline_receiver_peer:
-        description: "R-F2: commit its clock starts at (empty = last change to wire.rs)"
+        description: "R-F2: commit its clock starts at (empty = last change to wire/receiver/timed)"
         required: false
         default: ""
       baseline_model:
-        description: "R-F3: commit its clock starts at (empty = last change to shipper/slot/receiver/ring)"
+        description: "R-F3: commit its clock starts at (empty = last change to shipper/slot/receiver/ring/timed)"
         required: false
         default: ""
 
@@ -69,8 +70,8 @@ jobs:
           R=crates/open-wal-replica/src
           declare -A PATHS=(
             [wire_decode]="$R/wire.rs"
-            [receiver_peer]="$R/wire.rs"
-            [model]="$R/shipper.rs $R/slot.rs $R/receiver.rs $R/ring.rs"
+            [receiver_peer]="$R/wire.rs $R/receiver.rs $R/timed.rs"
+            [model]="$R/shipper.rs $R/slot.rs $R/receiver.rs $R/ring.rs $R/timed.rs"
           )
           bad=0
           mkdir -p evidence
@@ -170,16 +171,19 @@ jobs:
           PASS=1
           declare -a ROWS
           for t in wire_decode receiver_peer model; do
-            cpu=$(awk '/User time/{u=$4} /System time/{s=$4} END{printf "%.0f", u+s}' "evidence/cpu_${t}.time")
+            cpu=$(awk '/User time/{u=$4} /System time/{s=$4} END{printf "%.0f", u+s}' "evidence/cpu_${t}.time" 2>/dev/null)
+            case "${cpu:-}" in ''|*[!0-9]*) cpu=0 ;; esac
             crashes=$(find "crates/open-wal-replica/fuzz/artifacts/$t" -type f 2>/dev/null | wc -l | tr -d ' ')
-            execs=$(awk -F: '/stat::number_of_executed_units/{gsub(/ /,"",$3); print $3}' "evidence/run_${t}.log" | tail -1)
+            # libFuzzer prints "stat::number_of_executed_units: 12345".
+            execs=$(awk '/^stat::number_of_executed_units:/{print $NF}' "evidence/run_${t}.log" | tail -1)
+            case "${execs:-}" in ''|*[!0-9]*) execs=0 ;; esac
             ok_cpu=$([ "$cpu" -ge $(( NEED * 95 / 100 )) ] && echo true || echo false)  # 5% steal slack
             ok_crash=$([ "$crashes" -eq 0 ] && echo true || echo false)
             [ "$ok_cpu" = true ] && [ "$ok_crash" = true ] || PASS=0
             var="BASELINE_${t}"
             base="${!var}"
-            echo "$t: baseline=$base cpu_seconds=$cpu (need~$NEED ok=$ok_cpu) executions=${execs:-0} crashes=$crashes (ok=$ok_crash)"
-            ROWS+=("{\"target\":\"$t\",\"baseline\":\"$base\",\"cpu_seconds\":$cpu,\"executions\":${execs:-0},\"crashes\":$crashes,\"cpu_ok\":$ok_cpu,\"crash_ok\":$ok_crash}")
+            echo "$t: baseline=$base cpu_seconds=$cpu (need~$NEED ok=$ok_cpu) executions=$execs crashes=$crashes (ok=$ok_crash)"
+            ROWS+=("{\"target\":\"$t\",\"baseline\":\"$base\",\"cpu_seconds\":$cpu,\"executions\":$execs,\"crashes\":$crashes,\"cpu_ok\":$ok_cpu,\"crash_ok\":$ok_crash}")
           done
           TARGETS_JSON=$(IFS=,; echo "[${ROWS[*]}]")
           VERDICT=$([ "$PASS" -eq 1 ] && echo PASS || echo FAIL)

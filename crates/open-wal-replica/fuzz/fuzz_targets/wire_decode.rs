@@ -11,8 +11,8 @@
 //!    out whole, one byte at a time, and in pieces whose sizes come from a
 //!    generator seeded by the input (so the fuzzer chooses the split points),
 //!    with `WouldBlock` errors injected between pieces (the receiver's
-//!    group-commit timeout path: a timeout must not lose buffered bytes) and
-//!    `Interrupted` ones (a signal: the reader retries).
+//!    group-commit timeout path) and `Interrupted` ones (a signal). Each must
+//!    come out of `read_frame` exactly once, with no buffered byte lost.
 //!    Each of the three runs uses one limit; the input decides which.
 //!
 //! Asserted:
@@ -219,6 +219,9 @@ struct Pieces<'a> {
     at: usize,
     split: Split,
     blocked_last: bool,
+    /// Errors injected so far: `WouldBlock` (a timeout) and `Interrupted`.
+    timeouts: u32,
+    signals: u32,
 }
 
 impl Pieces<'_> {
@@ -243,12 +246,13 @@ impl Read for Pieces<'_> {
                 // run terminates.
                 if r % 8 == 0 && !self.blocked_last {
                     self.blocked_last = true;
+                    self.timeouts += 1;
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                // And one in sixteen is interrupted by a signal: the reader
-                // itself must retry that one.
+                // And one in sixteen is interrupted by a signal.
                 if r % 16 == 1 && !self.blocked_last {
                     self.blocked_last = true;
+                    self.signals += 1;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 // Mostly small pieces (inside a header), sometimes large ones.
@@ -280,9 +284,15 @@ fn streamed(data: &[u8], max: u32, split: Split, seen: &mut Vec<u8>) -> End {
             at: 0,
             split,
             blocked_last: false,
+            timeouts: 0,
+            signals: 0,
         };
         let mut rd = FrameReader::new(src, limits);
-        loop {
+        // A timeout or a signal of the source must come out of `read_frame`,
+        // each one once, with nothing lost: the receiver's group commit runs
+        // on the first, and its timeouts must not be swallowed by a retry.
+        let (mut timeouts, mut signals) = (0u32, 0u32);
+        let end = loop {
             match rd.read_frame() {
                 Ok(f) => {
                     if let Frame::Record { payload, .. } = f {
@@ -290,7 +300,8 @@ fn streamed(data: &[u8], max: u32, split: Split, seen: &mut Vec<u8>) -> End {
                     }
                     encode_frame(&f, seen);
                 }
-                Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => timeouts += 1,
+                Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::Interrupted => signals += 1,
                 Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     break End::Eof;
                 }
@@ -300,7 +311,16 @@ fn streamed(data: &[u8], max: u32, split: Split, seen: &mut Vec<u8>) -> End {
                     panic!("FrameReader returned an error it has no business returning: {e:?}")
                 }
             }
-        }
+        };
+        let src = rd.get_ref();
+        assert!(
+            timeouts == src.timeouts && signals == src.signals,
+            "max {max}, {split:?}: the source timed out {} times and was interrupted {} times; \
+             read_frame reported {timeouts} timeouts and {signals} interruptions",
+            src.timeouts,
+            src.signals
+        );
+        end
     })
 }
 

@@ -40,6 +40,9 @@
 //!   refused frame appended nothing;
 //! - **at the end**: the receiver is dropped and the directory reopened with
 //!   `Wal::open`; the recovered log is again the model's;
+//! - **the group-commit timer** (with a 1 ms `batch_interval`): at a `Pause`
+//!   with records appended and not committed, the ACK must arrive with nothing
+//!   further sent — a receiver whose read timeout never fires is a hang;
 //! - **no panic, no hang** (10 s per socket read, a 30 s per-iteration
 //!   watchdog), **no unbounded allocation** (no single allocation above
 //!   [`ALLOC_CAP`] while the receiver runs).
@@ -81,6 +84,8 @@ const MARK_ID: u64 = 0x4D41_524B_4D41_524B;
 const ALLOC_CAP: usize = 256 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(2);
+/// How long the timer's commit of pending records may take (1 ms interval).
+const TIMER_WAIT: Duration = Duration::from_secs(3);
 const MAX_PAUSES: usize = 3;
 /// Connections per script. Each costs about 1 ms (the receiver's `FrameReader`
 /// zero-fills a 64 KiB buffer, slow in an instrumented build); a script that
@@ -181,6 +186,8 @@ struct Session {
     heartbeats: u64,
     err: Option<(u16, String)>,
     eof: bool,
+    /// What the peer is waiting for (for the hang message).
+    waiting: &'static str,
 }
 
 impl Session {
@@ -214,6 +221,7 @@ impl Session {
             heartbeats: 0,
             err: None,
             eof: false,
+            waiting: "an answer",
         };
         // §7 step 2: the receiver speaks first, with its resume point. Every
         // earlier session ended with a commit, so that is everything it holds.
@@ -271,9 +279,14 @@ impl Session {
                     ) =>
                 {
                     panic!(
-                        "HANG: the receiver sent nothing for {READ_TIMEOUT:?} (model: state {:?}, \
-                         ended {:?}, {} heartbeats answered of {})",
-                        self.state, self.ended, self.heartbeats, self.want_heartbeats
+                        "HANG: the receiver sent nothing while the peer waited for {} (model: \
+                         state {:?}, ended {:?}, {} heartbeats answered of {}, durable {})",
+                        self.waiting,
+                        self.state,
+                        self.ended,
+                        self.heartbeats,
+                        self.want_heartbeats,
+                        self.durable()
                     )
                 }
                 Err(e) => panic!("unreadable replica → primary stream: {e}"),
@@ -425,6 +438,32 @@ impl Session {
         }
     }
 
+    /// A `Pause` under a 1 ms `batch_interval`. If records are appended and
+    /// not yet committed, the group-commit timer alone must commit and ACK
+    /// them: nothing further is sent, and the ACK must arrive (§7 step 5).
+    /// A receiver whose read timeout never fires hangs here. Otherwise just
+    /// sleep.
+    fn timer_commit(&mut self, m: &Model) {
+        let pending = self.ended.is_none()
+            && self.state == St::Streaming
+            && self.parsed == self.sent.len()
+            && self.durable() < m.last;
+        if !pending {
+            std::thread::sleep(PAUSE);
+            return;
+        }
+        self.out.set_read_timeout(Some(TIMER_WAIT)).unwrap();
+        self.waiting =
+            "the batch_interval commit of records that are pending (nothing further was sent)";
+        while self.acks.last() != Some(&m.last) {
+            self.read_one(m);
+            assert!(!self.eof, "the receiver closed while records were pending");
+        }
+        self.waiting = "an answer";
+        self.out.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        self.pending = 0;
+    }
+
     /// After a step: if the session is alive and on a frame boundary, wait
     /// for the receiver to have processed everything, then compare.
     fn barrier(&mut self, m: &mut Model) {
@@ -529,11 +568,13 @@ impl Session {
             want_acks.push(m.last);
         }
         if m.cfg.short_interval {
+            // The timer decides the batches, so only the end is predictable:
+            // the last ACK covers the last record appended in this session.
+            let want = (m.last > self.durable0).then_some(m.last);
             assert!(
-                self.acks.last() == want_acks.last(),
-                "the last ACK is {:?}, expected {:?}",
-                self.acks.last(),
-                want_acks.last()
+                self.acks.last().copied() == want,
+                "the last ACK is {:?}, expected {want:?}",
+                self.acks.last()
             );
         } else {
             assert!(
@@ -755,7 +796,7 @@ fn run(script: &Script) {
             Step::Pause => {
                 if script.cfg.short_interval && pauses < MAX_PAUSES {
                     pauses += 1;
-                    std::thread::sleep(PAUSE);
+                    s.timer_commit(&m);
                 }
                 continue;
             }

@@ -172,13 +172,21 @@ the containing-segment prefix scan. Tracker: issue #47.
 - **Wire decoder is attacker-facing:** bounded frame lengths, no OOB, no unbounded alloc. It is
   fuzzed (RM8a, `fuzz/`): `decode_frame` must stay allocation-free and `FrameReader` must never
   hold more than one maximal frame plus a read chunk (doubled by `Vec` growth) — the
-  `wire_decode` target aborts on either. `FrameReader` retries a read that fails with `EINTR`
-  (a signal must not end a session; `fuzz/tests/signal.rs`).
-- **A change to `src/wire.rs` restarts the fuzz gate clock of `wire_decode` and
-  `receiver_peer`; a change to the shipper, slot, receiver or ring restarts `model`'s** (spec
-  §15.6). After such a change, or a change to a script format in `fuzz/src/`, regrow the corpus
-  and `cargo fuzz cmin` it. `fuzz/seeds/` is written by the generator test
-  (`WRITE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml`), never by hand.
+  `wire_decode` target aborts on either. `FrameReader` passes every error of its source on
+  (a timeout, `EINTR`) and keeps its buffered bytes; it never retries.
+- **Every socket read of the receiver and the shipper goes through `timed::Timed` (§7,
+  "Timeouts and signals").** A read that fails with `EINTR` is retried (a signal must not end
+  a session), and **the total wait across the retries never exceeds the timeout that was set**
+  (a retry that waits the full timeout again lets periodic signals keep a dead primary's
+  session open and hold back the `batch_interval` commit). Set a read timeout with
+  `rd.get_mut().set_timeout(..)`, never with `set_read_timeout` on the socket behind it.
+  Guards: `timed::tests`, `fuzz/tests/signal.rs`.
+- **Each fuzz target's gate clock restarts when its files change** (spec §15.6): `wire.rs` for
+  `wire_decode`; `wire.rs`, `receiver.rs`, `timed.rs` for `receiver_peer`; `shipper.rs`,
+  `slot.rs`, `receiver.rs`, `ring.rs`, `timed.rs` for `model`. After such a change, or a change
+  to a script format in `fuzz/src/`, regrow the corpus and `cargo fuzz cmin` it. `fuzz/seeds/`
+  is written by the generator test (`WRITE_SEEDS=1 cargo test --manifest-path
+  fuzz/Cargo.toml`), never by hand.
 
 ---
 
@@ -1274,13 +1282,15 @@ underspecified, flag it and propose a fix — do not silently diverge.
     feature was needed: `wire` is public and the receiver is driven through
     `serve_connection`. `tests/model/mod.rs` and `tests/common/mod.rs` are included by
     `#[path]`, unedited. No existing test edited.
-  - **One `src/` change, in its own commit: `FrameReader::fill` retries `EINTR`.** With
+  - **One `src/` change: every socket read goes through `timed::Timed`** (new `src/timed.rs`;
+    `receiver.rs` and `shipper.rs` read through it; `FrameReader` gained `get_mut`). With
     `SO_RCVTIMEO` set (always, on the receiver and on the shipper's ACK reader) `recv` fails
-    with `EINTR` for any handled signal, and the reader returned it as a stream error, so a
-    signal on a receiver thread ended a healthy session (nothing lost; one session per signal).
-    Found while building the targets (libFuzzer's timer interrupted the target's own read);
-    tests `wire::tests::frame_reader_retries_an_interrupted_read` and `fuzz/tests/signal.rs`
-    (`pthread_kill` on a real receiver thread), both shown failing without the fix.
+    with `EINTR` for any handled signal. Before this PR that error ended a healthy session
+    (nothing lost; one session per signal) — found while building the targets, when libFuzzer's
+    timer interrupted the target's own read. The first fix retried the read as it was; the
+    review showed that periodic signals then kept every timeout from firing (a silent
+    primary's session alive at 6 s under `idle_timeout` 500 ms). `Timed` retries and bounds the
+    total wait by the timeout (spec §7, "Timeouts and signals").
   - **Mutation rows** (`docs/mutation-rows/seed/m_r.py`; each applied, fuzzed from the
     committed seeds and corpus, observed, reverted; all caught within 10 s including the
     build):
@@ -1295,7 +1305,16 @@ underspecified, flag it and propose a fix — do not silently diverge.
     | *(extra)* HEARTBEAT answered with `last_lsn` | `receiver_peer` | `R4: a HEARTBEAT answer carries 1 but the replica WAL has certified durable_lsn 0` |
     | encoder writes a wrong length field | `wire_decode` | `max 0: Err { code: Poisoned, msg: "" } re-encodes to 7 bytes that differ from the 7 it was decoded from` |
     | `Shipper::capture` also releases | `model` | `R1: replica 0 is durable to 2 but the primary has committed only up to 1` |
-    | *(extra)* `EINTR` not retried | `fuzz/tests/signal.rs` | `the session ended after the signal: serve_connection returned Err(Io(Os { code: 4, kind: Interrupted, .. }))`. **Not caught by `receiver_peer` in 120 s**: libFuzzer's signal lands on the main thread |
+    | *(extra)* `Timed` returns `EINTR` | `fuzz/tests/signal.rs` | `the session ended after the signal: serve_connection returned Err(Io(Os { code: 4, kind: Interrupted, .. }))`. Not caught by `receiver_peer`: libFuzzer's signal lands on the main thread |
+    | *(review)* `Timed` retries without the bound | `fuzz/tests/signal.rs`; `timed::tests` | `a silent primary's session was still open after 4 s under a signal every 100 ms (39 signals; idle_timeout 500 ms)`; `no ACK within 3 s for a record pending under batch_interval 400 ms and a signal every 100 ms`; `the read is still being retried after 60 signals: nothing bounds it` |
+    | *(review)* `Timed` swallows `WouldBlock` / `TimedOut` | `receiver_peer` | `HANG: the receiver sent nothing while the peer waited for the batch_interval commit of records that are pending (nothing further was sent)` |
+    | *(review)* `FrameReader` swallows `WouldBlock` / `TimedOut` | `wire_decode` | `the source timed out 1 times and was interrupted 0 times; read_frame reported 0 timeouts and 0 interruptions` |
+  - **Review round 1 (2026-12-25, designer review of #75 at `fc74c3f`): three required changes,
+    done.** (1) The gate workflow's evaluate step read the wrong `awk` field and could never
+    pass; fixed, and run locally on a passing input (PASS), a short-CPU input and a crash input
+    (FAIL, FAIL). (2) The `EINTR` retry is bounded (`Timed`, above). (3) "Timeouts never fire"
+    is caught by both targets (the two rows above). R-F2's gate clock also counts
+    `receiver.rs`. `main` merged in (#77 fixes the T1 test that was red on the first head).
   - **Measured (4-vCPU sandbox, ASan, tmpfs):** `wire_decode` 471 exec/s, `receiver_peer` 105
     exec/s, `model` 14 exec/s. Corpora after `cmin`: 134 / 364 / 506 entries; seeds 48 / 42 / 17.
   - **CI:** per-PR blocking job `replica — fuzz smoke (R-F1/R-F2/R-F3)` in `ci.yml`

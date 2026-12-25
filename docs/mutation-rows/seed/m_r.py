@@ -17,7 +17,14 @@
 #   ack_before_commit        receiver_peer
 #   heartbeat_last_lsn       receiver_peer   (extra row: R4 on heartbeat answers)
 #   encoder_wrong_len        wire_decode
-#   eintr_not_retried        receiver_peer   (extra row: the defect this PR fixes)
+#   timed_eintr_is_error     fuzz/tests/signal.rs test 1 (extra row: the defect this PR fixes;
+#                            not caught by receiver_peer: libFuzzer's signal lands on the
+#                            main thread)
+#   timed_no_bound           fuzz/tests/signal.rs tests 2 and 3, and
+#                            timed::tests::periodic_signals_cannot_stretch_the_timeout
+#                            (review round 1: a retry that waits the full timeout again)
+#   timed_swallows_timeouts  receiver_peer (review round 1: "timeouts never fire")
+#   reader_swallows_timeouts wire_decode   (the same, inside FrameReader)
 #   release_on_capture       model
 #   catchup_one_late         model           (extra row)
 import sys
@@ -25,6 +32,7 @@ import sys
 W = "crates/open-wal-replica/src/wire.rs"
 R = "crates/open-wal-replica/src/receiver.rs"
 S = "crates/open-wal-replica/src/shipper.rs"
+T = "crates/open-wal-replica/src/timed.rs"
 
 ROWS = {
     "crc_skipped": (W, [(
@@ -87,11 +95,38 @@ ROWS = {
 """,
         """    let len = u32::try_from(body_len).expect("frame body exceeds u32 length field");
 """)]),
-    "eintr_not_retried": (W, [(
-        """                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
+    "timed_eintr_is_error": (T, [(
+        """                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    // A signal.""",
+        """                Err(e) if e.kind() == io::ErrorKind::Interrupted && buf.is_empty() => {
+                    // A signal.""")]),
+    "timed_no_bound": (T, [(
+        """                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
 """,
-        """                Err(e) => return Err(e.into()),
+        """                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
+                    if !buf.is_empty() {
+                        continue;
+                    }
+""")]),
+    "timed_swallows_timeouts": (T, [(
+        """                other => break other,
+""",
+        """                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                other => break other,
+""")]),
+    "reader_swallows_timeouts": (W, [(
+        """        let n = self.inner.read(&mut self.buf[self.end..])?;
+""",
+        """        let n = loop {
+            match self.inner.read(&mut self.buf[self.end..]) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                other => break other?,
+            }
+        };
 """)]),
     "release_on_capture": (S, [(
         """        self.w.producer.capture(lsn, payload);
