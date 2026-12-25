@@ -561,7 +561,7 @@ origin = "pr67"
 description = "A failed data sync at `open` is reported as `Io` instead of `FsyncFailed`."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''arm(2): open must fail with FsyncFailed when the sync of segment 3 fails, got Err(Io(Os { code: 5, kind: InputOutputError, message: "Input/output error" }))'''
+expect = '''arm(2): open must fail with FsyncFailed when the sync of segment 3 fails, got Err(Io(Os { code: 5,'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -988,7 +988,7 @@ origin = "pr69"
 description = "`PermissionDenied` when opening the parent is never tolerated."
 package = "open-wal"
 command = "cargo test --test parent_dir_fsync f3_pre_existing"
-expect = "first open (cold start): Io(Os { code: 13, kind: PermissionDenied"
+expect = '''first open (cold start): Io(Os { code: 13,'''
 requires = ["non-root"]
 watch = ["tests/parent_dir_fsync.rs"]
 
@@ -2005,7 +2005,7 @@ origin = "kickoff-O"
 description = "`commit` builds its own `io::Error` for `FsyncFailed` instead of passing the sync's error through."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''single-segment commit: FsyncFailed must carry the errno of the failed sync (EIO), got Custom { kind: Other, error: "sync" }'''
+expect = '''single-segment commit: FsyncFailed must carry the errno of the failed sync (EIO), got Custom {'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -2025,7 +2025,7 @@ origin = "kickoff-O"
 description = "The sealed-segment sync of `open` fabricates the error in `FsyncFailed`."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''arm(0): open: FsyncFailed must carry the errno of the failed sync (EIO), got Custom { kind: Other, error: "sync" }'''
+expect = '''arm(0): open: FsyncFailed must carry the errno of the failed sync (EIO), got Custom {'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -2045,7 +2045,7 @@ origin = "kickoff-O"
 description = "The active-segment sync of `open` fabricates the error in `FsyncFailed`."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''arm(2): open: FsyncFailed must carry the errno of the failed sync (EIO), got Custom { kind: Other, error: "sync" }'''
+expect = '''arm(2): open: FsyncFailed must carry the errno of the failed sync (EIO), got Custom {'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -2082,7 +2082,7 @@ origin = "pr73"
 description = "`commit` reports `FsyncFailed` with errno 22 instead of the sync's errno."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''single-segment commit: FsyncFailed must carry the errno of the failed sync (EIO), got Os { code: 22, kind: InvalidInput, message: "Invalid argument" }'''
+expect = '''single-segment commit: FsyncFailed must carry the errno of the failed sync (EIO), got Os { code: 22,'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -2102,7 +2102,10 @@ origin = "pr73"
 description = "`Display` for `FsyncFailed` does not print the OS error."
 package = "open-wal"
 command = "cargo test --lib error::tests::fsync_failed_carries_the_os_error"
-expect = '''Display must contain the OS error text "Input/output error (os error 5)": fsync failed; the durability of the data being synced is undetermined'''
+expect = [
+    "Display must contain the OS error text",
+    "fsync failed; the durability of the data being synced is undetermined",
+]
 
 [[mutant.edit]]
 file = "src/error.rs"
@@ -2119,7 +2122,7 @@ origin = "pr73"
 description = "A failed sealed-segment sync at `open` is reported as `Io`."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''arm(0): open must fail with FsyncFailed when the sync of segment 1 fails, got Err(Io(Os { code: 5, kind: InputOutputError, message: "Input/output error" }))'''
+expect = '''arm(0): open must fail with FsyncFailed when the sync of segment 1 fails, got Err(Io(Os { code: 5,'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -2138,7 +2141,7 @@ origin = "pr73"
 description = "A failed commit sync is reported as `Io` instead of `FsyncFailed`."
 package = "open-wal"
 command = "scripts/m8/fsync-fault.sh"
-expect = '''expected FsyncFailed, got Err(Io(Os { code: 5, kind: InputOutputError, message: "Input/output error" }))'''
+expect = '''expected FsyncFailed, got Err(Io(Os { code: 5,'''
 requires = ["cc"]
 watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
 
@@ -3353,7 +3356,7 @@ origin = "pr63"
 description = "The set-aside name is always `.stale.0`."
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test reseed e4_set_aside_never_clobbers"
-expect = "open_seeded: Io(Os { code: 39, kind: DirectoryNotEmpty"
+expect = '''open_seeded: Io(Os { code: 39,'''
 watch = ["crates/open-wal-replica/tests/reseed.rs"]
 
 [[mutant.edit]]

@@ -57,6 +57,15 @@ DEFAULT_TIMEOUT = 900
 # Output that means "the mutant did not build". For a row that is expected to
 # survive, such a failure says nothing about its tests.
 COMPILE_ERROR_MARKS = ("error: could not compile", "error[E")
+# Text an `expect` must not hold: it is printed by the toolchain or the C
+# library, not by the test, and differs between versions (the Debug name of
+# an `io::ErrorKind` for one errno changed between Rust releases). Keep the
+# assertion's own words and the errno number instead.
+UNSTABLE_EXPECT = (
+    ("kind: ", "an io::ErrorKind Debug name depends on the Rust version; cut the text before it"),
+    ("message: \"", "an OS error message depends on the C library; cut the text before it"),
+    ("(os error ", "an OS error message depends on the C library; cut the text before it"),
+)
 ROW_KEYS = {
     "id", "origin", "description", "package", "command", "expect", "edit",
     "requires", "expected", "reason", "finding", "timeout", "env", "watch",
@@ -127,6 +136,10 @@ def parse_manifest(text, where="manifest"):
             exp = [exp]
         if not isinstance(exp, list) or not all(isinstance(x, str) and x for x in exp):
             raise ManifestError(f"{tag}: `expect` is a non-empty string or a list of them")
+        for x in exp:
+            for bad, why in UNSTABLE_EXPECT:
+                if bad in x:
+                    raise ManifestError(f"{tag}: `expect` contains {bad!r}: {why}")
         r["expect"] = exp
         if r["expected"] == "caught" and not exp:
             raise ManifestError(f"{tag}: a row that must be caught needs `expect`")

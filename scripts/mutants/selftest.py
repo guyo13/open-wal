@@ -372,6 +372,12 @@ class RunnerTest(unittest.TestCase):
             "unknown keys": ROW_CAUGHT.replace('package = "demo"', 'package = "demo"\nexpcet = "x"'),
             "unknown `requires` tag": ROW_NEEDS_MACOS.replace('"macos"', '"a-quantum-computer"'),
             "inside the repository": ROW_CAUGHT.replace('file = "limit.txt"', 'file = "../limit.txt"'),
+            "io::ErrorKind Debug name": ROW_CAUGHT.replace(
+                'expect = "the limit must be 10, got 11"',
+                'expect = "got Err(Io(Os { code: 5, kind: InputOutputError"'),
+            "OS error message": ROW_CAUGHT.replace(
+                'expect = "the limit must be 10, got 11"',
+                'expect = ["the limit", "Input/output error (os error 5)"]'),
         }
         for want, text in cases.items():
             with self.subTest(want):

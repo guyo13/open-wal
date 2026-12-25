@@ -92,6 +92,11 @@ new = '''if false && lsn > self.bound {'''
 - **`expect`**: a string, or a list of strings that must all appear in the
   command's output. Choose the text of the assertion that states the broken
   rule, not a generic line such as `test result: FAILED`.
+  Do not include text the toolchain or the C library prints: an `io::ErrorKind`
+  name (`kind: …`) or an OS error message differs between Rust and libc
+  versions. Keep the assertion's words and the errno number (`code: 5,`). The
+  runner refuses a manifest whose `expect` contains `kind: `, `message: "` or
+  `(os error `.
 - **`env`**: optional table of environment variables for the command.
 - **`exclusive`**: optional name. Rows with the same name never run at the same
   time under `--jobs` (a shared mount point, a fixed port).
