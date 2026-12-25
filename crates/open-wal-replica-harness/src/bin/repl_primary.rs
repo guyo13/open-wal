@@ -10,21 +10,24 @@
 
 use std::fs::File;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use open_wal::{Lsn, Wal, WalConfig};
 use open_wal_replica::{ReplicaStatus, RetentionPolicy, Shipper, ShipperConfig};
 use open_wal_replica_harness::cli::{self, Args};
-use open_wal_replica_harness::files::{append_line, open_append};
+use open_wal_replica_harness::files::{Tail, append_line, open_append};
 use open_wal_replica_harness::{exit, payload, proc};
 
-const POINTS: [&str; 5] = [
+const POINTS: [&str; 6] = [
     "after_append",
     "after_commit_before_ledger",
     "after_ledger_before_on_commit",
     "after_on_commit",
     "at_cutover",
+    // Reached only with `--inject-on-commit-after-failed-commit` (N8), where it
+    // always holds.
+    "after_failed_commit",
 ];
 
 struct Node {
@@ -73,7 +76,7 @@ impl Node {
         if hit(&self.die_at) {
             std::process::abort();
         }
-        if hit(&self.hold_at) {
+        if hit(&self.hold_at) || point == "after_failed_commit" {
             self.line(&format!(
                 "hold t={} point={point} lsn={}",
                 proc::now_ms(),
@@ -139,7 +142,16 @@ impl Node {
 }
 
 fn run() -> Result<i32, String> {
-    let a = Args::parse(std::env::args().skip(1), &["inject-release-on-capture"])?;
+    let a = Args::parse(
+        std::env::args().skip(1),
+        &[
+            "inject-release-on-capture",
+            "inject-on-commit-after-failed-commit",
+            "inject-no-reseed-hold",
+            "announce-commits",
+            "start-idle",
+        ],
+    )?;
     a.only(&[
         "dir",
         "replica",
@@ -170,6 +182,10 @@ fn run() -> Result<i32, String> {
         "die-at",
         "hold-at",
         "inject-release-on-capture",
+        "inject-on-commit-after-failed-commit",
+        "inject-no-reseed-hold",
+        "announce-commits",
+        "start-idle",
     ])?;
     let dir = PathBuf::from(a.req("dir")?);
     let ledger_path = PathBuf::from(a.req("ledger")?);
@@ -222,6 +238,10 @@ fn run() -> Result<i32, String> {
     let die_at = point("die-at")?;
     let hold_at = point("hold-at")?;
     let inject = a.flag("inject-release-on-capture");
+    let inject_failed_commit = a.flag("inject-on-commit-after-failed-commit");
+    let inject_no_hold = a.flag("inject-no-reseed-hold");
+    let announce = a.flag("announce-commits");
+    let mut idle = a.flag("start-idle");
     let mut sc = ShipperConfig::new(replicas);
     sc.slot_bytes = a.get("slot-bytes", wal_cfg.max_record_size.max(1) as usize)?;
     sc.ring_bytes = a.get("ring-bytes", 4096 * sc.slot_bytes)?;
@@ -236,8 +256,12 @@ fn run() -> Result<i32, String> {
     proc::die_with_parent(a.opt("parent-pid")?);
     proc::install_sigterm_flag();
 
-    let wal = match Wal::open(&dir, wal_cfg) {
-        Ok((w, _)) => w,
+    let (wal, tail) = match Wal::open(&dir, wal_cfg) {
+        // No spaces: the status file is `key=value` tokens.
+        Ok((w, r)) => {
+            let t: String = format!("{:?}", r.tail_state).split_whitespace().collect();
+            (w, t)
+        }
         Err(e) => fail(exit::OPEN_ERR, &format!("Wal::open: {e}")),
     };
     let file_err = |what: &str, e: std::io::Error| -> ! {
@@ -269,7 +293,7 @@ fn run() -> Result<i32, String> {
         n,
     };
     let l = format!(
-        "start t={} inc={inc} durable={} oldest={}",
+        "start t={} inc={inc} durable={} oldest={} tail={tail}",
         proc::now_ms(),
         node.wal.durable_lsn().0,
         node.wal.oldest_lsn().0
@@ -281,6 +305,9 @@ fn run() -> Result<i32, String> {
     let mut next_batch = Instant::now();
     let mut commits = 0u64;
     let mut quiesced = false;
+    // The control file: append-only lines, consumed in order, each
+    // acknowledged by a status line.
+    let mut control = Tail::new(&control);
     loop {
         if proc::term_requested() {
             // Nothing is ever left staged between iterations: an empty commit
@@ -295,22 +322,73 @@ fn run() -> Result<i32, String> {
             node.shipper.take().expect("shipper").shutdown();
             return Ok(exit::CLEAN);
         }
-        if !quiesced && quiesce_requested(&control) {
-            match node.wal.commit() {
-                Ok(w) => node.shipper.as_mut().expect("shipper").on_commit(w),
-                Err(e) => fail(exit::PRIMARY_COMMIT_ERR, &format!("commit: {e}")),
+        for cmd in control.poll() {
+            let words: Vec<&str> = cmd.split_ascii_whitespace().collect();
+            let id = |w: &[&str]| w.get(1).and_then(|s| s.parse::<usize>().ok());
+            match words.as_slice() {
+                ["quiesce"] if !quiesced => {
+                    match node.wal.commit() {
+                        Ok(w) => node.shipper.as_mut().expect("shipper").on_commit(w),
+                        Err(e) => fail(exit::PRIMARY_COMMIT_ERR, &format!("commit: {e}")),
+                    }
+                    node.poll();
+                    let l = format!(
+                        "quiesced t={} inc={inc} durable={}",
+                        proc::now_ms(),
+                        node.wal.durable_lsn().0
+                    );
+                    node.line(&l);
+                    quiesced = true;
+                }
+                ["quiesce"] => {}
+                ["resume"] => {
+                    idle = false;
+                    next_batch = Instant::now();
+                    let l = format!("resumed t={} inc={inc}", proc::now_ms());
+                    node.line(&l);
+                }
+                ["reseed", _] if id(&words).is_some() => {
+                    let id = id(&words).expect("checked");
+                    let s = node.wal.durable_lsn();
+                    // NEGATIVE CONTROL N9: report `s` without registering the
+                    // hold. Never correct.
+                    let res = if inject_no_hold {
+                        Ok(())
+                    } else {
+                        node.shipper
+                            .as_mut()
+                            .expect("shipper")
+                            .begin_reseed(&node.wal, id, s)
+                    };
+                    let l = match res {
+                        Ok(()) => format!("reseed t={} inc={inc} id={id} s={}", proc::now_ms(), s.0),
+                        Err(e) => format!(
+                            "reseed_err t={} inc={inc} id={id} what={}",
+                            proc::now_ms(),
+                            e.to_string().replace(char::is_whitespace, "_")
+                        ),
+                    };
+                    node.line(&l);
+                }
+                ["end_reseed", _] if id(&words).is_some() => {
+                    let id = id(&words).expect("checked");
+                    node.shipper.as_mut().expect("shipper").end_reseed(id);
+                    let l = format!("end_reseed t={} inc={inc} id={id}", proc::now_ms());
+                    node.line(&l);
+                }
+                _ => {
+                    let l = format!(
+                        "control_err t={} inc={inc} line={}",
+                        proc::now_ms(),
+                        cmd.replace(char::is_whitespace, "_")
+                    );
+                    node.line(&l);
+                    fail(exit::BAD_ARGS, &format!("unknown control line '{cmd}'"));
+                }
             }
-            node.poll();
-            let l = format!(
-                "quiesced t={} inc={inc} durable={}",
-                proc::now_ms(),
-                node.wal.durable_lsn().0
-            );
-            node.line(&l);
-            quiesced = true;
         }
         let now = Instant::now();
-        if !quiesced && now >= next_batch {
+        if !quiesced && !idle && now >= next_batch {
             let mut first = None;
             let mut last = Lsn(0);
             for _ in 0..batch_records {
@@ -333,12 +411,36 @@ fn run() -> Result<i32, String> {
                 last = lsn;
             }
             node.reach("after_append", last);
+            if announce {
+                if let Some(first) = first {
+                    let l = format!(
+                        "committing t={} inc={inc} first={} last={}",
+                        proc::now_ms(),
+                        first.0,
+                        last.0
+                    );
+                    node.line(&l);
+                }
+            }
             let w = match node.wal.commit() {
                 Ok(w) => w,
                 Err(e) => {
                     // Poisoned: NO on_commit.
-                    let l = format!("commit_err t={} inc={inc}", proc::now_ms());
+                    let l = format!(
+                        "commit_err t={} inc={inc} durable={}",
+                        proc::now_ms(),
+                        node.wal.durable_lsn().0
+                    );
                     node.line(&l);
+                    if inject_failed_commit {
+                        eprintln!("repl_primary: commit: {e}");
+                        // NEGATIVE CONTROL N8: release after a failed commit,
+                        // then block (the network threads keep shipping).
+                        // Never correct.
+                        let last = node.wal.last_lsn();
+                        node.shipper.as_mut().expect("shipper").on_commit(last);
+                        node.reach("after_failed_commit", last);
+                    }
                     fail(exit::PRIMARY_COMMIT_ERR, &format!("commit: {e}"));
                 }
             };
@@ -379,7 +481,7 @@ fn run() -> Result<i32, String> {
         }
         let now = Instant::now();
         let mut nap = poll_interval;
-        if quiesced {
+        if quiesced || idle {
             if node.shipper.as_ref().expect("shipper").catching_up() > 0 {
                 nap = nap.min(Duration::from_millis(1));
             }
@@ -390,10 +492,6 @@ fn run() -> Result<i32, String> {
             std::thread::sleep(nap);
         }
     }
-}
-
-fn quiesce_requested(control: &Path) -> bool {
-    std::fs::read_to_string(control).is_ok_and(|s| s.trim() == "quiesce")
 }
 
 fn main() {
