@@ -292,3 +292,20 @@ run on a dedicated runner with zero resource regression and zero oracle violatio
 failure (a resource leak or an invariant breach) is a real bug and reds the run.
 `.github/workflows/soak.yml` runs this nightly + on dispatch (informational/contingent),
 uploading the evidence artifact; it is **not** a per-PR gate.
+
+## `mutants/run.py` — checked-in mutation rows
+
+`mutants/manifest.toml` holds deliberate bugs, each with the command that must
+fail under it and the failure text that command must print (issue #58).
+
+```sh
+python3 scripts/mutants/run.py                 # every row this machine can run
+python3 scripts/mutants/run.py --list          # what would run or be skipped
+python3 scripts/mutants/run.py --changed-since origin/main
+python3 scripts/mutants/selftest.py            # the runner's own tests
+```
+
+It works in git worktrees of `HEAD` under a work directory, never in your
+checkout. `scripts/mutants/with-lazyfs.sh <command>` runs one command with the LazyFS
+gate mount up (used by the rows that need LazyFS). Verdicts, the row format and
+what to do when a row turns red: `mutants/README.md`. CI: `mutants.yml`.

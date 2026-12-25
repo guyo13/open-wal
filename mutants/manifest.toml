@@ -1,0 +1,4749 @@
+# Mutation rows: deliberate bugs, each with the command that must fail under it
+# and the failure text that command must print. Run by scripts/mutants/run.py
+# (CI: .github/workflows/mutants.yml). Format, verdicts and how to add or repair
+# a row: mutants/README.md.
+#
+# Every `old` string must occur exactly once in its file. A row whose anchor no
+# longer matches is BROKEN and fails the run: whoever moved the code re-derives
+# the row (same design-level bug, same test), never deletes it to get green.
+#
+# `origin` names where a row comes from: `prNN` is the reviewer's row for that
+# pull request, `kickoff-X` the implementing agent's row for that kickoff. The
+# scripts they were ported from are in docs/mutation-rows/seed/.
+
+[[mutant]]
+id = "pr56-reader-at-is-reader-from"
+origin = "pr56"
+description = "`reader_at(pos)` is `reader_from(pos.next_lsn)`: it scans the segment prefix again."
+package = "open-wal"
+command = "cargo test --test reader_at_no_prefix_scan reader_at_does_not_scan_the_segment_prefix"
+expect = "it scanned the segment prefix"
+requires = ["linux"]
+watch = ["tests/reader_at_no_prefix_scan.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let next = pos.next_lsn;
+
+'''
+new = '''
+        let next = pos.next_lsn;
+        if true { return self.reader_from(next); }
+
+'''
+
+[[mutant]]
+id = "pr56-rule4-no-lsn-check"
+origin = "pr56"
+description = "`reader_at` rule 4 accepts any CRC-valid record at the offset, whatever its LSN."
+package = "open-wal"
+command = "cargo test --features fuzzing --test reader_position_property p10_arbitrary_positions_never_lie"
+expect = "but lied about the stream"
+watch = ["tests/reader_position_property.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            ScanOutcome::Record { lsn, .. } => lsn == next,
+'''
+new = '''
+            ScanOutcome::Record { .. } => true,
+'''
+
+[[mutant]]
+id = "pr56-rule3-no-structural-checks"
+origin = "pr56"
+description = "`reader_at` rule 3 does no alignment or bounds check on the offset. (No stream-level falsifier, as the v7.2 delta says; the unit rule table pins the `offset > segment_size` case.)"
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_reader_at_rejects_forged_positions"
+expect = "offset past segment_size: expected InvalidPosition, got Ok"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        if pos.offset < HEADER_SIZE || pos.offset > self.segment_size || pos.offset % 8 != 0 {
+'''
+new = '''
+        if false {
+'''
+
+[[mutant]]
+id = "pr56-rule4-any-clean-end"
+origin = "pr56"
+description = "`reader_at` rule 4 accepts a clean end anywhere: in a sealed segment, or with `next_lsn <= durable_lsn`."
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_reader_at_rejects_forged_positions"
+expect = "clean end in a sealed segment: expected InvalidPosition, got Ok"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            ScanOutcome::CleanEnd => i + 1 == self.segments.len() && next > self.durable_lsn,
+'''
+new = '''
+            ScanOutcome::CleanEnd => true,
+'''
+
+[[mutant]]
+id = "pr56-position-lags-one-record"
+origin = "pr56"
+description = "`Reader::position()` reports the record just yielded instead of the next one."
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_position_after_each_record_resumes_identical_remainder"
+expect = "after yielding 1, position().next_lsn() must be 2"
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+    resumable: bool,
+}
+'''
+new = '''
+    resumable: bool,
+    pos_lag: Option<(u64, Lsn)>,
+}
+'''
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+            resumable: true,
+        }
+'''
+new = '''
+            resumable: true,
+            pos_lag: None,
+        }
+'''
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+        }
+        Some(ReaderPos {
+'''
+new = '''
+        }
+        if let Some((o, l)) = self.pos_lag { return Some(ReaderPos { segment_base: self.segments[self.seg_idx], offset: o, next_lsn: l }); }
+        Some(ReaderPos {
+'''
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    }
+                    self.offset += framed_len as u64;
+'''
+new = '''
+                    }
+                    self.pos_lag = Some((self.offset, lsn));
+                    self.offset += framed_len as u64;
+'''
+
+[[mutant]]
+id = "pr56-position-none-at-clean-end"
+origin = "pr56"
+description = "`Reader::position()` is `None` at a clean end of log."
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_end_of_log_position_resumes_after_further_commits"
+expect = "a clean end of log must still have a position"
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                            self.resumable = matches!(outcome, ScanOutcome::CleanEnd);
+'''
+new = '''
+                            let _ = outcome; self.resumable = false;
+'''
+
+[[mutant]]
+id = "pr56-reader-at-no-rule1"
+origin = "pr56"
+description = "`reader_at` skips rule 1: a position below `oldest_lsn` is `InvalidPosition` instead of `ContiguityViolation`."
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_position_below_oldest_after_checkpoint_is_contiguity_violation"
+expect = "expected ContiguityViolation, got InvalidPosition"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        if next < self.oldest_lsn {
+            return Err(WalError::ContiguityViolation);
+        }
+
+'''
+new = ""
+
+[[mutant]]
+id = "pr56-reader-at-no-rule2"
+origin = "pr56"
+description = "`reader_at` has no segment-base rule: a sealed-segment end position is refused once that segment is checkpointed."
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_sealed_end_position_survives_checkpoint_of_that_segment"
+expect = "sealed-end position must survive the checkpoint, got InvalidPosition"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        if let Ok(j) = self.segments.binary_search(&next) {
+'''
+new = '''
+        if let (true, Ok(j)) = (false, self.segments.binary_search(&next)) {
+'''
+
+[[mutant]]
+id = "pr56-invalid-end-resumable"
+origin = "pr56"
+description = "A reader that stopped at an invalid end still reports a position."
+package = "open-wal"
+command = "cargo test --lib position_tests::v72_position_is_none_after_error_and_after_invalid_end"
+expect = "an invalid end is not resumable"
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                            self.resumable = matches!(outcome, ScanOutcome::CleanEnd);
+'''
+new = '''
+                            let _ = outcome; self.resumable = true;
+'''
+
+[[mutant]]
+id = "k-open-no-sync"
+origin = "kickoff-K"
+description = "A recovering `open` syncs nothing and does not fsync the directory (the behaviour before kickoff K)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        let _ = sync_recovered_log;
+'''
+
+[[mutant]]
+id = "pr67-open-no-sync-call-removed"
+origin = "pr67"
+description = "The call to `sync_recovered_log` is removed."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = ""
+
+[[mutant]]
+id = "k-open-syncs-active-only"
+origin = "kickoff-K"
+description = "A recovering `open` syncs only the active segment; no sealed segment."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    for &base in sealed {
+'''
+new = '''
+    for &base in sealed.iter().take(0) {
+'''
+
+[[mutant]]
+id = "pr67-open-syncs-active-only"
+origin = "pr67"
+description = "A recovering `open` syncs only the active segment (reviewer's form)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    for &base in sealed {
+'''
+new = '''
+    for &base in &sealed[..0] {
+'''
+
+[[mutant]]
+id = "k-open-syncs-first-only"
+origin = "kickoff-K"
+description = "A recovering `open` syncs only the first segment."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000019.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    for &base in sealed {
+'''
+new = '''
+    for &base in sealed.iter().take(1) {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    if bases.len() == 1 {
+        segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    }
+'''
+
+[[mutant]]
+id = "pr67-open-syncs-first-only"
+origin = "pr67"
+description = "A recovering `open` syncs only the first segment (reviewer's form)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000019.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    for &base in sealed {
+'''
+new = '''
+    let _ = sealed;
+    for &base in bases.iter().take(1) {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = active;
+'''
+
+[[mutant]]
+id = "k-open-skips-empty-active"
+origin = "kickoff-K"
+description = "The active segment is not synced when it holds no record."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-empty-active]: expected exactly 1 fdatasync on 00000000000000000019.wal — the ACTIVE segment (which holds no record) — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        sync_recovered_log(dir, bases, &active, last_lsn < Lsn(bases[last_idx]))?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
+'''
+new = '''
+fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File, active_empty: bool) -> Result<()> {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    if !active_empty {
+        segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    }
+'''
+
+[[mutant]]
+id = "pr67-open-no-sync-when-active-empty"
+origin = "pr67"
+description = "Nothing is synced when the active segment holds no record."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-empty-active]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        if last_lsn >= Lsn(bases[last_idx]) {
+            sync_recovered_log(dir, bases, &active)?;
+        }
+'''
+
+[[mutant]]
+id = "pr67-open-skips-empty-active"
+origin = "pr67"
+description = "Only the empty active segment's own sync is skipped."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-empty-active]: expected exactly 1 fdatasync on 00000000000000000019.wal — the ACTIVE segment (which holds no record) — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        sync_recovered_log(dir, bases, &active, last_lsn >= Lsn(bases[last_idx]))?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
+'''
+new = '''
+fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File, has: bool) -> Result<()> {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    if has {
+        segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    }
+'''
+
+[[mutant]]
+id = "k-open-no-dir-fsync"
+origin = "pr67"
+description = "A recovering `open` does not fsync the WAL directory. (Also `m_k.py no_dir_fsync`.)"
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fsync of the WAL directory (when open recovers an existing log), got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    fsync_dir(dir)
+'''
+new = '''
+    Ok(())
+'''
+
+[[mutant]]
+id = "k-open-sync-error-swallowed"
+origin = "kickoff-K"
+description = "A failed data sync at `open` is ignored."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "arm(0): open must fail with FsyncFailed when the sync of segment 1 fails, got Ok(Lsn(3))"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+        let _ = segment::sync_data_fully(&file);
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = segment::sync_data_fully(active);
+'''
+
+[[mutant]]
+id = "pr67-open-sync-errors-swallowed"
+origin = "pr67"
+description = "Sync errors of sealed and active segments are swallowed at `open`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "arm(0): open must fail with FsyncFailed when the sync of segment 1 fails, got Ok(Lsn(3))"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+        segment::sync_data_fully(&file).ok();
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    segment::sync_data_fully(active).ok();
+'''
+
+[[mutant]]
+id = "pr67-open-sealed-sync-error-swallowed"
+origin = "pr67"
+description = "A failed sync of a sealed segment is swallowed at `open`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "arm(0): open must fail with FsyncFailed when the sync of segment 1 fails, got Ok(Lsn(3))"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+        segment::sync_data_fully(&file).ok();
+'''
+
+[[mutant]]
+id = "pr67-open-active-sync-error-swallowed"
+origin = "pr67"
+description = "A failed sync of the active segment is swallowed at `open`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "arm(2): open must fail with FsyncFailed when the sync of segment 3 fails, got Ok(Lsn(3))"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    segment::sync_data_fully(active).ok();
+'''
+
+[[mutant]]
+id = "pr67-open-sync-failure-is-io"
+origin = "pr67"
+description = "A failed data sync at `open` is reported as `Io` instead of `FsyncFailed`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''arm(2): open must fail with FsyncFailed when the sync of segment 3 fails, got Err(Io(Os { code: 5, kind: InputOutputError, message: "Input/output error" }))'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    segment::sync_data_fully(active)?;
+'''
+
+[[mutant]]
+id = "pr67-open-fsyncs-parent-not-dir"
+origin = "pr67"
+description = "Step 5 fsyncs the directory's parent instead of the WAL directory."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fsync of the WAL directory (when open recovers an existing log), got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    fsync_dir(dir)
+'''
+new = '''
+    fsync_dir(dir.parent().unwrap())
+'''
+
+[[mutant]]
+id = "pr67-open-syncs-active-twice"
+origin = "pr67"
+description = "The active segment is synced twice at `open`."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000037.wal — the ACTIVE segment — before open returns, got 2"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    }
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    }
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+
+[[mutant]]
+id = "pr67-open-dir-fsync-before-data"
+origin = "pr67"
+description = "The directory is fsynced before the data syncs."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+expected = "survives"
+reason = "No order between the data syncs and the directory fsync of §8.1 step 5 is specified; K2 asserts counts (accepted at review of #67)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    let (_, sealed) = bases.split_last().expect("bases is non-empty");
+    for &base in sealed {
+'''
+new = '''
+    let (_, sealed) = bases.split_last().expect("bases is non-empty");
+    fsync_dir(dir)?;
+    for &base in sealed {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    fsync_dir(dir)
+'''
+new = '''
+    Ok(())
+'''
+
+[[mutant]]
+id = "pr67-open-sync-only-after-truncation"
+origin = "pr67"
+description = "The recovered log is synced only when recovery truncated a torn tail (never on a clean log)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        if tail_state != TailState::Clean {
+            sync_recovered_log(dir, bases, &active)?;
+        }
+'''
+
+[[mutant]]
+id = "k-open-sync-skipped-after-truncation"
+origin = "pr67"
+description = "The recovered log is not synced when recovery truncated a torn tail. (Survived at #67's first head; K2 case `reopen-torn` was added for it. Also `m_k.py skip_on_torn`.)"
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-torn]: expected exactly 1 fdatasync on 00000000000000000001.wal — a SEALED segment (the sync is unconditional: a torn tail on the active segment does not excuse it) — before ope"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        if tail_state == TailState::Clean {
+            sync_recovered_log(dir, bases, &active)?;
+        }
+'''
+
+[[mutant]]
+id = "l-no-parent-fsync-on-recovery"
+origin = "pr69"
+description = "The recovery branch of `open` issues no parent fsync. (Also `m_l.py no_recovery_parent_fsync`.)"
+package = "open-wal"
+command = "scripts/m8/parent-dirfsync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fsync of dir's parent"
+requires = ["strace"]
+watch = ["scripts/m8/parent-dirfsync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        if bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        }
+'''
+
+[[mutant]]
+id = "pr69-parent-fsync-twice"
+origin = "pr69"
+description = "Two parent fsyncs per `open`."
+package = "open-wal"
+command = "scripts/m8/parent-dirfsync-presence.sh"
+expect = "FAIL [nested]: expected exactly 2 fsyncs of dir's parent (one for creating dir, one after the cold start), got 3"
+requires = ["strace"]
+watch = ["scripts/m8/parent-dirfsync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // recovery already made durable stays, which is harmless (D7).
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        // recovery already made durable stays, which is harmless (D7).
+        fsync_parent_of(dir, dir_existed)?;
+        fsync_parent_of(dir, dir_existed)?;
+'''
+
+[[mutant]]
+id = "pr69-parent-fsync-before-recovery"
+origin = "pr69"
+description = "The parent fsync is issued before recovery's own syncs (reviewer's form)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: the fsync of dir's PARENT is not the last sync of open: it must come after every .wal fdatasync and after the last fsync of dir (§8.1 step 5 first, then §8.4.1 rule 3); sync c"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let rec = if bases.is_empty() {
+            Self::cold_start(dir, config.segment_size, seed)?
+        } else {
+            Self::recover_all(dir, &bases, config)?
+        };
+
+        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
+        // before it returns, as its last sync. After a cold start that is once
+        // the first segment exists and `dir` is fsynced; after a recovery it is
+        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
+        // step 5). The recovery case covers a directory whose own entry was
+        // never made durable: one an earlier `open` cold-started before dying
+        // short of this call, or a log copied in by a restore (§15.6). A
+        // failure here returns `Io` with no handle; a torn-tail truncation that
+        // recovery already made durable stays, which is harmless (D7).
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        if !bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        }
+        let rec = if bases.is_empty() {
+            let r = Self::cold_start(dir, config.segment_size, seed)?;
+            fsync_parent_of(dir, dir_existed)?;
+            r
+        } else {
+            Self::recover_all(dir, &bases, config)?
+        };
+
+        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
+        // before it returns, as its last sync. After a cold start that is once
+        // the first segment exists and `dir` is fsynced; after a recovery it is
+        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
+        // step 5). The recovery case covers a directory whose own entry was
+        // never made durable: one an earlier `open` cold-started before dying
+        // short of this call, or a log copied in by a restore (§15.6). A
+        // failure here returns `Io` with no handle; a torn-tail truncation that
+        // recovery already made durable stays, which is harmless (D7).
+'''
+
+[[mutant]]
+id = "l-parent-fsync-before-recover-all"
+origin = "kickoff-L"
+description = "The recovery branch fsyncs the parent before `recover_all`."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: the fsync of dir's PARENT is not the last sync of open: it must come after every .wal fdatasync and after the last fsync of dir (§8.1 step 5 first, then §8.4.1 rule 3); sync c"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            Self::recover_all(dir, &bases, config)?
+        };
+
+        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
+        // before it returns, as its last sync. After a cold start that is once
+        // the first segment exists and `dir` is fsynced; after a recovery it is
+        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
+        // step 5). The recovery case covers a directory whose own entry was
+        // never made durable: one an earlier `open` cold-started before dying
+        // short of this call, or a log copied in by a restore (§15.6). A
+        // failure here returns `Io` with no handle; a torn-tail truncation that
+        // recovery already made durable stays, which is harmless (D7).
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+            fsync_parent_of(dir, dir_existed)?;
+            Self::recover_all(dir, &bases, config)?
+        };
+
+        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
+        // before it returns, as its last sync. After a cold start that is once
+        // the first segment exists and `dir` is fsynced; after a recovery it is
+        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
+        // step 5). The recovery case covers a directory whose own entry was
+        // never made durable: one an earlier `open` cold-started before dying
+        // short of this call, or a log copied in by a restore (§15.6). A
+        // failure here returns `Io` with no handle; a torn-tail truncation that
+        // recovery already made durable stays, which is harmless (D7).
+        if bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        }
+'''
+
+[[mutant]]
+id = "pr69-einval-not-tolerated"
+origin = "pr69"
+description = "`EINVAL` from the parent fsync is never tolerated."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync_recovery l3a_cold_start_tolerates_einval_from_the_parent_fsync"
+expect = "EINVAL from the fsync of dir's parent must be tolerate"
+requires = ["linux"]
+watch = ["tests/parent_dir_fsync_recovery.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+new = ""
+
+[[mutant]]
+id = "l-einval-strict-on-recovery"
+origin = "kickoff-L"
+description = "`EINVAL` from the parent fsync is not tolerated on the recovery branch."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync_recovery l3b_reopen_tolerates_einval_from_the_parent_fsync"
+expect = "EINVAL from the fsync of dir's parent must be tolerated on"
+requires = ["linux"]
+watch = ["tests/parent_dir_fsync_recovery.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        fsync_parent_of(dir, dir_existed, bases.is_empty())?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+fn fsync_parent_of(dir: &Path, dir_existed: bool) -> Result<()> {
+'''
+new = '''
+fn fsync_parent_of(dir: &Path, dir_existed: bool, tolerate_einval: bool) -> Result<()> {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+new = '''
+        Err(WalError::Io(e)) if tolerate_einval && e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+
+[[mutant]]
+id = "l-einval-strict-on-cold-start"
+origin = "kickoff-L"
+description = "`EINVAL` from the parent fsync is not tolerated on the cold-start branch."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync_recovery l3a_cold_start_tolerates_einval_from_the_parent_fsync"
+expect = "EINVAL from the fsync of dir's parent must be tolerate"
+requires = ["linux"]
+watch = ["tests/parent_dir_fsync_recovery.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        fsync_parent_of(dir, dir_existed, !bases.is_empty())?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+fn fsync_parent_of(dir: &Path, dir_existed: bool) -> Result<()> {
+'''
+new = '''
+fn fsync_parent_of(dir: &Path, dir_existed: bool, tolerate_einval: bool) -> Result<()> {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+new = '''
+        Err(WalError::Io(e)) if tolerate_einval && e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+
+[[mutant]]
+id = "pr69-any-errno-tolerated"
+origin = "pr69"
+description = "Every errno from the parent fsync is tolerated."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync --test parent_dir_fsync_recovery --test parent_dir_fsync_child && scripts/m8/parent-dirfsync-presence.sh && scripts/m8/open-sync-presence.sh"
+requires = ["strace"]
+watch = ["tests/parent_dir_fsync.rs", "tests/parent_dir_fsync_recovery.rs", "tests/parent_dir_fsync_child.rs", "scripts/m8/parent-dirfsync-presence.sh", "scripts/m8/open-sync-presence.sh"]
+expected = "survives"
+reason = "No reachable parent fsync fails with an errno other than EINVAL (accepted at review of #69)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+new = '''
+        Err(WalError::Io(_)) => Ok(()),
+'''
+
+[[mutant]]
+id = "pr69-ebadf-tolerated"
+origin = "pr69"
+description = "`EBADF` from the parent fsync is tolerated as well as `EINVAL`."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync --test parent_dir_fsync_recovery --test parent_dir_fsync_child && scripts/m8/parent-dirfsync-presence.sh && scripts/m8/open-sync-presence.sh"
+requires = ["strace"]
+watch = ["tests/parent_dir_fsync.rs", "tests/parent_dir_fsync_recovery.rs", "tests/parent_dir_fsync_child.rs", "scripts/m8/parent-dirfsync-presence.sh", "scripts/m8/open-sync-presence.sh"]
+expected = "survives"
+reason = "No reachable parent fsync fails with EBADF (accepted at review of #69)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+'''
+new = '''
+        Err(WalError::Io(e)) if matches!(e.raw_os_error(), Some(EINVAL) | Some(9)) => Ok(()),
+'''
+
+[[mutant]]
+id = "pr69-permission-denied-any-dir"
+origin = "pr69"
+description = "`PermissionDenied` when opening the parent is tolerated even for a directory this `open` created."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync --test parent_dir_fsync_recovery"
+requires = ["non-root"]
+watch = ["tests/parent_dir_fsync.rs", "tests/parent_dir_fsync_recovery.rs"]
+expected = "survives"
+reason = "Equivalent: a directory this open created has a parent that was just opened for the creation walk (accepted at review of #69)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(e) if dir_existed && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+'''
+new = '''
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+'''
+
+[[mutant]]
+id = "pr69-permission-denied-never"
+origin = "pr69"
+description = "`PermissionDenied` when opening the parent is never tolerated."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync f3_pre_existing"
+expect = "first open (cold start): Io(Os { code: 13, kind: PermissionDenied"
+requires = ["non-root"]
+watch = ["tests/parent_dir_fsync.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(e) if dir_existed && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+'''
+new = ""
+
+[[mutant]]
+id = "pr69-any-parent-open-failure"
+origin = "pr69"
+description = "Every failure to open the parent of a pre-existing directory is tolerated (e.g. `NotFound`)."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync --test parent_dir_fsync_recovery --test parent_dir_fsync_child && scripts/m8/parent-dirfsync-presence.sh"
+requires = ["strace"]
+watch = ["tests/parent_dir_fsync.rs", "tests/parent_dir_fsync_recovery.rs", "tests/parent_dir_fsync_child.rs", "scripts/m8/parent-dirfsync-presence.sh"]
+expected = "survives"
+reason = "No test makes the parent open fail with an error other than PermissionDenied; the behaviour predates #69 (accepted at review)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        Err(e) if dir_existed && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+'''
+new = '''
+        Err(_) if dir_existed => return Ok(()),
+'''
+
+[[mutant]]
+id = "l-recovery-fsyncs-dir-not-parent-everywhere"
+origin = "pr69"
+description = "The parent fsync is replaced by a second fsync of `dir`, on both branches."
+package = "open-wal"
+command = "scripts/m8/parent-dirfsync-presence.sh"
+expect = "FAIL [nested]: no fsync of dir's parent"
+requires = ["strace"]
+watch = ["scripts/m8/parent-dirfsync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        fsync_dir(dir)?;
+'''
+
+[[mutant]]
+id = "l-recovery-no-unopenable-parent-tolerance"
+origin = "kickoff-L"
+description = "The recovery branch does not tolerate an unopenable parent of a pre-existing directory."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync_recovery l2_"
+expect = "a recovered directory pre-existed, so PermissionDenied on opening its parent must be tolerated"
+requires = ["non-root"]
+watch = ["tests/parent_dir_fsync_recovery.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        fsync_parent_of(dir, dir_existed && bases.is_empty())?;
+'''
+
+[[mutant]]
+id = "l-einval-tolerated-for-dir-itself"
+origin = "kickoff-L"
+description = "`EINVAL` is also tolerated for the fsync of `dir` itself (roll, checkpoint, discard, creation walk)."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync --test parent_dir_fsync_recovery --test parent_dir_fsync_child && scripts/m8/parent-dirfsync-presence.sh && scripts/m8/open-sync-presence.sh && scripts/m8/dirfsync-presence.sh"
+requires = ["strace"]
+watch = ["tests/parent_dir_fsync.rs", "tests/parent_dir_fsync_recovery.rs", "tests/parent_dir_fsync_child.rs", "scripts/m8/parent-dirfsync-presence.sh", "scripts/m8/open-sync-presence.sh", "scripts/m8/dirfsync-presence.sh"]
+expected = "survives"
+reason = "No test produces EINVAL from the fsync of dir itself (reported in kickoff L; accepted)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    rustix::fs::fsync(dir_file).map_err(io::Error::from)?;
+    Ok(())
+'''
+new = '''
+    match rustix::fs::fsync(dir_file) {
+        Ok(()) | Err(rustix::io::Errno::INVAL) => Ok(()),
+        Err(e) => Err(WalError::Io(io::Error::from(e))),
+    }
+'''
+
+[[mutant]]
+id = "l-recovery-parent-fsync-result-discarded"
+origin = "kickoff-L"
+description = "The result of the recovery-branch parent fsync is discarded."
+package = "open-wal"
+command = "cargo test --test parent_dir_fsync --test parent_dir_fsync_recovery --test parent_dir_fsync_child && scripts/m8/parent-dirfsync-presence.sh && scripts/m8/open-sync-presence.sh"
+requires = ["strace"]
+watch = ["tests/parent_dir_fsync.rs", "tests/parent_dir_fsync_recovery.rs", "tests/parent_dir_fsync_child.rs", "scripts/m8/parent-dirfsync-presence.sh", "scripts/m8/open-sync-presence.sh"]
+expected = "survives"
+reason = "No reachable parent fsync fails with an errno other than EINVAL, which is tolerated anyway (expected to survive in kickoff L)."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        if bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        } else {
+            let _ = fsync_parent_of(dir, dir_existed);
+        }
+'''
+
+[[mutant]]
+id = "l-cold-start-no-parent-fsync"
+origin = "kickoff-L"
+description = "A cold start issues no parent fsync."
+package = "open-wal"
+command = "scripts/m8/parent-dirfsync-presence.sh"
+expect = "FAIL [nested]: no fsync of dir's parent"
+requires = ["strace"]
+watch = ["scripts/m8/parent-dirfsync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        if !bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        }
+'''
+
+[[mutant]]
+id = "l-recovery-fsyncs-dir-not-parent"
+origin = "kickoff-L"
+description = "The recovery branch fsyncs `dir` again instead of its parent."
+package = "open-wal"
+command = "scripts/m8/parent-dirfsync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fsync of dir's parent"
+requires = ["strace"]
+watch = ["scripts/m8/parent-dirfsync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+'''
+new = '''
+        if bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        } else {
+            fsync_dir(dir)?;
+        }
+'''
+
+[[mutant]]
+id = "pr72-report-without-zeroing"
+origin = "pr72"
+description = "A clean end is verified and reported, but never zeroed."
+package = "open-wal"
+command = "cargo test --test stale_tail n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared"
+expect = "(b): [3136, 262144) must be all zero after the recovering open (D10, §8.2.1)"
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = ""
+
+[[mutant]]
+id = "n-no-clean-end-zeroing"
+origin = "kickoff-N"
+description = "No verify, no zeroing and no report on a clean end (the behaviour before kickoff N, audit F2)."
+package = "open-wal"
+command = "cargo test --test torn_fabricated f2_first_block_lost_resurrects_stale_records"
+expect = "AUDIT-F2: stale records survive recovery (D10/D6), at LSN 4: the recovering open reported durable_lsn 3 with a Clean tail and left non-zero bytes beyond the write offset"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if ctx.is_active {
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+            tail_state = TailState::StaleBytesCleared {
+                segment_base: ctx.base_lsn,
+                offset: x,
+                first_stale,
+            };
+        }
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+    }
+'''
+new = '''
+    let _ = (file, ctx.is_active);
+'''
+
+[[mutant]]
+id = "n-zero-only-if-found"
+origin = "pr72"
+description = "The active tail is zeroed only when the verify read found a non-zero byte. (Also `m_n.py zero_if_found`.)"
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: no pwrite64 on the active segment 00000000000000000037.wal: every recovering open must zero [X, segment_size) of the active segment, whether or not its tail is already zero (§"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        }
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = '''
+            segment::zero_to_eof(file, x, ctx.segment_size)?;
+        }
+'''
+
+[[mutant]]
+id = "pr72-clean-end-zeroing-64k"
+origin = "pr72"
+description = "Clean-end zeroing stops 64 KiB after X."
+package = "open-wal"
+command = "cargo test --test stale_tail n3a_stale_record_far_beyond_the_scan_bound_is_reported_and_cleared"
+expect = "(a): [3136, 262144) must be all zero after the recovering open (D10, §8.2.1)"
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = '''
+        segment::zero_to_eof(file, x, std::cmp::min(ctx.segment_size, x + 65536))?;
+'''
+
+[[mutant]]
+id = "n-clean-end-zeroing-bounded"
+origin = "kickoff-N"
+description = "Clean-end zeroing covers only a scan-bound window, not to the end of the segment."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = "(d): [64, 262144) must be all zero after the recovering open (D10, §8.2.1)"
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = '''
+        segment::zero_to_eof(file, x, std::cmp::min(ctx.segment_size, x + scan_bound(ctx.max_record_size)))?;
+'''
+
+[[mutant]]
+id = "n-zero-to-eof-first-chunk-only"
+origin = "kickoff-N"
+description = "`zero_to_eof` writes its first 64 KiB chunk only (clean end and torn tail alike)."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = "(d): [64, 262144) must be all zero after the recovering open (D10, §8.2.1)"
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+        file.write_all_at(&zeros[..n], off)?;
+        off += n as u64;
+    }
+'''
+new = '''
+        file.write_all_at(&zeros[..n], off)?;
+        off = to;
+    }
+'''
+
+[[mutant]]
+id = "pr72-verify-one-byte-short"
+origin = "pr72"
+description = "The verify read stops one byte before `segment_size`."
+package = "open-wal"
+command = "cargo test --test stale_tail n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared"
+expect = [
+    "---- n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared stdout ----",
+    "left: Clean",
+    "right: StaleBytesCleared { segment_base: Lsn(1), offset: 3136, first_stale: 262143 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+'''
+new = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size - 1)? {
+'''
+
+[[mutant]]
+id = "pr72-verify-skips-partial-chunk"
+origin = "pr72"
+description = "`first_nonzero` skips a trailing partial chunk."
+package = "open-wal"
+command = "cargo test --test stale_tail n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared"
+expect = [
+    "---- n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared stdout ----",
+    "left: Clean",
+    "right: StaleBytesCleared { segment_base: Lsn(1), offset: 3136, first_stale: 262143 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+    while off < segment_size {
+'''
+new = '''
+    while off + CHUNK as u64 <= segment_size {
+'''
+
+[[mutant]]
+id = "n-verify-bounded-window"
+origin = "kickoff-N"
+description = "The verify read covers only a scan-bound window."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = [
+    "---- n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared stdout ----",
+    "left: Clean",
+    "right: StaleBytesCleared { segment_base: Lsn(101), offset: 64, first_stale: 69712 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+'''
+new = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, std::cmp::min(ctx.segment_size, x + scan_bound(ctx.max_record_size)))? {
+'''
+
+[[mutant]]
+id = "pr72-report-fields-swapped"
+origin = "pr72"
+description = "`StaleBytesCleared` swaps `offset` and `first_stale`."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = [
+    "---- n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared stdout ----",
+    "left: StaleBytesCleared { segment_base: Lsn(101), offset: 69712, first_stale: 64 }",
+    "right: StaleBytesCleared { segment_base: Lsn(101), offset: 64, first_stale: 69712 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                offset: x,
+                first_stale,
+'''
+new = '''
+                offset: first_stale,
+                first_stale: x,
+'''
+
+[[mutant]]
+id = "pr72-report-wrong-base"
+origin = "pr72"
+description = "`StaleBytesCleared` carries `base_lsn + 1`."
+package = "open-wal"
+command = "cargo test --test stale_tail n3a_stale_record_far_beyond_the_scan_bound_is_reported_and_cleared"
+expect = [
+    "---- n3a_stale_record_far_beyond_the_scan_bound_is_reported_and_cleared stdout ----",
+    "left: StaleBytesCleared { segment_base: Lsn(2), offset: 3136, first_stale: 138312 }",
+    "right: StaleBytesCleared { segment_base: Lsn(1), offset: 3136, first_stale: 138312 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                segment_base: ctx.base_lsn,
+'''
+new = '''
+                segment_base: Lsn(ctx.base_lsn.0 + 1),
+'''
+
+[[mutant]]
+id = "pr72-sealed-segments-zeroed"
+origin = "pr72"
+description = "Clean-end handling is applied to sealed segments too (D12)."
+package = "open-wal"
+command = "cargo test --test stale_tail n3f_sealed_segment_with_nonzero_bytes_beyond_its_clean_end_is_not_written"
+expect = "open wrote to a sealed segment (D12)"
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if ctx.is_active {
+'''
+new = '''
+    if true {
+'''
+
+[[mutant]]
+id = "n-sealed-segments-zeroed"
+origin = "kickoff-N"
+description = "Clean-end verify and zeroing also run on sealed segments (D12)."
+package = "open-wal"
+command = "cargo test --test stale_tail n3f_sealed_segment_with_nonzero_bytes_beyond_its_clean_end_is_not_written"
+expect = "open wrote to a sealed segment (D12)"
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if ctx.is_active {
+'''
+new = '''
+    {
+'''
+
+[[mutant]]
+id = "n-torn-tail-not-zeroed"
+origin = "pr72"
+description = "A torn tail is reported truncated but `[X, EOF)` is not zeroed. (Also `m68.py r2_no_zeroing`, `pr68_independent_review.py skip_zero_on_torn_tail`.)"
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn(1), offset: 3136 } but [3136, EOF) is not all zero: first non-zero byte at 3136 (D4/D10, §8.2.1)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, ctx.segment_size)?;
+    Ok(SegmentRecovery {
+'''
+new = '''
+    // step 5 issues the one sync of the active segment.
+    Ok(SegmentRecovery {
+'''
+
+[[mutant]]
+id = "n-step5-no-active-sync"
+origin = "pr72"
+description = "§8.1 step 5 does not sync the active segment, so recovery's zeroing is never synced. (Also `m_n.py no_active_sync`.)"
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: expected exactly 1 fdatasync on 00000000000000000037.wal — the ACTIVE segment — before open returns, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = active;
+'''
+
+[[mutant]]
+id = "pr72-accessor-maps-report-to-truncated"
+origin = "pr72"
+description = "The fuzzing classifier accessor maps `StaleBytesCleared` to `Truncated`."
+package = "open-wal"
+command = "cargo test --features fuzzing --test differential differential_scenario_matrix"
+expect = "DIVERGENCE [mid-sentinel] active=true base=1 seg=4096 max=256: production=Truncated { offset: 96, max_lsn: 1 } reference=Clean { max_lsn: 1 }"
+watch = ["tests/differential.rs"]
+
+[[mutant.edit]]
+file = "src/lib.rs"
+old = '''
+                TailState::Clean | TailState::StaleBytesCleared { .. } => SegClass::Clean {
+'''
+new = '''
+                TailState::Clean => SegClass::Clean {
+'''
+
+[[mutant.edit]]
+file = "src/lib.rs"
+old = '''
+                TailState::TruncatedAt { offset, .. } => SegClass::Truncated {
+'''
+new = '''
+                TailState::TruncatedAt { offset, .. } | TailState::StaleBytesCleared { offset, .. } => SegClass::Truncated {
+'''
+
+[[mutant]]
+id = "pr72-verify-read-error-swallowed"
+origin = "pr72"
+description = "An error of the verify read is swallowed (treated as all zero)."
+package = "open-wal"
+command = "cargo test --test stale_tail --test torn_fabricated"
+watch = ["tests/stale_tail.rs", "tests/torn_fabricated.rs"]
+expected = "survives"
+reason = "No test injects a read error into the verify read (accepted at review of #72)."
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+'''
+new = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size).unwrap_or(None) {
+'''
+
+[[mutant]]
+id = "pr72-stale-bytes-fatal"
+origin = "pr72"
+description = "Stale bytes beyond a clean end make `open` fail instead of being reported."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = '''Corruption { segment: Lsn(101), offset: 69712, detail: "stale" }'''
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+            tail_state = TailState::StaleBytesCleared {
+'''
+new = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+            if first_stale > 0 {
+                return Err(WalError::Corruption { segment: ctx.base_lsn, offset: first_stale, detail: "stale" });
+            }
+            tail_state = TailState::StaleBytesCleared {
+'''
+
+[[mutant]]
+id = "pr72-zeroing-from-x-plus-8"
+origin = "pr72"
+description = "Clean-end zeroing starts at X + 8."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: the first pwrite64 on the active segment is at offset 2088, expected the end of records X = 2080; (offset, length) = [(2088, 2008)]"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = '''
+        segment::zero_to_eof(file, x + 8, ctx.segment_size)?;
+'''
+
+[[mutant]]
+id = "n-verify-and-zero-from-x-plus-20"
+origin = "kickoff-N"
+description = "Verify and zero from X + 20 (after the all-zero header) instead of X. No behavioural difference; only the strace check of the first offset sees it."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: the first pwrite64 on the active segment is at offset 2100, expected the end of records X = 2080; (offset, length) = [(2100, 1996)]"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+'''
+new = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x + 20, ctx.segment_size)? {
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = '''
+        segment::zero_to_eof(file, x + 20, ctx.segment_size)?;
+'''
+
+[[mutant]]
+id = "n-report-always"
+origin = "kickoff-N"
+description = "`StaleBytesCleared` is reported even when the tail is all zero."
+package = "open-wal"
+command = "cargo test --test stale_tail n3c_all_zero_tail_is_clean"
+expect = [
+    "---- n3c_all_zero_tail_is_clean stdout ----",
+    "left: (Lsn(3), StaleBytesCleared { segment_base: Lsn(1), offset: 3136, first_stale: 3136 })",
+    "right: (Lsn(3), Clean)",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+'''
+new = '''
+        let found = segment::first_nonzero(file, x, ctx.segment_size)?;
+        {
+            let first_stale = found.unwrap_or(x);
+'''
+
+[[mutant]]
+id = "n-report-never"
+origin = "kickoff-N"
+description = "`StaleBytesCleared` is never reported."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = [
+    "---- n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared stdout ----",
+    "left: Clean",
+    "right: StaleBytesCleared { segment_base: Lsn(101), offset: 64, first_stale: 69712 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+            tail_state = TailState::StaleBytesCleared {
+                segment_base: ctx.base_lsn,
+                offset: x,
+                first_stale,
+            };
+'''
+new = '''
+            let _ = first_stale;
+'''
+
+[[mutant]]
+id = "n-skip-empty-active"
+origin = "kickoff-N"
+description = "The clean-end rule is skipped when the active segment holds no record."
+package = "open-wal"
+command = "cargo test --test stale_tail n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared"
+expect = [
+    "---- n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared stdout ----",
+    "left: Clean",
+    "right: StaleBytesCleared { segment_base: Lsn(101), offset: 64, first_stale: 69712 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if ctx.is_active {
+'''
+new = '''
+    if ctx.is_active && last_valid >= ctx.base_lsn {
+'''
+
+[[mutant]]
+id = "n-first-stale-is-chunk-start"
+origin = "kickoff-N"
+description = "`first_nonzero` returns the start of the chunk instead of the byte's offset."
+package = "open-wal"
+command = "cargo test --test stale_tail n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared"
+expect = [
+    "---- n3b_single_nonzero_byte_at_the_end_of_the_segment_is_reported_and_cleared stdout ----",
+    "left: StaleBytesCleared { segment_base: Lsn(1), offset: 3136, first_stale: 199744 }",
+    "right: StaleBytesCleared { segment_base: Lsn(1), offset: 3136, first_stale: 262143 }",
+]
+watch = ["tests/stale_tail.rs"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+            return Ok(Some(off + i as u64));
+'''
+new = '''
+            let _ = i;
+            return Ok(Some(off));
+'''
+
+[[mutant]]
+id = "n-zeroing-from-x-minus-8"
+origin = "kickoff-N"
+description = "Clean-end zeroing starts at X − 8: it destroys the end of the last record."
+package = "open-wal"
+command = "cargo test --test recovery_resurrection repeated_torn_recovery_is_idempotent"
+expect = "recovery must be idempotent"
+watch = ["tests/recovery_resurrection.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+'''
+new = '''
+        segment::zero_to_eof(file, x - 8, ctx.segment_size)?;
+'''
+
+[[mutant]]
+id = "n-cold-start-zeroes"
+origin = "kickoff-N"
+description = "A cold start also zeroes (and syncs) the new segment."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [cold]: a cold start's pwrite64 calls on the segment changed"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let active = segment::create(dir, seed, segment_size)?;
+        fsync_dir(dir)?;
+'''
+new = '''
+        let active = segment::create(dir, seed, segment_size)?;
+        segment::zero_to_eof(&active, HEADER_SIZE, segment_size)?;
+        segment::sync_data_fully(&active).map_err(WalError::FsyncFailed)?;
+        fsync_dir(dir)?;
+'''
+
+[[mutant]]
+id = "pr68-never-torn-mid-log"
+origin = "pr68"
+description = "The forward scan never finds a continuation: mid-log damage is truncated silently (D5)."
+package = "open-wal"
+command = "cargo test --test torn_fabricated f3_middle_block_of_unacked_batch_lost_characterization"
+expect = "AUDIT-F3 observation changed: open's result in the F3 state is now `Ok`, it was `TornMidLog`. This pin is an observation, not an endorsement: record the F3 decision, then"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if forward_scan_finds_valid(file, ctx, x, expected, buf)? {
+'''
+new = '''
+    if false && forward_scan_finds_valid(file, ctx, x, expected, buf)? {
+'''
+
+[[mutant]]
+id = "pr68-classify-never-torn-mid-log"
+origin = "pr68"
+description = "`classify` never returns `TornMidLog` (independent reviewer's form)."
+package = "open-wal"
+command = "cargo test --test torn_fabricated f3_middle_block_of_unacked_batch_lost_characterization"
+expect = "AUDIT-F3 observation changed: open's result in the F3 state is now `Ok`, it was `TornMidLog`. This pin is an observation, not an endorsement: record the F3 decision, then"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if forward_scan_finds_valid(file, ctx, x, expected, buf)? {
+'''
+new = '''
+    if forward_scan_finds_valid(file, ctx, x, expected, buf)? && x == u64::MAX {
+'''
+
+[[mutant]]
+id = "pr68-torn-zeroing-64k"
+origin = "pr68"
+description = "Torn-tail zeroing covers only the first 64 KiB."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn(1), offset: 3136 } but [3136, EOF) is not all zero: first non-zero byte at 68672 (D4/D10, §8.2.1)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, ctx.segment_size)?;
+    Ok(SegmentRecovery {
+'''
+new = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, ctx.segment_size.min(x + 65536))?;
+    Ok(SegmentRecovery {
+'''
+
+[[mutant]]
+id = "pr68-torn-zeroing-window-only"
+origin = "pr68"
+description = "Torn-tail zeroing covers only a scan-bound window."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn(1), offset: 3136 } but [3136, EOF) is not all zero: first non-zero byte at 8192 (D4/D10, §8.2.1)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, ctx.segment_size)?;
+    Ok(SegmentRecovery {
+'''
+new = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, (x + 8 + scan_bound(ctx.max_record_size)).min(ctx.segment_size))?;
+    Ok(SegmentRecovery {
+'''
+
+[[mutant]]
+id = "pr68-zero-to-eof-first-chunk"
+origin = "pr68"
+description = "`zero_to_eof` writes its first 64 KiB chunk only when called from recovery."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn(1), offset: 3136 } but [3136, EOF) is not all zero: first non-zero byte at 68672 (D4/D10, §8.2.1)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+        file.write_all_at(&zeros[..n], off)?;
+        off += n as u64;
+    }
+    Ok(())
+'''
+new = '''
+        file.write_all_at(&zeros[..n], off)?;
+        off += n as u64;
+        if from != HEADER_SIZE && from != 0 {
+            break;
+        }
+    }
+    Ok(())
+'''
+
+[[mutant]]
+id = "pr68-scan-bound-too-large"
+origin = "pr68"
+description = "The forward-scan bound is 4096 times too large: a far-away valid record makes a torn tail fatal."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = [
+    "---- hole_longer_than_scan_bound_is_truncated_and_holds_m4 stdout ----",
+    "left: None",
+    "right: Some(3)",
+]
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+pub(crate) fn scan_bound(max_record_size: u32) -> u64 {
+    u64::from(max_record_size) + 28
+'''
+new = '''
+pub(crate) fn scan_bound(max_record_size: u32) -> u64 {
+    if true { return (max_record_size as u64 + 28) * 4096; }
+    u64::from(max_record_size) + 28
+'''
+
+[[mutant]]
+id = "pr68-truncate-one-record-early"
+origin = "pr68"
+description = "A torn tail is truncated at the record before the torn one."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = [
+    "---- hole_longer_than_scan_bound_is_truncated_and_holds_m4 stdout ----",
+    "left: Some(2)",
+    "right: Some(3)",
+]
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    let mut offset = HEADER_SIZE;
+    // `None` once a `u64::MAX` record has been accepted: the LSN space is
+'''
+new = '''
+    let mut offset = HEADER_SIZE;
+    let mut rv_prev = HEADER_SIZE;
+    // `None` once a `u64::MAX` record has been accepted: the LSN space is
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                last_valid = lsn;
+                offset += framed_len as u64;
+'''
+new = '''
+                last_valid = lsn;
+                rv_prev = offset;
+                offset += framed_len as u64;
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                };
+                return classify(file, &ctx, offset, want, last_valid, &mut buf);
+'''
+new = '''
+                };
+                if last_valid.0 >= base_lsn.0 {
+                    return classify(file, &ctx, rv_prev, want, Lsn(last_valid.0 - 1), &mut buf);
+                }
+                return classify(file, &ctx, offset, want, last_valid, &mut buf);
+'''
+
+[[mutant]]
+id = "pr68-reader-wrong-payload-lsn2"
+origin = "pr68"
+description = "The reader surfaces record 2 (acknowledged) with wrong bytes."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = "M4 assertion failed: after recovery: record 2 is not what was appended under that LSN (D6)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    let payload = &self.buf[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload_len];
+'''
+new = '''
+                    let rv = usize::from(lsn.0 == 2 && payload_len > 0);
+                    let payload = &self.buf[RECORD_HEADER_SIZE - rv..RECORD_HEADER_SIZE + payload_len - rv];
+'''
+
+[[mutant]]
+id = "pr68-reader-wrong-payload-lsn5"
+origin = "pr68"
+description = "The reader surfaces record 5 with wrong bytes."
+package = "open-wal"
+command = "cargo test --test torn_fabricated f2_first_block_lost_resurrects_stale_records"
+expect = "M4 assertion failed: reopen-per-commit pass: after commit 5: record 5 is not what was appended under that LSN (D6)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    let payload = &self.buf[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload_len];
+'''
+new = '''
+                    let rv = usize::from(lsn.0 == 5 && payload_len > 0);
+                    let payload = &self.buf[RECORD_HEADER_SIZE - rv..RECORD_HEADER_SIZE + payload_len - rv];
+'''
+
+[[mutant]]
+id = "pr68-reader-wrong-payload-lsn12"
+origin = "pr68"
+description = "The reader surfaces record 12 with wrong bytes."
+package = "open-wal"
+command = "cargo test --test torn_fabricated torn_tail_prefix_persisted_holds_m4"
+expect = "M4 assertion failed: reopen-per-commit pass: after commit 12: record 12 is not what was appended under that LSN (D6)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    let payload = &self.buf[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + payload_len];
+'''
+new = '''
+                    let rv = usize::from(lsn.0 == 12 && payload_len > 0);
+                    let payload = &self.buf[RECORD_HEADER_SIZE - rv..RECORD_HEADER_SIZE + payload_len - rv];
+'''
+
+[[mutant]]
+id = "pr68-reader-error-past-end"
+origin = "pr68"
+description = "The live reader returns an error at a clean end once it is past LSN 4."
+package = "open-wal"
+command = "cargo test --test torn_fabricated f2_first_block_lost_resurrects_stale_records"
+expect = "M4 assertion failed: reopen-per-commit pass: after commit 4: reader error: at record 5: Poisoned"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                            self.done = true;
+                            // Resumable only from a genuine clean end of the
+'''
+new = '''
+                            self.done = true;
+                            if self.expected_lsn.is_some_and(|l| l.0 > 4) {
+                                return Some(Err(crate::error::WalError::Poisoned));
+                            }
+                            // Resumable only from a genuine clean end of the
+'''
+
+[[mutant]]
+id = "pr68-reader-ghost-record"
+origin = "pr68"
+description = "The live reader yields one extra record of garbage bytes after the last one."
+package = "open-wal"
+command = "cargo test --test torn_fabricated hole_longer_than_scan_bound_is_truncated_and_holds_m4"
+expect = "M4 assertion failed: reopen-per-commit pass: after commit 4: record 5 is not what was appended under that LSN (D6)"
+watch = ["tests/torn_fabricated.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                            self.done = true;
+                            // Resumable only from a genuine clean end of the
+'''
+new = '''
+                            self.done = true;
+                            if let Some(l) = self.expected_lsn.filter(|l| l.0 > 4) {
+                                self.buf.clear();
+                                self.buf.resize(1000, 0x5A);
+                                return Some(Ok((l, &self.buf[..])));
+                            }
+                            // Resumable only from a genuine clean end of the
+'''
+
+[[mutant]]
+id = "o-f11-commit-fabricates-error"
+origin = "kickoff-O"
+description = "`commit` builds its own `io::Error` for `FsyncFailed` instead of passing the sync's error through."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''single-segment commit: FsyncFailed must carry the errno of the failed sync (EIO), got Custom { kind: Other, error: "sync" }'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                    return Err(WalError::FsyncFailed(e));
+'''
+new = '''
+                    let _ = e;
+                    return Err(WalError::FsyncFailed(io::Error::other("sync")));
+'''
+
+[[mutant]]
+id = "o-f11-open-sealed-fabricates-error"
+origin = "kickoff-O"
+description = "The sealed-segment sync of `open` fabricates the error in `FsyncFailed`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''arm(0): open: FsyncFailed must carry the errno of the failed sync (EIO), got Custom { kind: Other, error: "sync" }'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+        segment::sync_data_fully(&file)
+            .map_err(|_| WalError::FsyncFailed(io::Error::other("sync")))?;
+'''
+
+[[mutant]]
+id = "o-f11-open-active-fabricates-error"
+origin = "kickoff-O"
+description = "The active-segment sync of `open` fabricates the error in `FsyncFailed`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''arm(2): open: FsyncFailed must carry the errno of the failed sync (EIO), got Custom { kind: Other, error: "sync" }'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    segment::sync_data_fully(active)
+        .map_err(|_| WalError::FsyncFailed(io::Error::other("sync")))?;
+'''
+
+[[mutant]]
+id = "o-f11-no-source"
+origin = "kickoff-O"
+description = "`WalError::FsyncFailed` has no `source()`."
+package = "open-wal"
+command = "cargo test --lib error::tests::fsync_failed_carries_the_os_error"
+expect = "FsyncFailed has a source"
+
+[[mutant.edit]]
+file = "src/error.rs"
+old = '''
+            WalError::Io(e) | WalError::FsyncFailed(e) => Some(e),
+'''
+new = '''
+            WalError::Io(e) => Some(e),
+'''
+
+[[mutant]]
+id = "pr73-f11-commit-wrong-errno"
+origin = "pr73"
+description = "`commit` reports `FsyncFailed` with errno 22 instead of the sync's errno."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''single-segment commit: FsyncFailed must carry the errno of the failed sync (EIO), got Os { code: 22, kind: InvalidInput, message: "Invalid argument" }'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                    return Err(WalError::FsyncFailed(e));
+'''
+new = '''
+                    let _ = e;
+                    return Err(WalError::FsyncFailed(io::Error::from_raw_os_error(22)));
+'''
+
+[[mutant]]
+id = "pr73-f11-display-drops-errno"
+origin = "pr73"
+description = "`Display` for `FsyncFailed` does not print the OS error."
+package = "open-wal"
+command = "cargo test --lib error::tests::fsync_failed_carries_the_os_error"
+expect = '''Display must contain the OS error text "Input/output error (os error 5)": fsync failed; the durability of the data being synced is undetermined'''
+
+[[mutant.edit]]
+file = "src/error.rs"
+old = '''
+                "fsync failed; the durability of the data being synced is undetermined: {e}"
+'''
+new = '''
+                "fsync failed; the durability of the data being synced is undetermined"
+'''
+
+[[mutant]]
+id = "pr73-f11-open-sealed-is-io"
+origin = "pr73"
+description = "A failed sealed-segment sync at `open` is reported as `Io`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''arm(0): open must fail with FsyncFailed when the sync of segment 1 fails, got Err(Io(Os { code: 5, kind: InputOutputError, message: "Input/output error" }))'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+        segment::sync_data_fully(&file).map_err(WalError::Io)?;
+'''
+
+[[mutant]]
+id = "pr73-f11-commit-fsync-is-io"
+origin = "pr73"
+description = "A failed commit sync is reported as `Io` instead of `FsyncFailed`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = '''expected FsyncFailed, got Err(Io(Os { code: 5, kind: InputOutputError, message: "Input/output error" }))'''
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                    return Err(WalError::FsyncFailed(e));
+'''
+new = '''
+                    return Err(WalError::Io(e));
+'''
+
+[[mutant]]
+id = "o-f5-no-bound"
+origin = "kickoff-O"
+description = "The reader has no durable bound: it yields records above `durable_lsn`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: reader_from must yield exactly the durable records 1..=3; records above durable_lsn are written but not durable and must never be yielded (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    if lsn > self.bound {
+'''
+new = '''
+                    if false && lsn > self.bound {
+'''
+
+[[mutant]]
+id = "o-f5-bound-plus-one"
+origin = "kickoff-O"
+description = "The reader's bound is `durable_lsn + 1`."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: reader_from must yield exactly the durable records 1..=3; records above durable_lsn are written but not durable and must never be yielded (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    if lsn > self.bound {
+'''
+new = '''
+                    if lsn.0 > self.bound.0.saturating_add(1) {
+'''
+
+[[mutant]]
+id = "o-f5-bound-minus-one"
+origin = "kickoff-O"
+description = "The reader's bound is `durable_lsn − 1`."
+package = "open-wal"
+command = "cargo test --test reader_durable_bound o2c_table_three_segments"
+expect = "table: reader_from(0) must yield through durable_lsn"
+watch = ["tests/reader_durable_bound.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    if lsn > self.bound {
+'''
+new = '''
+                    if lsn.0 > self.bound.0.saturating_sub(1) {
+'''
+
+[[mutant]]
+id = "o-f5-bound-is-last-lsn"
+origin = "kickoff-O"
+description = "All three construction sites pass `last_lsn` as the reader's bound."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: reader_from must yield exactly the durable records 1..=3; records above durable_lsn are written but not durable and must never be yielded (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            self.max_record_size,
+            self.durable_lsn,
+        ))
+'''
+new = '''
+            self.max_record_size,
+            self.last_lsn,
+        ))
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                self.durable_lsn,
+'''
+new = '''
+                self.last_lsn,
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            self.max_record_size,
+            self.durable_lsn,
+            buf,
+'''
+new = '''
+            self.max_record_size,
+            self.last_lsn,
+            buf,
+'''
+
+[[mutant]]
+id = "o-f5-bound-in-reader-from-only"
+origin = "kickoff-O"
+description = "`reader_at` (rule 2 and rule 4) passes no bound; only `reader_from` does."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: reader_at at the pre-failure end position must yield nothing: record 4 is above durable_lsn (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                self.durable_lsn,
+'''
+new = '''
+                Lsn(u64::MAX),
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            self.max_record_size,
+            self.durable_lsn,
+            buf,
+'''
+new = '''
+            self.max_record_size,
+            Lsn(u64::MAX),
+            buf,
+'''
+
+[[mutant]]
+id = "o-f5-no-bound-on-rule2"
+origin = "pr73"
+description = "`reader_at`'s rule-2 path passes no bound. (Also `m_o.py f5_not_rule2`.)"
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2b: reader_at at the end of the first segment (rule 2 after the roll) must yield nothing of the second segment (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                self.durable_lsn,
+'''
+new = '''
+                Lsn(u64::MAX),
+'''
+
+[[mutant]]
+id = "o-f5-position-some-at-bound"
+origin = "pr73"
+description = "A reader that stopped at the durable bound still reports a position. (Also `m_o.py f5_position_stays_some`.)"
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: a reader that stopped at the durable bound is not resumable"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                        // the reader is not resumable.
+                        self.done = true;
+                        self.resumable = false;
+                        return None;
+                    }
+'''
+new = '''
+                        // the reader is not resumable.
+                        self.done = true;
+                        return None;
+                    }
+'''
+
+[[mutant]]
+id = "pr73-f5-bound-is-exclusive"
+origin = "pr73"
+description = "The reader stops at `durable_lsn` itself (`>=`)."
+package = "open-wal"
+command = "cargo test --test reader_durable_bound o2c_table_three_segments"
+expect = "table: reader_from(0) must yield through durable_lsn"
+watch = ["tests/reader_durable_bound.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    if lsn > self.bound {
+'''
+new = '''
+                    if lsn >= self.bound {
+'''
+
+[[mutant]]
+id = "pr73-f5-reader-from-unbounded"
+origin = "pr73"
+description = "`reader_from` passes no bound."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: reader_from must yield exactly the durable records 1..=3; records above durable_lsn are written but not durable and must never be yielded (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            self.max_record_size,
+            self.durable_lsn,
+        ))
+'''
+new = '''
+            self.max_record_size,
+            Lsn(u64::MAX),
+        ))
+'''
+
+[[mutant]]
+id = "pr73-f5-rule4-unbounded"
+origin = "pr73"
+description = "`reader_at`'s rule-4 path passes no bound."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2a: reader_at at the pre-failure end position must yield nothing: record 4 is above durable_lsn (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            self.max_record_size,
+            self.durable_lsn,
+            buf,
+'''
+new = '''
+            self.max_record_size,
+            Lsn(u64::MAX),
+            buf,
+'''
+
+[[mutant]]
+id = "pr73-f5-bound-first-segment-only"
+origin = "pr73"
+description = "The bound is checked only in the reader's first segment."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "O2b: the reader must yield exactly the first segment's records and none of the second segment, whose sync failed (§15.2)"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                    if lsn > self.bound {
+'''
+new = '''
+                    if lsn > self.bound && self.seg_idx == 0 {
+'''
+
+[[mutant]]
+id = "pr73-f5-bound-is-an-error"
+origin = "pr73"
+description = "Reaching the bound ends the stream with an error instead of a clean end."
+package = "open-wal"
+command = "scripts/m8/fsync-fault.sh"
+expect = "reader_from(0): reader error Poisoned"
+requires = ["cc"]
+watch = ["scripts/m8/fsync-fault.sh", "tests/fsync_fault_gate.rs"]
+
+[[mutant.edit]]
+file = "src/reader.rs"
+old = '''
+                        self.done = true;
+                        self.resumable = false;
+                        return None;
+                    }
+                    self.offset += framed_len as u64;
+'''
+new = '''
+                        self.done = true;
+                        self.resumable = false;
+                        return Some(Err(crate::WalError::Poisoned));
+                    }
+                    self.offset += framed_len as u64;
+'''
+
+[[mutant]]
+id = "o-f10-first-slot-only"
+origin = "kickoff-O"
+description = "The incomplete-highest check examines the first record slot only (the rule before kickoff O)."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3b_bad_header_with_a_nonzero_last_byte_is_fatal"
+expect = "O3b (last byte): a highest-base file with a bad header and a non-zero byte after it may be a populated segment — open must fail with BadSegmentHeader, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+'''
+new = '''
+                let mut buf = Vec::new();
+                let first = segment::read_record_at(
+                    &file,
+                    HEADER_SIZE,
+                    config.segment_size,
+                    config.max_record_size,
+                    &mut buf,
+                )?;
+                if matches!(first, segment::ScanOutcome::Record { .. }) {
+'''
+
+[[mutant]]
+id = "o-f10-verify-stops-before-last-chunk"
+origin = "kickoff-O"
+description = "The verify read of the highest file stops before the last 64 KiB chunk."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3b_bad_header_with_a_nonzero_last_byte_is_fatal"
+expect = "O3b (last byte): a highest-base file with a bad header and a non-zero byte after it may be a populated segment — open must fail with BadSegmentHeader, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+'''
+new = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size.saturating_sub(64 * 1024).max(HEADER_SIZE))?.is_some() {
+'''
+
+[[mutant]]
+id = "o-f10-verify-first-chunk-only"
+origin = "kickoff-O"
+description = "The verify read of the highest file covers the first chunk only."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3b_bad_header_with_a_nonzero_last_byte_is_fatal"
+expect = "O3b (last byte): a highest-base file with a bad header and a non-zero byte after it may be a populated segment — open must fail with BadSegmentHeader, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+'''
+new = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size.min(HEADER_SIZE + 64 * 1024))?.is_some() {
+'''
+
+[[mutant]]
+id = "o-f10-unlink-instead-of-rename"
+origin = "kickoff-O"
+description = "An incomplete create is unlinked instead of renamed aside."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3d_zero_length_highest_file_is_renamed_not_unlinked"
+expect = "O3d: a size-0 highest file is renamed to <name>.wal.discarded, not unlinked"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+'''
+new = '''
+        std::fs::remove_file(&path)?;
+'''
+
+[[mutant]]
+id = "o-f10-no-dir-fsync-after-rename"
+origin = "kickoff-O"
+description = "No directory fsync after the rename of an incomplete create."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-discard]: expected exactly 2 fsync of the WAL directory (the discard's and step 5's), got 1"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+        fsync_dir(dir)?;
+        bases.pop();
+'''
+new = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+        bases.pop();
+'''
+
+[[mutant]]
+id = "o-f10-nonzero-content-set-aside"
+origin = "kickoff-O"
+description = "A highest file with an invalid header and non-zero content is set aside instead of being fatal."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3b_bad_header_with_a_nonzero_byte_in_a_middle_chunk_is_fatal"
+expect = "O3b (middle chunk): a highest-base file with a bad header and a non-zero byte after it may be a populated segment — open must fail with BadSegmentHeader, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+                    return Err(WalError::BadSegmentHeader);
+                }
+'''
+new = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+                }
+'''
+
+[[mutant]]
+id = "o-f10-size0-fatal"
+origin = "kickoff-O"
+description = "A zero-length highest file is fatal instead of an incomplete create."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3d_zero_length_highest_file_is_renamed_not_unlinked"
+expect = [
+    "---- wal::tests::o3d_zero_length_highest_file_is_renamed_not_unlinked stdout ----",
+    "on an `Err` value: BadSegmentHeader",
+]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if file.metadata()?.len() != 0 {
+                    return Err(WalError::BadSegmentHeader);
+                }
+'''
+new = '''
+                return Err(WalError::BadSegmentHeader);
+'''
+
+[[mutant]]
+id = "pr73-f10-verify-skips-first-4k"
+origin = "pr73"
+description = "The verify read of the highest file starts 4096 bytes after the header."
+package = "open-wal"
+command = "cargo test --lib wal::tests::recover_corrupt_header_on_populated_highest_is_fatal"
+expect = [
+    "---- wal::tests::recover_corrupt_header_on_populated_highest_is_fatal stdout ----",
+    "assertion failed: matches!(Wal::open(dir.path(), cfg()), Err(WalError::BadSegmentHeader))",
+]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+'''
+new = '''
+                if segment::first_nonzero(&file, HEADER_SIZE + 4096, config.segment_size)?.is_some() {
+'''
+
+[[mutant]]
+id = "pr73-f10-verify-one-byte-short"
+origin = "pr73"
+description = "The verify read of the highest file stops one byte before `segment_size`."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3b_bad_header_with_a_nonzero_last_byte_is_fatal"
+expect = "O3b (last byte): a highest-base file with a bad header and a non-zero byte after it may be a populated segment — open must fail with BadSegmentHeader, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+'''
+new = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size - 1)?.is_some() {
+'''
+
+[[mutant]]
+id = "pr73-f10-unlink-when-discarded-exists"
+origin = "pr73"
+description = "When `<name>.wal.discarded` already exists the incomplete create is unlinked."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3e_a_directory_in_the_way_fails_open_with_io"
+expect = "expected Io, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+'''
+new = '''
+        let dst = dir.join(discarded_name(&name));
+        if dst.exists() {
+            std::fs::remove_file(&path)?;
+        } else {
+            std::fs::rename(&path, dst)?;
+        }
+'''
+
+[[mutant]]
+id = "pr73-f10-fsync-before-rename"
+origin = "pr73"
+description = "The directory is fsynced before the rename instead of after it."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-discard]: the rename of the incomplete highest file must come BEFORE the first fsync of the WAL directory: that fsync is what makes the rename durable (§8.4)"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        drop(file);
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+'''
+new = '''
+        drop(file);
+        fsync_dir(dir)?;
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+        fsync_dir(dir)?;
+        bases.pop();
+'''
+new = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+        bases.pop();
+'''
+
+[[mutant]]
+id = "pr73-f10-short-file-set-aside"
+origin = "pr73"
+description = "A highest file of 1–63 bytes is set aside instead of being fatal."
+package = "open-wal"
+command = "cargo test --test recovery_truncation mid_header_truncation_is_bad_header_not_a_panic"
+expect = [
+    "---- mid_header_truncation_is_bad_header_not_a_panic stdout ----",
+    "assertion failed: matches!(Wal::open(dir.path(), config()), Err(WalError::BadSegmentHeader))",
+]
+watch = ["tests/recovery_truncation.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if file.metadata()?.len() != 0 {
+                    return Err(WalError::BadSegmentHeader);
+                }
+'''
+new = ""
+
+[[mutant]]
+id = "pr73-f10-copy-then-unlink"
+origin = "pr73"
+description = "The incomplete create is copied to the `.discarded` name and then unlinked."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen-discard]: a .wal file was unlinked"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+'''
+new = '''
+        std::fs::copy(&path, dir.join(discarded_name(&name)))?;
+        std::fs::remove_file(&path)?;
+'''
+
+[[mutant]]
+id = "pr73-f10-fatal-first-half-only"
+origin = "pr73"
+description = "Non-zero content of the highest file is fatal only in the first half of the segment."
+package = "open-wal"
+command = "cargo test --lib wal::tests::o3a_bad_header_with_a_valid_record_at_a_later_offset_is_fatal"
+expect = "O3a: a highest-base file with a bad header and a non-zero byte after it may be a populated segment — open must fail with BadSegmentHeader, got Ok(Lsn(2))"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
+'''
+new = '''
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some_and(|o| o < config.segment_size / 2) {
+'''
+
+[[mutant]]
+id = "pr59-ceiling-is-durable"
+origin = "pr59"
+description = "The catch-up ceiling is `wal.durable_lsn()` instead of the released watermark (R1)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t8a_"
+expect = "catch-up read past the released ceiling"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        let released = self.producer.released();
+'''
+new = '''
+        let released = wal.durable_lsn();
+'''
+
+[[mutant]]
+id = "pr59-chunk-end-attach-minus-1"
+origin = "pr59"
+description = "The chunk-end `attach` is at `next − 1`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t1_"
+expect = [
+    "proxy oracle violations",
+    "ERR(Contiguity) from the primary",
+]
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                let end = match self.producer.attach(id, next) {
+'''
+new = '''
+                let end = match self.producer.attach(id, Lsn(next.0 - 1)) {
+'''
+
+[[mutant]]
+id = "pr59-chunk-end-attach-plus-1"
+origin = "pr59"
+description = "The chunk-end `attach` is at `next + 1`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t1_"
+expect = [
+    "proxy oracle violations",
+    "ERR(Contiguity) from the primary",
+]
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                let end = match self.producer.attach(id, next) {
+'''
+new = '''
+                let end = match self.producer.attach(id, Lsn(next.0 + 1)) {
+'''
+
+[[mutant]]
+id = "pr59-sent-published-after-write"
+origin = "pr59"
+description = "`sent` is published only after the batch write (an honest ACK of a partly delivered batch then kills the session)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test shipper acks_during_a_blocked_batch_write_keep_the_session"
+expect = "honest ACKs must not tear the session down"
+watch = ["crates/open-wal-replica/tests/shipper.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.sent.store(last.0, Ordering::Release);
+'''
+new = ""
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        w.write_all(&self.out)?;
+        self.out.clear();
+'''
+new = '''
+        w.write_all(&self.out)?;
+        self.sent.store(last.0, Ordering::Release);
+        self.out.clear();
+'''
+
+[[mutant]]
+id = "pr59-join-step1-le"
+origin = "pr59"
+description = "Join step 1 demands a re-seed for `cursor <= oldest`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t2_step1_boundary_table"
+expect = "in_ring=true d=P-1 (P=1135)"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor < oldest {
+'''
+new = '''
+        if cursor <= oldest {
+'''
+
+[[mutant]]
+id = "pr59-join-step2-lax"
+origin = "pr59"
+description = "Join step 2 rejects only `d > durable + 1`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t3_i_ii"
+expect = "expected ERR(Contiguity), got Serving"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if d > wal.durable_lsn() {
+'''
+new = '''
+        if d.0 > wal.durable_lsn().0 + 1 {
+'''
+
+[[mutant]]
+id = "pr59-join-step2-strict"
+origin = "pr59"
+description = "Join step 2 rejects `d + 1 > durable`: every caught-up replica is refused."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t3_i_ii"
+expect = "d == durable must be served"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if d > wal.durable_lsn() {
+'''
+new = '''
+        if d.0 + 1 > wal.durable_lsn().0 {
+'''
+
+[[mutant]]
+id = "pr59-none-ends-the-chunk"
+origin = "pr59"
+description = "A reader that returns `None` below the ceiling ends the chunk instead of failing loudly."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t9_unreadable"
+expect = "poll must return PrimaryLogUnreadable{77}, got Ok(())"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                Some(Ok(_)) | None => return Err((expect, true)),
+'''
+new = '''
+                Some(Ok(_)) | None => break,
+'''
+
+[[mutant]]
+id = "pr59-no-reader-from-retry"
+origin = "pr59"
+description = "A failure of a `reader_at` reader is not retried with `reader_from`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib t18b_"
+expect = "no ReadFailed from a reader_at reader: got ReadFailed { lsn: Lsn(8) }"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                    Err(_) => {
+                        buf.clear();
+                        self.position_fallbacks += 1;
+                    }
+'''
+new = '''
+                    Err((lsn, sticky)) => return ReadOutcome::Failed { lsn, sticky },
+'''
+
+[[mutant]]
+id = "pr59-position-used-without-cursor-check"
+origin = "pr59"
+description = "The returned reader position is used without the `next_lsn == cursor` check. (Also `rm6_independent_review.py AB`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib t18a_"
+expect = "a stale position must not end the session: got BelowOldest"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if let Some(p) = pos.filter(|p| p.next_lsn() == cursor) {
+'''
+new = '''
+        if let Some(p) = pos {
+'''
+
+[[mutant]]
+id = "pr59-position-ignored"
+origin = "pr59"
+description = "The reader position is ignored: every chunk pays the segment-prefix scan."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t5_writer_stall_is_bounded_per_poll_4k_records"
+expect = "a later reading poll read"
+requires = ["linux"]
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if let Some(p) = pos.filter(|p| p.next_lsn() == cursor) {
+'''
+new = '''
+        if let Some(p) = pos.filter(|_| false) {
+'''
+
+[[mutant]]
+id = "pr59-readers-per-poll-cap-ignored"
+origin = "pr59"
+description = "The readers-per-poll cap is ignored."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t13_"
+expect = "round 0: exactly one replica must get one chunk, got [10, 10]"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if pass.readers >= self.readers_per_poll {
+'''
+new = '''
+        if false {
+'''
+
+[[mutant]]
+id = "pr59-wait-falls-through"
+origin = "pr59"
+description = "A chunk request above `released` falls through to a read instead of waiting."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t5_companions"
+expect = "assertion failed: cursor <= released"
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor > released {
+            return Answer::Wait;
+        }
+'''
+new = ""
+
+[[mutant]]
+id = "pr59-abandon-does-not-wait"
+origin = "pr59"
+description = "`Slot::abandon` does not wait for `DONE` when its CAS fails."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l8_'''
+expect = [
+    "l8_handshake_teardown_leaves_no_stale_attach",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+        while self.state.load(Ordering::Acquire) != DONE {
+'''
+new = '''
+        while false {
+'''
+
+[[mutant]]
+id = "pr59-abandon-plain-store"
+origin = "pr59"
+description = "`Slot::abandon` uses a plain store instead of the CAS."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l8_'''
+expect = "the slot must be IDLE after abandon"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+        if self
+            .state
+            .compare_exchange(PENDING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+'''
+new = '''
+        if { self.state.store(IDLE, Ordering::Release); true } {
+'''
+
+[[mutant]]
+id = "pr59-answer-written-after-done"
+origin = "pr59"
+description = "The writer writes the answer after it stores `DONE`."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l8_'''
+expect = [
+    "l8_handshake_teardown_leaves_no_stale_attach",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+        self.answer.with_mut(|a| {
+            // SAFETY: TAKEN, as above.
+            unsafe { *a = ans };
+        });
+'''
+new = ""
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+        self.loom_preemption_point();
+        if let Some(t) = waker {
+'''
+new = '''
+        self.loom_preemption_point();
+        self.answer.with_mut(|a| unsafe { *a = ans });
+        if let Some(t) = waker {
+'''
+
+[[mutant]]
+id = "pr59-await-answer-relaxed"
+origin = "pr59"
+description = "`await_answer` loads `DONE` with `Relaxed`."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l8b_'''
+expect = [
+    "l8b_request_and_answer_handoff",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+            if self.state.load(Ordering::Acquire) == DONE {
+'''
+new = '''
+            if self.state.load(Ordering::Relaxed) == DONE {
+'''
+
+[[mutant]]
+id = "pr59-pending-before-request"
+origin = "pr59"
+description = "`post` stores `PENDING` before it writes the request."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l8b_'''
+expect = [
+    "l8b_request_and_answer_handoff",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+        self.request.with_mut(|r| {
+            // SAFETY: IDLE — the writer does not touch the slot.
+            unsafe { *r = req };
+        });
+'''
+new = ""
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/slot.rs"
+old = '''
+        self.state.store(PENDING, Ordering::Release);
+    }
+'''
+new = '''
+        self.state.store(PENDING, Ordering::Release);
+        self.request.with_mut(|r| unsafe { *r = req });
+    }
+'''
+
+[[mutant]]
+id = "pr59-released-store-relaxed"
+origin = "pr59"
+description = "The ring stores `released` with `Relaxed`."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l1_'''
+expect = "NeedsCatchUp without overflow"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        self.shared.released.store(w, Ordering::Release);
+'''
+new = '''
+        self.shared.released.store(w, Ordering::Relaxed);
+'''
+
+[[mutant]]
+id = "pr59-release-no-unpark"
+origin = "pr59"
+description = "`release` does not unpark the consumers."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l5_'''
+expect = [
+    "l5_no_lost_wakeup",
+    "deadlock; threads = [",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 600
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        for t in self.wakers.iter().flatten() {
+            t.unpark();
+        }
+'''
+new = ""
+
+[[mutant]]
+id = "pr59-attach-does-not-clear-catchup"
+origin = "pr59"
+description = "`attach` does not clear the catch-up flag."
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l7b_'''
+expect = "spurious NeedsCatchUp on a caught-up cutover"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        self.shared.catchup[id].store(false, Ordering::Relaxed);
+'''
+new = ""
+
+[[mutant]]
+id = "pr59-ring-no-lsn-domain-check"
+origin = "pr59"
+description = "The ring capture fast path has no `MAX_LSN` check."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib ring::tests::capture_past_the_tag_width_writes_nothing"
+expect = [
+    "---- ring::tests::capture_past_the_tag_width_writes_nothing stdout ----",
+    "assertion failed: r.is_err() == cfg!(debug_assertions)",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        if (lsn != self.next || lsn > MAX_LSN) && !self.discontinuity(lsn) {
+'''
+new = '''
+        if lsn != self.next && !self.discontinuity(lsn) {
+'''
+
+[[mutant]]
+id = "pr63-seed-is-s"
+origin = "pr63"
+description = "`open_seeded` cold-starts at `s` instead of `s + 1`. (Also `rm6_independent_review.py J`, same bug.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e1_reseed_end_to_end"
+expect = "the new log starts at s + 1"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let seed = s
+            .checked_next()
+            .ok_or(ReplError::LsnExhausted { last: s })?;
+'''
+new = '''
+        let seed = s; let _ = ReplError::LsnExhausted { last: s };
+'''
+
+[[mutant]]
+id = "pr63-seed-is-s-plus-2"
+origin = "pr63"
+description = "`open_seeded` cold-starts at `s + 2`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e1_reseed_end_to_end"
+expect = "the new log starts at s + 1"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+            .ok_or(ReplError::LsnExhausted { last: s })?;
+        // A missing `dir` is created by the WAL itself, each new level's
+'''
+new = '''
+            .ok_or(ReplError::LsnExhausted { last: s })?;
+        let seed = seed.checked_next().unwrap();
+        // A missing `dir` is created by the WAL itself, each new level's
+'''
+
+[[mutant]]
+id = "pr63-stale-log-kept"
+origin = "pr63"
+description = "A log that predates the snapshot is kept (no set-aside). (Also `m65.py 8_keep_log`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e1_reseed_end_to_end"
+expect = "the re-seeded replica never converged: its run ended with Err(ReseedRequired"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        if wal.durable_lsn() >= s {
+'''
+new = '''
+        if true || wal.durable_lsn() >= s {
+'''
+
+[[mutant]]
+id = "pr63-keep-only-above-s"
+origin = "pr63"
+description = "The log is kept only if `durable > s`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e2_keep_set_aside_boundary_table"
+expect = "d == s: the log's records must survive"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        if wal.durable_lsn() >= s {
+'''
+new = '''
+        if wal.durable_lsn() > s {
+'''
+
+[[mutant]]
+id = "pr63-stale-log-deleted"
+origin = "pr63"
+description = "The stale log is deleted instead of renamed aside. (Also `rm6_independent_review.py K`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e1_reseed_end_to_end"
+expect = [
+    "---- e1_reseed_end_to_end stdout ----",
+    "left: []",
+    '''replica.stale.0"]''',
+]
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+    std::fs::rename(dir, &stale)?;
+'''
+new = '''
+    std::fs::remove_dir_all(dir)?;
+'''
+
+[[mutant]]
+id = "pr63-first-open-seedless"
+origin = "pr63"
+description = "The first open of `open_seeded` passes no seed."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e3_every_crash_state_converges"
+expect = "(b) dir absent, .stale.0 present, call 1: .stale.* directories"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        // parent fsynced before anything is put inside it (WAL §8.4.1).
+        let (wal, _report) = Wal::options()
+            .seed(seed)
+            .observer(observer())
+            .open(dir, cfg.wal_config)?;
+'''
+new = '''
+        // parent fsynced before anything is put inside it (WAL §8.4.1).
+        let (wal, _report) = Wal::options()
+            .observer(observer())
+            .open(dir, cfg.wal_config)?;
+'''
+
+[[mutant]]
+id = "pr63-reopen-seedless"
+origin = "pr63"
+description = "The open after the set-aside passes no seed. (Re-derived: the directory is now created by the WAL.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e3_every_crash_state_converges"
+expect = "(a) old log intact, call 1: durable_lsn 0 < s"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let (wal, _report) = Wal::options()
+            .seed(seed)
+            .observer(observer())
+            .open(dir, cfg.wal_config)?;
+        Ok((
+'''
+new = '''
+        let (wal, _report) = Wal::options()
+            .observer(observer())
+            .open(dir, cfg.wal_config)?;
+        Ok((
+'''
+
+[[mutant]]
+id = "pr63-always-stale-0"
+origin = "pr63"
+description = "The set-aside name is always `.stale.0`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e4_set_aside_never_clobbers"
+expect = "open_seeded: Io(Os { code: 39, kind: DirectoryNotEmpty"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        if !exists(&candidate)? {
+'''
+new = '''
+        if true {
+'''
+
+[[mutant]]
+id = "pr63-no-parent-fsync-after-rename"
+origin = "pr63"
+description = "No parent fsync after the set-aside rename. (Re-derived: the fsync is now `parent_handle.sync_all()`.)"
+package = "open-wal-replica"
+command = "scripts/replica/reseed-dirops.sh"
+expect = "FAIL (set_aside): no fsync of the parent directory between the rename and the mkdir"
+requires = ["strace"]
+watch = ["scripts/replica/reseed-dirops.sh"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+    parent_handle.sync_all()?;
+    Ok(stale)
+'''
+new = '''
+    let _ = &parent_handle;
+    Ok(stale)
+'''
+
+[[mutant]]
+id = "pr63-begin-reseed-no-durable-check"
+origin = "pr63"
+description = "`begin_reseed` accepts a snapshot LSN above `durable_lsn`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e6_begin_reseed_validation_table"
+expect = "s = 301: expected InvalidSnapshotLsn, got Ok(())"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if s > durable {
+            return Err(invalid);
+        }
+'''
+new = '''
+        let _ = durable;
+'''
+
+[[mutant]]
+id = "pr63-begin-reseed-no-oldest-check"
+origin = "pr63"
+description = "`begin_reseed` accepts a seed below `oldest_lsn`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e6_begin_reseed_validation_table"
+expect = "s = 99: expected InvalidSnapshotLsn, got Ok(())"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            Some(seed) if seed >= oldest => {}
+'''
+new = '''
+            Some(_) => {}
+'''
+
+[[mutant]]
+id = "pr63-no-writer-side-acked-store"
+origin = "pr63"
+description = "The writer does not store `acked = d` when it answers Serve."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib e6_on_answer_release_rules"
+expect = "the writer stores acked = d on Serve"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                acked.store(d.0, Ordering::Release);
+'''
+new = '''
+                let _ = acked;
+'''
+
+[[mutant]]
+id = "pr63-needs-reseed-never-cleared"
+origin = "pr63"
+description = "`needs_reseed` is never cleared. (Also `rm6_independent_review.py E`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e6_retention_floor_table"
+expect = "a served replica counts again, at its HELLO value"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                self.needs_reseed[id] = false;
+'''
+new = ""
+
+[[mutant]]
+id = "pr63-needs-reseed-not-excluded"
+origin = "pr63"
+description = "A replica that needs a re-seed and has no hold is not excluded from the retention floor."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test reseed e6_retention_floor_table"
+expect = "a replica that needs a re-seed and has no hold is excluded"
+watch = ["crates/open-wal-replica/tests/reseed.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                None if self.reseed.needs_reseed[id] => None,
+'''
+new = ""
+
+[[mutant]]
+id = "pr65-release-on-capture"
+origin = "pr65"
+description = "`Shipper::capture` also releases the record: it can be shipped before `commit` (R1). (Also `m66b.py M1`, `rm7a_independent_review.py M1`, `m_rm7a.py capture_releases`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d13_"
+expect = "R1: replica 0 is durable to 2 but the primary has committed only up to 1"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.w.producer.capture(lsn, payload);
+    }
+'''
+new = '''
+        self.w.producer.capture(lsn, payload);
+        self.w.producer.release(lsn);
+    }
+'''
+
+[[mutant]]
+id = "pr66-release-on-capture-harness"
+origin = "pr65"
+description = "The same bug, seen by the multi-process harness."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test n1 n1_the_correct_build_ships_nothing_before_commit"
+expect = "R1: an ACK at or past the held LSN"
+watch = ["crates/open-wal-replica-harness/tests/n1.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.w.producer.capture(lsn, payload);
+    }
+'''
+new = '''
+        self.w.producer.capture(lsn, payload);
+        self.w.producer.release(lsn);
+    }
+'''
+
+[[mutant]]
+id = "pr65-never-reseed"
+origin = "pr65"
+description = "Join step 1 never demands a re-seed."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d03_"
+expect = "was SERVED although the primary's oldest_lsn is 40"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor < oldest {
+'''
+new = '''
+        if false && cursor < oldest {
+'''
+
+[[mutant]]
+id = "pr66-never-reseed-harness"
+origin = "pr66"
+description = "Join step 1 never demands a re-seed (the harness reviewer's form)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test archive n3_an_unpinned_archive_is_stranded_and_the_validator_fails"
+expect = [
+    "N3 must FAIL",
+    "RESEED_REQUIRED for the archive: not observed",
+]
+watch = ["crates/open-wal-replica-harness/tests/archive.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor < oldest {
+'''
+new = '''
+        if false {
+'''
+
+[[mutant]]
+id = "pr65-reseed-at-the-boundary"
+origin = "pr65"
+description = "A replica exactly at the retention boundary is told to re-seed."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d05_"
+expect = "was answered RESEED_REQUIRED although the primary's oldest_lsn is 40"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor < oldest {
+'''
+new = '''
+        if cursor <= oldest && oldest.0 > 1 {
+'''
+
+[[mutant]]
+id = "pr65-bound-ignores-hold"
+origin = "pr65"
+description = "`checkpoint_bound` ignores a re-seed hold."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d10_"
+expect = "§10.2 hold: replica 1 is being re-seeded at s = 41 but the bounded checkpoint moved oldest_lsn"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            let term = if let Some(s) = self.reseed.holds[id] {
+'''
+new = '''
+            let term = if let Some(s) = self.reseed.holds[id].filter(|_| false) {
+'''
+
+[[mutant]]
+id = "pr65-bound-ignores-acked"
+origin = "pr65"
+description = "`checkpoint_bound` ignores `acked` (rows 5, 7 use the snapshot LSN)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d11_"
+expect = "§11 bound: replica 1 is durable to 1 but the bounded checkpoint moved oldest_lsn"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                acked.saturating_sub(policy.margin) // rows 5, 7
+'''
+new = '''
+                { let _ = acked; snapshot_lsn.0 } // rows 5, 7
+'''
+
+[[mutant]]
+id = "pr65-acked-plus-1"
+origin = "pr65"
+description = "The shipper records `acked + 1`. (Also `rm6 N`, `rm7a M12`, `m_rm7a.py shipper_acked_plus_1`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d09_bounded_checkpoint_with_converged_replicas"
+expect = "§11 bound: with both replicas converged the bound must rise to"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        r.acked.fetch_max(durable_lsn.0, Ordering::AcqRel);
+'''
+new = '''
+        r.acked.fetch_max(durable_lsn.0 + 1, Ordering::AcqRel);
+'''
+
+[[mutant]]
+id = "pr65-margin-ignored"
+origin = "pr65"
+description = "`checkpoint_bound` ignores the policy margin. (Also `rm6 V`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d09_bounded_checkpoint_with_converged_replicas"
+expect = "§11 bound: with both replicas converged the bound must rise to"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                acked.saturating_sub(policy.margin) // rows 5, 7
+'''
+new = '''
+                { let _ = policy.margin; acked } // rows 5, 7
+'''
+
+[[mutant]]
+id = "pr65-hold-term-s-plus-1"
+origin = "pr65"
+description = "A hold's term is `s + 1`. (Also `rm6 O`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d10_reseed_hold_pins_the_bounded_checkpoint"
+expect = "§10.2 hold: replica 1 is being re-seeded at s = 41 but the bound is"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                s.0 // row 1
+'''
+new = '''
+                s.0 + 1 // row 1
+'''
+
+[[mutant]]
+id = "pr65-needs-reseed-never-set"
+origin = "pr65"
+description = "`needs_reseed` is never set. (Also `rm6 Q`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d17_stranded_replica_is_reported_unprotected"
+expect = "was answered RESEED_REQUIRED and has not been re-seeded, but is not listed as unprotected"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            Answer::Reseed { .. } => self.needs_reseed[id] = true,
+'''
+new = '''
+            Answer::Reseed { .. } => {}
+'''
+
+[[mutant]]
+id = "pr65-run-ignores-reseed-required"
+origin = "pr65"
+description = "`Receiver::run` does not treat `RESEED_REQUIRED` as fatal. (Also `rm6 AO`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d03_"
+expect = "was answered RESEED_REQUIRED but its Receiver::run did not return"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    | ReplError::ReseedRequired { .. }
+'''
+new = ""
+
+[[mutant]]
+id = "pr65-hold-never-released"
+origin = "pr65"
+description = "A re-seed hold is never released. (Also `rm6 Z`.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d18_reseed_hold_is_released_and_the_bound_recovers"
+expect = "§11 bound: both replicas are converged at 21 but checkpoint_bound stays at"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                if self.holds[id] == Some(d) {
+'''
+new = '''
+                if false && self.holds[id] == Some(d) {
+'''
+
+[[mutant]]
+id = "pr65-bound-capped-at-durable"
+origin = "pr65"
+description = "`checkpoint_bound` is capped at `durable_lsn`, not at the snapshot LSN."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d19_bound_is_capped_by_the_snapshot_lsn"
+expect = "above the snapshot LSN 10 (durable 40)"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            up_to: snapshot_lsn,
+'''
+new = '''
+            up_to: { let _ = snapshot_lsn; Lsn(durable) },
+'''
+
+[[mutant]]
+id = "pr65-release-w-minus-1"
+origin = "pr65"
+description = "`on_commit` releases `w − 1`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d04_reseed_at_or_below_durable_keeps_the_log"
+expect = "Settle timed out after 20s: a reachable replica neither converged nor was told to re-seed"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.w.producer.release(w);
+'''
+new = '''
+        self.w.producer.release(Lsn(w.0.saturating_sub(1)));
+'''
+
+[[mutant]]
+id = "pr65-rx-acks-w-minus-1"
+origin = "pr65"
+description = "The receiver ACKs `w − 1`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test receiver batch_interval_commits_a_partial_batch"
+expect = "waiting for ACK 3, got None after [2]"
+watch = ["crates/open-wal-replica/tests/receiver.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: w });
+'''
+new = '''
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: Lsn(w.0 - 1) });
+'''
+
+[[mutant]]
+id = "pr65-rx-never-acks"
+origin = "pr65"
+description = "The receiver never sends an ACK. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test receiver batch_interval_commits_a_partial_batch"
+expect = "waiting for ACK 3, got None after []"
+watch = ["crates/open-wal-replica/tests/receiver.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: w });
+'''
+new = '''
+        let _ = stream;
+'''
+
+[[mutant]]
+id = "pr65-hold-released-on-any-serve"
+origin = "pr65"
+description = "A hold is released on any Serve. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib shipper::tests::e6_on_answer_release_rules"
+expect = "a Serve with d = 499 != s must keep the hold"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                if self.holds[id] == Some(d) {
+'''
+new = '''
+                if self.holds[id].is_some() {
+'''
+
+[[mutant]]
+id = "pr65-acked-never-set-from-hello"
+origin = "pr65"
+description = "`acked` is never set from a HELLO. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib shipper::tests::e6_on_answer_release_rules"
+expect = "the writer stores acked = d on Serve"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                acked.store(d.0, Ordering::Release);
+'''
+new = '''
+                let _ = acked;
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            r.acked.store(d.0, Ordering::Release);
+'''
+new = ""
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+    // durable_lsn, which must replace the stale watermark.
+    r.acked.store(d.0, Ordering::Release);
+    send(
+'''
+new = '''
+    // durable_lsn, which must replace the stale watermark.
+    send(
+'''
+
+[[mutant]]
+id = "pr65-chunk-drops-last-record"
+origin = "pr65"
+description = "A catch-up chunk drops its last record. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d02_ring_overflow_falls_back_in_session"
+expect = [
+    "d02_ring_overflow_falls_back_in_session",
+    "ERR(Contiguity) from the primary",
+]
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        }
+        Ok((last, reader.position()))
+'''
+new = '''
+        }
+        if records > 1 { let cut = buf.len() - CHUNK_HEADER - 0; let _ = cut; let mut off = 0usize; let mut prev = 0usize; while off < buf.len() { prev = off; let len = u32::from_le_bytes(buf[off+8..off+12].try_into().unwrap()) as usize; off += CHUNK_HEADER + len; } buf.truncate(prev); }
+        Ok((last, reader.position()))
+'''
+
+[[mutant]]
+id = "pr65-primary-heartbeat-wrong-watermark"
+origin = "pr65"
+description = "The primary's heartbeat carries `released + 5`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d0"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+expected = "survives"
+reason = "The receiver ignores the watermark field of the primary's heartbeat; no test reads it (recorded as a survivor of the #65 model, not built)."
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                            durable_lsn: c.released(),
+'''
+new = '''
+                            durable_lsn: Lsn(c.released().0 + 5),
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                durable_lsn: released,
+'''
+new = '''
+                durable_lsn: Lsn(released.0 + 5),
+'''
+
+[[mutant]]
+id = "pr65-serving-oldest-is-1"
+origin = "pr65"
+description = "`SERVING.primary_oldest` is always 1. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d05_reseed_at_the_retention_boundary_is_served"
+expect = "SERVING.primary_oldest 1 is not a value oldest_lsn had during the session"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        Answer::Serve { oldest, how }
+'''
+new = '''
+        Answer::Serve { oldest: Lsn(1), how }
+'''
+
+[[mutant]]
+id = "pr65-rx-no-commit-at-session-end"
+origin = "pr65"
+description = "The receiver does not commit at the end of a session. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+expect = [
+    "model_corpus_covers_every_mechanism",
+    "replica model breach at step",
+]
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let res = match (res, self.commit_and_ack(&stream)) {
+            (_, Err(poison)) => Err(poison),
+            (r, Ok(())) => r,
+        };
+'''
+new = '''
+
+'''
+
+[[mutant]]
+id = "pr65-decoder-skips-record-crc"
+origin = "pr65"
+description = "The frame decoder skips the record CRC. (Also `rm7a M5`, `m_rm7a.py decoder_skips_record_crc`.) (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::flipping_any_record_body_byte_is_wire_crc"
+expect = [
+    "---- wire::tests::flipping_any_record_body_byte_is_wire_crc stdout ----",
+    "byte 5 bit 0",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            if u32_at(body, 8) != record_crc(lsn, payload) {
+'''
+new = '''
+            if false && u32_at(body, 8) != record_crc(lsn, payload) {
+'''
+
+[[mutant]]
+id = "pr65-stream-drops-a-record"
+origin = "pr65"
+description = "The live stream drops every record with `lsn % 7 == 3`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d02_ring_overflow_falls_back_in_session"
+expect = [
+    "d02_ring_overflow_falls_back_in_session",
+    "is not dense (expected Some(",
+]
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                    wire::encode_record(out, lsn, p);
+'''
+new = '''
+                    if lsn.0 % 7 != 3 { wire::encode_record(out, lsn, p); }
+'''
+
+[[mutant]]
+id = "pr65-rx-ignores-duplicate"
+origin = "pr65"
+description = "The receiver silently ignores a duplicate LSN. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test receiver p2_faults_are_never_appended_and_reconnect_converges"
+expect = "expected ERR(Contiguity), got [Ack(1)]"
+watch = ["crates/open-wal-replica/tests/receiver.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    let expected = next_lsn(self.wal.last_lsn())?;
+                    if lsn != expected {
+'''
+new = '''
+                    let expected = next_lsn(self.wal.last_lsn())?;
+                    if lsn < expected { continue; }
+                    if lsn != expected {
+'''
+
+[[mutant]]
+id = "pr65-join-reseed-compares-d"
+origin = "pr65"
+description = "Join step 1 compares `d` instead of `d + 1` with `oldest`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d01_ring_streaming"
+expect = "said HELLO{0} and was answered RESEED_REQUIRED although the primary's oldest_lsn is 1"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor < oldest {
+'''
+new = '''
+        if d < oldest {
+'''
+
+[[mutant]]
+id = "pr65-rx-hello-durable-minus-1"
+origin = "pr65"
+description = "The receiver's HELLO reports `durable − 1`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d04_reseed_at_or_below_durable_keeps_the_log"
+expect = [
+    "d04_reseed_at_or_below_durable_keeps_the_log",
+    "ERR(Contiguity) from the replica",
+]
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                durable_lsn: self.wal.durable_lsn(),
+'''
+new = '''
+                durable_lsn: Lsn(self.wal.durable_lsn().0.saturating_sub(1)),
+'''
+
+[[mutant]]
+id = "pr65-ceiling-released-minus-1"
+origin = "pr65"
+description = "A chunk request at `cursor == released` waits instead of being read. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+expect = [
+    "model_corpus_covers_every_mechanism",
+    "Settle timed out after 20s: a reachable replica neither converged nor was told to re-seed",
+]
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor > released {
+'''
+new = '''
+        if cursor >= released {
+'''
+
+[[mutant]]
+id = "pr65-unseen-listed-unprotected"
+origin = "pr65"
+description = "An unseen replica is listed as unprotected and does not pin the log. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+expect = "is listed as unprotected but is not below the log"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                bound.unseen.push(id); // row 4
+                0
+'''
+new = '''
+                bound.unprotected.push(id); // row 4
+                continue;
+'''
+
+[[mutant]]
+id = "pr65-unseen-does-not-pin"
+origin = "pr65"
+description = "An unseen replica is named in `unseen` but does not pin the log. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+expect = "(> durable − margin)"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                0
+'''
+new = '''
+                continue;
+'''
+
+[[mutant]]
+id = "pr65-bound-max-of-durable-and-snapshot"
+origin = "pr65"
+description = "`checkpoint_bound` starts from `max(durable, snapshot)`. (Independent reviewer of #65.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle d19_bound_is_capped_by_the_snapshot_lsn"
+expect = "above the snapshot LSN 10 (durable 40)"
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            up_to: snapshot_lsn,
+'''
+new = '''
+            up_to: Lsn(durable.max(snapshot_lsn.0)),
+'''
+
+[[mutant]]
+id = "pr66-harness-sigstop-noop"
+origin = "pr66"
+description = "HARNESS mutation: the driver's SIGSTOP is a no-op. Pause cells must then be INCONCLUSIVE, never PASS."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test bounce bounce_matrix"
+expect = [
+    "non-PASS cells:",
+    "bounce-primary-pause-streaming: INCONCLUSIVE (link r0: the paused node's session to end after the stop: not observed",
+]
+watch = ["crates/open-wal-replica-harness/tests/bounce.rs"]
+exclusive = "harness"
+env = { RM7A_CELL = "pause" }
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/driver.rs"
+old = '''
+        n.signal(libc::SIGSTOP);
+'''
+new = '''
+        let _ = libc::SIGSTOP;
+'''
+
+[[mutant]]
+id = "pr66-harness-sigstop-removed"
+origin = "pr66"
+description = "HARNESS mutation: the driver sends no SIGSTOP (implementing agent's form)."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test bounce bounce_matrix"
+expect = [
+    "non-PASS cells:",
+    "bounce-primary-pause-streaming: INCONCLUSIVE (link r0: the paused node's session to end after the stop: not observed",
+]
+watch = ["crates/open-wal-replica-harness/tests/bounce.rs"]
+exclusive = "harness"
+env = { RM7A_CELL = "pause" }
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/driver.rs"
+old = '''
+        n.signal(libc::SIGSTOP);
+'''
+new = ""
+
+[[mutant]]
+id = "pr66-rx-idle-timeout-off"
+origin = "pr66"
+description = "The receiver's `idle_timeout` is never applied while idle."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link t_the_receiver_drops"
+expect = "receiver idle_timeout: the replica did not close session 0"
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                None => self.cfg.idle_timeout,
+'''
+new = '''
+                None => None,
+'''
+
+[[mutant]]
+id = "pr66-shipper-ack-timeout-x1000"
+origin = "pr66"
+description = "The shipper's ACK timeout is 1000 times longer."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link t_the_shipper_drops"
+expect = "shipper ACK timeout: the primary did not close session 0"
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+    (cfg.heartbeat * 3).max(cfg.io_timeout)
+'''
+new = '''
+    (cfg.heartbeat * 3).max(cfg.io_timeout) * 1000
+'''
+
+[[mutant]]
+id = "pr66-heartbeat-answers-last-lsn"
+origin = "pr66"
+description = "The receiver answers a heartbeat with `last_lsn` instead of `durable_lsn` (R4)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link r4_heartbeats"
+expect = [
+    "run 'link-heartbeat-uncommitted' must PASS",
+    "rule 3: FAIL",
+    "replica heartbeat (session 0) =",
+    "> its recovered durable_lsn",
+]
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    let durable_lsn = self.wal.durable_lsn();
+'''
+new = '''
+                    let durable_lsn = self.wal.last_lsn();
+'''
+
+[[mutant]]
+id = "pr66-rx-no-contiguity-checks"
+origin = "pr66"
+description = "Both receiver `Contiguity` checks are removed."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link r3_"
+expect = "the replica sent no ERR(Contiguity)"
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+new = '''
+                    let _ = expected;
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if got != lsn {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+new = '''
+                    let _ = got;
+'''
+
+[[mutant]]
+id = "pr66-rx-contiguity-checks-disabled"
+origin = "pr66"
+description = "Both receiver `Contiguity` checks are disabled (implementing agent's form)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link r3_"
+expect = "the replica sent no ERR(Contiguity)"
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+'''
+new = '''
+                    if false && lsn != expected {
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if got != lsn {
+'''
+new = '''
+                    if false && got != lsn {
+'''
+
+[[mutant]]
+id = "pr66-rx-contiguity-checks-removed"
+origin = "pr66"
+description = "Both receiver `Contiguity` checks are removed (independent reviewer's form)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link r3_"
+expect = "the replica sent no ERR(Contiguity)"
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+new = '''
+                    let _ = expected;
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if got != lsn {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+new = ""
+
+[[mutant]]
+id = "pr66-bound-ignores-acked"
+origin = "pr66"
+description = "`checkpoint_bound` ignores `acked` (rows 5, 7 are unbounded)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test bounce bounce_matrix"
+expect = [
+    "non-PASS cells:",
+    "bounce-replica-sigkill-catchup: FAIL",
+]
+watch = ["crates/open-wal-replica-harness/tests/bounce.rs"]
+exclusive = "harness"
+env = { RM7A_CELL = "sigkill-catchup" }
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                acked.saturating_sub(policy.margin) // rows 5, 7
+'''
+new = '''
+                { let _ = acked; u64::MAX } // rows 5, 7
+'''
+
+[[mutant]]
+id = "pr66-pinned-not-exempt"
+origin = "pr66"
+description = "A pinned replica is not exempt from `max_lag`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test archive e_a_pinned_archive"
+expect = [
+    "run 'archive-pinned' must PASS",
+    "after the heal the archive was answered 'reseed'",
+]
+watch = ["crates/open-wal-replica-harness/tests/archive.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            } else if !policy.pinned.contains(&id)
+                && policy
+'''
+new = '''
+            } else if policy
+'''
+
+[[mutant]]
+id = "pr66-decoder-skips-record-crc-harness"
+origin = "pr65"
+description = "The frame decoder skips the record CRC, seen by the harness's wire-corruption run."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test link c_wire_corruption"
+expect = "the replica sent no ERR(WireCrc)"
+watch = ["crates/open-wal-replica-harness/tests/link.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            if u32_at(body, 8) != record_crc(lsn, payload) {
+'''
+new = '''
+            if false && u32_at(body, 8) != record_crc(lsn, payload) {
+'''
+
+[[mutant]]
+id = "pr66-stream-duplicates-a-record"
+origin = "pr66"
+description = "The live stream sends every 97th record twice."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+expect = [
+    "RECORD 97 is not dense",
+    "ERR(Contiguity) from the replica",
+]
+watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            wire::encode_record(&mut self.out, lsn, payload);
+            last = Some(lsn);
+'''
+new = '''
+            wire::encode_record(&mut self.out, lsn, payload);
+            if lsn.0 % 97 == 0 { wire::encode_record(&mut self.out, lsn, payload); }
+            last = Some(lsn);
+'''
+
+[[mutant]]
+id = "pr66-rx-acks-w-plus-1"
+origin = "pr66"
+description = "The receiver ACKs `w + 1` (R4)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test kill b_replica_dies_in_on_durable_early_and_late"
+expect = [
+    "rule 3: FAIL",
+    "> its recovered durable_lsn",
+]
+watch = ["crates/open-wal-replica-harness/tests/kill.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: w });
+'''
+new = '''
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: Lsn(w.0 + 1) });
+'''
+
+[[mutant]]
+id = "k-open-no-sync-lazyfs"
+origin = "kickoff-K"
+description = "A recovering `open` syncs nothing (as `k-open-no-sync`), seen as lost records after a power loss (K1)."
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test --test lazyfs_recovered_tail -- --ignored --test-threads=1 --nocapture"
+expect = "records 13..=18 were lost (D1/D3)"
+requires = ["lazyfs"]
+watch = ["tests/lazyfs_recovered_tail.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        let _ = sync_recovered_log;
+'''
+
+[[mutant]]
+id = "k-open-syncs-active-only-lazyfs"
+origin = "kickoff-K"
+description = "A recovering `open` syncs only the active segment (as `k-open-syncs-active-only`), seen after a power loss (K1d)."
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test --test lazyfs_recovered_tail -- --ignored --test-threads=1 --nocapture"
+expect = [
+    "k1d_restored_unsynced_log_survives_power_loss",
+    "open after power loss failed: BadSegmentHeader",
+]
+requires = ["lazyfs"]
+watch = ["tests/lazyfs_recovered_tail.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    for &base in sealed {
+'''
+new = '''
+    for &base in sealed.iter().take(0) {
+'''
+
+[[mutant]]
+id = "k-open-syncs-first-only-lazyfs"
+origin = "kickoff-K"
+description = "A recovering `open` syncs only the first segment (as `k-open-syncs-first-only`), seen after a power loss (K1c)."
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test --test lazyfs_recovered_tail -- --ignored --test-threads=1 --nocapture"
+expect = "records 25..=30 were lost (D1/D3)"
+requires = ["lazyfs"]
+watch = ["tests/lazyfs_recovered_tail.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    for &base in sealed {
+'''
+new = '''
+    for &base in sealed.iter().take(1) {
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    if bases.len() == 1 {
+        segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    }
+'''
+
+[[mutant]]
+id = "n-step5-no-active-sync-lazyfs-gate"
+origin = "pr72"
+description = "§8.1 step 5 does not sync the active segment (as `n-step5-no-active-sync`): the zeroed tail does not survive a power loss (§14.4g)."
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test --test lazyfs_gate -- --ignored --test-threads=1 --nocapture"
+expect = "D10: after the power loss and before any further open, [X, EOF) of"
+requires = ["lazyfs"]
+watch = ["tests/lazyfs_gate.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = active;
+'''
+
+[[mutant]]
+id = "n-step5-no-active-sync-lazyfs-torn"
+origin = "pr72"
+description = "§8.1 step 5 does not sync the active segment: the two `…-zeroing-survives-power-loss` torn cases (N5)."
+package = "open-wal"
+command = "scripts/lazyfs-torn.sh run"
+expect = [
+    "MISMATCH op-f2-zeroing-survives-power-loss: manifest expects PASS, the case reported FAIL",
+    "MISMATCH op-hole-zeroing-survives-power-loss: manifest expects PASS, the case reported FAIL",
+]
+requires = ["lazyfs"]
+watch = ["scripts/lazyfs-torn.sh", "tests/lazyfs_torn.rs", "scripts/lazyfs-torn.manifest"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = active;
+'''
+
+[[mutant]]
+id = "n-no-clean-end-zeroing-lazyfs-torn"
+origin = "kickoff-N"
+description = "No zeroing on a clean end (as `n-no-clean-end-zeroing`): the five F2 torn-write cases report VIOLATION(F2) (N2)."
+package = "open-wal"
+command = "scripts/lazyfs-torn.sh run"
+expect = "MISMATCH op-f2-first-block-lost: manifest expects PASS, the case reported VIOLATION(F2)"
+requires = ["lazyfs"]
+watch = ["scripts/lazyfs-torn.sh", "tests/lazyfs_torn.rs", "scripts/lazyfs-torn.manifest"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if ctx.is_active {
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+            tail_state = TailState::StaleBytesCleared {
+                segment_base: ctx.base_lsn,
+                offset: x,
+                first_stale,
+            };
+        }
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+    }
+'''
+new = '''
+    let _ = (file, ctx.is_active);
+'''
+
+[[mutant]]
+id = "pr68-torn-zeroing-64k-lazyfs-torn"
+origin = "pr68"
+description = "Torn-tail zeroing covers only the first 64 KiB (as `pr68-torn-zeroing-64k`), seen by the LazyFS torn cases."
+package = "open-wal"
+command = "scripts/lazyfs-torn.sh run"
+expect = "MISMATCH seq-first-and-last: manifest expects PASS, the case reported FAIL"
+requires = ["lazyfs"]
+watch = ["scripts/lazyfs-torn.sh", "tests/lazyfs_torn.rs", "scripts/lazyfs-torn.manifest"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, ctx.segment_size)?;
+    Ok(SegmentRecovery {
+'''
+new = '''
+    // step 5 issues the one sync of the active segment.
+    segment::zero_to_eof(file, x, ctx.segment_size.min(x + 65536))?;
+    Ok(SegmentRecovery {
+'''
+
+[[mutant]]
+id = "pr53-released-load-relaxed"
+origin = "pr53"
+description = "The consumer loads `released` with `Relaxed`. (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l1_'''
+expect = "NeedsCatchUp without overflow"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        let w = self.shared.released.load(Ordering::Acquire);
+        let mut emitted = 0;
+'''
+new = '''
+        let w = self.shared.released.load(Ordering::Relaxed);
+        let mut emitted = 0;
+'''
+
+[[mutant]]
+id = "pr53-no-min-cursor-check"
+origin = "pr53"
+description = "A slot is reused in place without the min-cursor check. (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l3_'''
+expect = [
+    "l3_slot_reuse_only_after_min_cursor",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        let target = if prev == TOMBSTONE || self.all_cursors_past(prev) {
+'''
+new = '''
+        let target = if prev == TOMBSTONE || self.all_cursors_past(prev) || prev != TOMBSTONE {
+'''
+
+[[mutant]]
+id = "pr53-free-on-any-cursor"
+origin = "pr53"
+description = "A slot is freed when ANY cursor passed it (max instead of min). (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l6b_'''
+expect = [
+    "l6b_spmc_free_only_when_both_cursors_passed",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+            .map(|c| c.load(Ordering::Acquire))
+            .min()
+'''
+new = '''
+            .map(|c| c.load(Ordering::Acquire))
+            .max()
+'''
+
+[[mutant]]
+id = "pr53-no-generation-bump"
+origin = "pr53"
+description = "Eviction does not bump the generation (no tombstone). (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l4_'''
+expect = [
+    "l4_eviction_bumps_generation",
+    "Causality violation",
+]
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+                pack(TOMBSTONE, cur & READERS),
+                Ordering::AcqRel,
+'''
+new = '''
+                cur,
+                Ordering::AcqRel,
+'''
+
+[[mutant]]
+id = "pr53-released-reread-mid-drain"
+origin = "pr53"
+description = "`drain` re-reads `released` on every record and sends up to the new value. (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l2_never'''
+expect = "past its pass watermark"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        while self.cursor <= w && emitted < max {
+'''
+new = '''
+        while self.cursor <= self.shared.released.load(Ordering::Acquire) && emitted < max {
+'''
+
+[[mutant]]
+id = "pr53-pin-cas-relaxed"
+origin = "pr53"
+description = "The consumer pins a buffer with a `Relaxed` CAS (the bug loom found). (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l4_'''
+expect = "ring invariant: a spare buffer is always free"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+                .compare_exchange(cur, cur + 1, Ordering::Release, Ordering::Relaxed)
+'''
+new = '''
+                .compare_exchange(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+'''
+
+[[mutant]]
+id = "pr53-ring-release-on-capture"
+origin = "pr53"
+description = "`capture` stores `released` itself: a captured record is shippable before `commit` (R1). (Re-derived from the RM2 mutation table; the original patch was not kept.)"
+package = "open-wal-replica"
+command = '''RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" cargo test -p open-wal-replica --test loom_ring --release l2b_'''
+expect = "R1: emitted a captured-but-unreleased record"
+requires = ["loom"]
+watch = ["crates/open-wal-replica/tests/loom_ring.rs"]
+timeout = 1200
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/ring.rs"
+old = '''
+        buf.state.store(pack(lsn, 0), Ordering::Release);
+        if target != self.slot_buf[i] {
+'''
+new = '''
+        buf.state.store(pack(lsn, 0), Ordering::Release);
+        self.shared.released.store(lsn, Ordering::Release);
+        if target != self.slot_buf[i] {
+'''

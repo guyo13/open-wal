@@ -1,15 +1,18 @@
 # Mutation rows — seed material for the mutation-testing harness (issue #58)
 
-A mutation row is a deliberate bug plus the test that must fail under it. Until issue #58 is
-built, rows are applied by hand: by the implementing agent (table in the PR), and again by the
-reviewer with separate patches. This directory keeps the **reviewer's** patches so the harness
-can start from them instead of re-deriving them.
+A mutation row is a deliberate bug plus the test that must fail under it.
 
-**Status of these files: raw.** They are the scripts as they ran. Each holds
-`(file, old text, new text)` substitutions that must match exactly once. They carry
-scratch-directory paths and were written against the head named below; text may have drifted
-since. Converting them to patch files plus a manifest (`mutation → test that must fail →
-expected message`) is the first job of issue #58.
+**The harness of issue #58 is built.** The rows CI runs are in
+[`mutants/manifest.toml`](../../mutants/manifest.toml); the runner is
+`scripts/mutants/run.py`; how to add or repair a row is in
+[`mutants/README.md`](../../mutants/README.md). New rows go into the manifest, in the same
+PR as the test they prove.
+
+This directory is the **historical record** the manifest was seeded from: the reviewers' and
+implementing agents' scripts as they ran. Each holds `(file, old text, new text)`
+substitutions that had to match exactly once, written against the head named below. They
+carry scratch-directory paths and some no longer apply to today's code; they are not run by
+anything. The manifest's `origin` field and descriptions name the script a row came from.
 
 | File | PR / milestone | Written against | Rows |
 |---|---|---|---|
@@ -22,7 +25,13 @@ expected message`) is the first job of issue #58.
 | `seed/rm6_independent_review*.py` | #65, independent reviewer | `8f0bd39` | 26 across `shipper.rs`, `receiver.rs`, `wire.rs` (the `_strict` copy also carries the harness assert that was then adopted) |
 | `seed/rm7a_independent_review.py` | #66, replica RM7a, independent reviewer | `7dc20e8` | 13 against the multi-process harness; survivors at that head: heartbeat carries `last_lsn`, receiver contiguity removed, `acked + 1`, receiver `idle_timeout` off, shipper ACK timeout × 1000 |
 | `seed/m66b.py` | #66, round 2, designer | `73603dc` | 8 against the harness, all caught: no SIGSTOP (driver), receiver `idle_timeout` off, shipper ACK timeout × 1000, heartbeat `last_lsn`, receiver contiguity removed, bound ignores `acked`, release on capture, `pinned` ignored |
+| `seed/m67.py` | #67, round 1, designer | `417b2ee` | 15 against K1 (LazyFS) / K2 / K3. Caught: no sync, active only, first only, skip when active empty (two shapes), no directory fsync, parent instead of directory, sync twice, errors swallowed (three shapes), wrong error, sync only after truncation. **Survive:** directory fsynced before the data syncs (accepted: no order is specified); sync skipped after a torn-tail truncation (survived at `417b2ee`; caught by K2 `reopen-torn` from `4b93e87`) |
+| `seed/m68.py` | #68, round 1, designer | `ad00611` | 5 production mutations against `tests/torn_fabricated.rs` and the ten LazyFS torn cases. Caught: the F2 fix applied (both `should_panic` pins and five manifest entries go red), torn tail not zeroed, zeroing bounded to 64 KiB (one LazyFS case only), scan bound too large. **Survives:** mid-log damage never fatal (the F3 case prints `UNDECIDED(F3)` whatever `open` returns) |
+| `seed/pr68_independent_review.py` | #68, round 1, independent reviewer | `ad00611` | 12 against `tests/torn_fabricated.rs` (usage: `<root> <row>`). **Survive at `ad00611`:** `f2_fix_bounded_window` reads as a fix (per-commit reopen masks it); `zero_to_eof_first_chunk_only` (whole default suite); `never_torn_mid_log` (new tests only; the existing suite catches it); `f2_fix` + `reader_err_past_end` / `reader_ghost_record` keep the `AUDIT-F2:` pins green |
 | `seed/m_k.py` | kickoff K, WAL §8.1 step 5 (`open` syncs the recovered log) — implementing agent's rows | the kickoff-K PR head | 6 against `src/wal.rs`: no sync and no directory fsync at open (K1a–K1d, K2), active segment only (K1d, K2), first segment only (K1c, K2), empty active segment skipped (K2 case 3), no directory fsync (K2), sync error swallowed (K3). The row → test map is in the file header |
+| `seed/m69.py` | #69, designer | `889df31` | 10 mutations of the parent fsync of `open` against `tests/parent_dir_fsync*.rs` (root and uid 65534) and the two strace scripts. Caught: none on the recovery branch, two per open, issued before recovery's syncs, `dir` fsynced instead of the parent, `EINVAL` not tolerated, `PermissionDenied` never tolerated. **Survive:** every errno tolerated, `EBADF` tolerated too (no other errno is reachable), `PermissionDenied` tolerated for a created directory (equivalent), every parent-open failure tolerated (predates the PR) |
+| `seed/m72.py` | #72, designer | `10893fa` | 14 mutations of the clean-end verify / zero / report rule against `tests/stale_tail.rs`, the lib tests, the differential, `open-sync-presence.sh` and the LazyFS gate and torn cases. Caught: never zero, zero only when found (strace only), zeroing bounded to 64 KiB, verify one byte short, verify skipping a partial chunk, report fields swapped, wrong base, sealed segments zeroed, torn path not zeroed, active segment not synced (strace and LazyFS only), accessor maps the report to `Truncated`, stale bytes fatal, zeroing from X + 8 (strace only). **Survives:** a verify-read error swallowed (no test injects a read error) |
+| `seed/m73.py` | #73 (kickoff O: F11, F5, F10, F8) | 18 reviewer rows at `c2bfd9b`; 18 caught (two by the strace script only) |
 | `seed/m_l.py` | kickoff L, WAL §8.4.1 rule 3 (a recovering `open` fsyncs the directory's parent; `EINVAL` tolerated) — implementing agent's rows | the kickoff-L PR head | 9 against `src/wal.rs`: no parent fsync on the recovery branch (L1 both scripts), parent fsync before `recover_all` (L1 order check), recovery branch without the unopenable-parent tolerance (L2, non-root), `EINVAL` not tolerated on the recovery branch (L3 b) / on the cold-start branch (L3 a), cold start without the parent fsync (L1 cold cases), recovery branch fsyncs `dir` again instead of its parent (L1); two rows with no failing test, as the kickoff expected: `EINVAL` also tolerated for the fsync of `dir` itself, and the recovery-branch parent fsync result discarded. The row → test map is in the file header |
 | `seed/m_n.py` | kickoff N, WAL §8.2 step 1 / §8.2.1 (every recovering `open` clears the active segment's tail; audit F2) — implementing agent's rows | the kickoff-N PR head | 14 against `src/recovery.rs`, `src/segment.rs`, `src/wal.rs`: zero only if the verify read found a byte (N4 only), no zeroing on a clean end (N1, N2, N3, N4, N5, N6), bounded-window zeroing (N1, N3, N4), first chunk only (N1, N3), §8.1 step 5 does not sync the active segment (N5, the torn-tail LazyFS case, N4, K1a–K1d, and §14.4g `lazyfs_gate::zeroed_tail_survives_power_loss`, whose assertion this PR fixed: it could not fail before), bounded-window verify (N3), report always / never (N3), sealed segments zeroed too (N3 f, N4 sealed-slack case), empty active segment skipped (N3 d, N4), `first_stale` = chunk start (N3), zeroing from `X − 8` (round-trip units), cold start also zeroes (N4 cold); one row with no behavioural failure, as the kickoff expected: verify and zero from `X + 20` (only N4's first-offset assertion sees it). The row → test map is in the file header |
 | `seed/m_o.py` | kickoff O, WAL small findings (audit F11, F5, F10; F8 has no row) — implementing agent's rows | the kickoff-O PR head | against `src/error.rs`, `src/wal.rs`, `src/reader.rs`: F11 — one site fabricates the error (three rows, one per site: O1a), `source()` returns `None` (O1b); F5 — bound removed, `B + 1`, taken from `last_lsn`, `reader_from` only, missing on `reader_at`'s rule-2 path, `position()` stays `Some` at the bound, `B − 1` (O2a, O2b, O2c); F10 — first record slot only, verify read stops before the last chunk / covers the first chunk only, unlink instead of rename, no directory fsync after the rename, non-zero content set aside instead of fatal, size-0 file fatal (O3a–O3d, the strace discard case). The row → test map is in the file header |
@@ -51,4 +60,4 @@ them up:
 | reader position used without the cursor check | equivalent (falls back to `reader_from`) | RM3 T18 |
 
 ## Rule for new work
-Every review from RM7 on adds its reviewer patches here in the same commit as the ledger entry.
+A review adds its rows to `mutants/manifest.toml` (see `mutants/README.md`), in the PR under review or in the commit of the ledger entry. Nothing new is added to `seed/`.

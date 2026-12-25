@@ -1,0 +1,208 @@
+name: Mutation rows
+
+# Issue #58. `mutants/manifest.toml` holds hand-written bugs, each with the
+# command that must fail under it and the failure text that command must print.
+# `scripts/mutants/run.py` applies every selected row in a git worktree, runs
+# the command, and fails unless the row is CAUGHT (or is a recorded survivor).
+# See mutants/README.md.
+#
+#   pull_request   the rows the change must re-prove (`--changed-since` the base
+#                  branch: a mutated file changed, a watched test or script
+#                  changed, or the row is new or edited). A PR that selects no
+#                  row runs only the plan job and the runner's self-tests.
+#   schedule       every row the hosted runner supports, in shards.
+#   dispatch       the same, or the rows named in the inputs.
+#
+# What a hosted runner cannot run is never reported as caught: the jobs use
+# --strict-requires, so a row that would be SKIPPED fails its job. macOS-only
+# rows (none today) are left out of these Linux jobs by `--skip-tag macos`.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "47 1 * * *"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Comma-separated row ids (empty: all rows)"
+        required: false
+        default: ""
+      origin:
+        description: "Comma-separated origin tags (empty: all origins)"
+        required: false
+        default: ""
+
+concurrency:
+  group: mutants-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  # Shard sizing. Measured on a warm 4-CPU machine: all 207 rows that need no
+  # LazyFS take about 9 minutes of command time plus 2.5 minutes of baseline,
+  # most rows under 2 s and a few harness rows 20-60 s. A shard also pays one
+  # cold build of the workspace, so few large shards beat many small ones.
+  ROWS_PER_SHARD: "60"
+  MAX_SHARDS: "4"
+
+jobs:
+  selftest:
+    name: runner self-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: scripts/mutants/selftest.py
+        run: python3 scripts/mutants/selftest.py -v
+
+  plan:
+    name: select rows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      lazyfs_rows: ${{ steps.plan.outputs.lazyfs_rows }}
+      select: ${{ steps.plan.outputs.select }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # --changed-since needs the base branch and the merge base.
+          fetch-depth: 0
+      - name: Select rows and size the shards
+        id: plan
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          ONLY: ${{ github.event.inputs.only }}
+          ORIGIN: ${{ github.event.inputs.origin }}
+        run: |
+          set -euo pipefail
+          select=()
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            select+=(--changed-since "origin/${BASE_REF}")
+          fi
+          if [ -n "${ONLY:-}" ]; then select+=(--only "$ONLY"); fi
+          if [ -n "${ORIGIN:-}" ]; then select+=(--origin "$ORIGIN"); fi
+          count() { python3 scripts/mutants/run.py "${select[@]}" "$@" --list | sed -n 's/^\([0-9][0-9]*\) row(s) selected of .*/\1/p' | tail -1; }
+          main_rows="$(count --skip-tag lazyfs,macos)"
+          lazyfs_rows="$(count --tag lazyfs)"
+          n=$(( (main_rows + ROWS_PER_SHARD - 1) / ROWS_PER_SHARD ))
+          if [ "$n" -gt "$MAX_SHARDS" ]; then n="$MAX_SHARDS"; fi
+          shards="[]"
+          if [ "$n" -gt 0 ]; then
+            shards="$(python3 -c "import json,sys; n=int(sys.argv[1]); print(json.dumps([f'{k}/{n}' for k in range(1, n + 1)]))" "$n")"
+          fi
+          {
+            echo "shards=${shards}"
+            echo "lazyfs_rows=${lazyfs_rows}"
+            echo "select=${select[*]}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Mutation rows selected"
+            echo
+            echo "- selection: \`${select[*]:-all rows}\`"
+            echo "- rows without LazyFS: ${main_rows} in ${n} shard(s)"
+            echo "- rows that need LazyFS: ${lazyfs_rows}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rows:
+    name: rows ${{ matrix.shard }}
+    needs: plan
+    if: needs.plan.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The worktrees build outside the checkout; only the registry and the
+          # git caches are worth keeping.
+          cache-targets: false
+      - name: Install strace
+        run: sudo apt-get update -y && sudo apt-get install -y strace
+      - name: Run the rows
+        env:
+          SELECT: ${{ needs.plan.outputs.select }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086  # SELECT is a list of arguments
+          python3 scripts/mutants/run.py $SELECT \
+            --skip-tag lazyfs,macos --shard "${{ matrix.shard }}" --strict-requires \
+            --work-dir "$RUNNER_TEMP/mutants" \
+            --json "$RUNNER_TEMP/mutants-verdicts.json" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload verdicts and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/mutants-verdicts.json
+            ${{ runner.temp }}/mutants/logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+  lazyfs-rows:
+    name: rows that need LazyFS
+    needs: plan
+    if: needs.plan.outputs.lazyfs_rows != '0' && needs.plan.outputs.lazyfs_rows != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LAZYFS_REF: 045a0b3a1126725e693934e29d3ba15e08cc39ec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Configure LazyFS paths
+        run: |
+          echo "LAZYFS_SRC=$RUNNER_TEMP/lazyfs-src" >> "$GITHUB_ENV"
+          echo "LAZYFS_WORK=$RUNNER_TEMP/lazyfs-work" >> "$GITHUB_ENV"
+          echo "TORN_WORK=$RUNNER_TEMP/lztorn" >> "$GITHUB_ENV"
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - name: Install FUSE + build deps
+        run: scripts/lazyfs-gate.sh deps
+      - name: Prepare FUSE device
+        run: |
+          sudo modprobe fuse || true
+          sudo chmod 666 /dev/fuse || true
+      - name: Cache LazyFS build
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LAZYFS_SRC }}
+          key: lazyfs-${{ runner.os }}-${{ env.LAZYFS_REF }}
+      - name: Build LazyFS
+        run: scripts/lazyfs-gate.sh build
+      - name: Run the rows
+        env:
+          SELECT: ${{ needs.plan.outputs.select }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086  # SELECT is a list of arguments
+          python3 scripts/mutants/run.py $SELECT \
+            --tag lazyfs --strict-requires \
+            --work-dir "$RUNNER_TEMP/mutants" \
+            --json "$RUNNER_TEMP/mutants-verdicts.json" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload verdicts and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-lazyfs
+          path: |
+            ${{ runner.temp }}/mutants-verdicts.json
+            ${{ runner.temp }}/mutants/logs
+          if-no-files-found: ignore
+          retention-days: 14
