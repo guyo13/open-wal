@@ -3621,7 +3621,7 @@ package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
 expect = [
     "model_corpus_covers_every_mechanism",
-    "(> durable − margin)",
+    "§11 bound:",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
@@ -4050,7 +4050,7 @@ package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
 expect = [
     "model_corpus_covers_every_mechanism",
-    "Settle timed out after 20s: a reachable replica neither converged nor was told to re-seed",
+    "replica model breach at",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
@@ -4068,9 +4068,11 @@ id = "pr65-unseen-listed-unprotected"
 origin = "pr65"
 description = "An unseen replica is listed as unprotected and does not pin the log. (Independent reviewer of #65.)"
 package = "open-wal-replica"
-command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
-expect = "is listed as unprotected but is not below the log"
-watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+command = "cargo test -p open-wal-replica --test policy g1_c_an_unseen_replica_pins_the_log"
+expect = [
+    "an unseen replica pins the log and is named in `unseen` (default)",
+]
+watch = ["crates/open-wal-replica/tests/policy.rs"]
 
 [[mutant.edit]]
 file = "crates/open-wal-replica/src/shipper.rs"
@@ -4088,9 +4090,11 @@ id = "pr65-unseen-does-not-pin"
 origin = "pr65"
 description = "An unseen replica is named in `unseen` but does not pin the log. (Independent reviewer of #65.)"
 package = "open-wal-replica"
-command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
-expect = "(> durable − margin)"
-watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
+command = "cargo test -p open-wal-replica --test policy g1_c_an_unseen_replica_pins_the_log"
+expect = [
+    "an unseen replica pins the log and is named in `unseen` (default)",
+]
+watch = ["crates/open-wal-replica/tests/policy.rs"]
 
 [[mutant.edit]]
 file = "crates/open-wal-replica/src/shipper.rs"
@@ -4387,8 +4391,9 @@ description = "The live stream sends every 97th record twice."
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
 expect = [
-    "RECORD 97 is not dense",
-    "ERR(Contiguity) from the replica",
+    "model_corpus_covers_every_mechanism",
+    "replica model breach at",
+    "proxy oracle violations",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
