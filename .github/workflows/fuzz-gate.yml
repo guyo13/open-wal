@@ -15,12 +15,10 @@ name: Fuzz gate (self-hosted, §14.13)
 #     that reset it (a format / recovery-classification change that target can
 #     reach). This job asserts HEAD is at/after EVERY target's baseline and
 #     records each target's own baseline in the evidence. Defaults:
-#       recovery   48b6c61  every recovering open verifies and zeroes the active
-#                           segment's tail (audit F2, PR #72). The next reset is
-#                           already decided: the merge commit of the change that
-#                           makes a non-zero byte after an invalid highest header
-#                           fatal (audit F10) — update this default to that
-#                           commit once it exists.
+#       recovery   f190a8a  a non-zero byte after an invalid highest header is
+#                           fatal and an incomplete create is set aside, not
+#                           unlinked (audit F10, §8.4, PR #73). Before that:
+#                           48b6c61 (audit F2, PR #72).
 #       structure  d844d5f  v7.1 — a new recovery arm after a u64::MAX record
 #       decode     2b198e7  the all-zero-header sentinel fix
 #       model      2b198e7  the all-zero-header sentinel fix
@@ -37,7 +35,7 @@ on:
       baseline_recovery:
         description: "F1 recovery: commit its gate clock starts at"
         required: false
-        default: "48b6c61"
+        default: "f190a8a"
       baseline_decode:
         description: "F2 decode: commit its gate clock starts at"
         required: false
@@ -61,7 +59,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # One format baseline per target (the gate clock is per target).
-  BASELINE_recovery: ${{ github.event.inputs.baseline_recovery || '48b6c61' }}
+  BASELINE_recovery: ${{ github.event.inputs.baseline_recovery || 'f190a8a' }}
   BASELINE_decode: ${{ github.event.inputs.baseline_decode || '2b198e7' }}
   BASELINE_structure: ${{ github.event.inputs.baseline_structure || 'd844d5f' }}
   BASELINE_model: ${{ github.event.inputs.baseline_model || '2b198e7' }}
