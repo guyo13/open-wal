@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 use open_wal::WalConfig;
 
 use crate::files::{Line, PrimaryStatus, Tail};
+use crate::lazyfs::LazyFs;
 use crate::proc::{self, now_ms};
 use crate::proxy::FaultProxy;
+use crate::shim::{self, Marker};
 use crate::validate::{Input, ReplicaInput, Report, Verdict, json_str, validate};
 
 /// Paths of the node binaries. Integration tests pass
@@ -46,6 +48,10 @@ pub enum Stop {
     /// A property the cell itself checks (not a validator rule) was violated:
     /// FAIL.
     Fail(String),
+    /// A node did not come back after a power cut (RM7b): its recovery
+    /// failed, which is the bug a power-loss cell looks for. FAIL; the
+    /// validator is still run on what is there (rule 1 or rule 2 names it).
+    RecoveryFailed(String),
 }
 
 /// The result of one driver step.
@@ -129,6 +135,10 @@ pub struct ReplicaSpec {
     pub batch_records: usize,
     /// Receiver `batch_interval`.
     pub batch_interval_ms: u64,
+    /// Its WAL directory, if not `<root>/<name>` (RM7b: a LazyFS mount).
+    pub dir: Option<PathBuf>,
+    /// Extra environment for this replica, on every start.
+    pub env: Vec<(String, String)>,
 }
 
 impl ReplicaSpec {
@@ -140,6 +150,8 @@ impl ReplicaSpec {
             archive,
             batch_records: 256,
             batch_interval_ms: 2,
+            dir: None,
+            env: Vec::new(),
         }
     }
 }
@@ -168,6 +180,9 @@ pub struct ClusterConfig {
     pub primary_env: Vec<(String, String)>,
     /// Extra environment for every replica.
     pub replica_env: Vec<(String, String)>,
+    /// The LazyFS mount of this run (RM7b). At most one node's WAL directory
+    /// is on it; every other file of the run is on the ordinary file system.
+    pub lazyfs: Option<LazyFs>,
 }
 
 impl ClusterConfig {
@@ -190,6 +205,7 @@ impl ClusterConfig {
             primary_dir: None,
             primary_env: Vec::new(),
             replica_env: Vec::new(),
+            lazyfs: None,
         }
     }
 }
@@ -263,6 +279,40 @@ pub enum Event {
     },
     /// `stopping`: SIGTERM was seen.
     Stopping,
+    /// `committing` (`--announce-commits`): the batch is about to be
+    /// committed.
+    Committing {
+        /// First LSN of the batch.
+        first: u64,
+        /// Last LSN of the batch.
+        last: u64,
+    },
+    /// `commit_err`: `commit` failed; `durable` is the WAL's `durable_lsn`
+    /// after the failure.
+    CommitErr {
+        /// `durable_lsn` after the failed commit.
+        durable: u64,
+    },
+    /// `reseed`: the control line `reseed <id>` was served; `s` is the
+    /// snapshot LSN (the durable LSN at that moment).
+    Reseed {
+        /// The replica id.
+        id: usize,
+        /// The snapshot LSN.
+        s: u64,
+    },
+    /// `reseed_err`: `begin_reseed` failed.
+    ReseedErr {
+        /// The replica id.
+        id: usize,
+    },
+    /// `end_reseed`: the hold was dropped.
+    EndReseed {
+        /// The replica id.
+        id: usize,
+    },
+    /// `resumed`: the control line `resume` was served.
+    Resumed,
     /// Anything else.
     Other(String),
 }
@@ -287,6 +337,19 @@ pub enum Target {
     Replica(usize),
 }
 
+/// One `start` line of the primary, with the fields RM7b added.
+#[derive(Clone, Debug)]
+pub struct StartInfo {
+    /// The incarnation.
+    pub inc: u64,
+    /// `durable_lsn` after recovery.
+    pub durable: u64,
+    /// `oldest_lsn` after recovery.
+    pub oldest: u64,
+    /// The recovering open's `TailState` (`Debug`, without spaces).
+    pub tail: String,
+}
+
 /// A running cluster: one primary, its replicas and one fault proxy per link.
 pub struct Cluster {
     /// The configuration.
@@ -306,6 +369,29 @@ pub struct Cluster {
     pub link_lines: Vec<Vec<Line>>,
     rstatus: Vec<Tail>,
     rstarts: Vec<Vec<u16>>,
+    /// Every `start` line of the primary read so far.
+    pub starts: Vec<StartInfo>,
+    /// Every line of each replica's status file read so far.
+    pub replica_lines: Vec<Vec<Line>>,
+    /// Per replica: the LSN of the re-seed snapshot it installed, once the
+    /// `reseed_installed` marker was written (validator rule 6).
+    pub reseeded: Vec<Option<u64>>,
+    /// Per replica: the run drives a re-seed of it (one `RESEED_REQUIRED` is
+    /// expected before the marker; validator rule 6).
+    pub reseed_driven: Vec<bool>,
+    /// Per replica: a re-seed hold `s` the run says is in force at its end
+    /// (validator rule 6).
+    pub hold_at_end: Vec<Option<u64>>,
+    /// A node whose directory is on the LazyFS mount died and no
+    /// `clear-cache` followed yet.
+    mount_dirty: bool,
+    /// N6's no-cut control only: validate without the `clear-cache` a dirty
+    /// mount calls for.
+    pub skip_cut_at_validate: bool,
+    /// The primary / each replica had a power cut since its last start: a
+    /// failed start is then a failed recovery (FAIL), not a HARNESS-ERROR.
+    cut_primary: bool,
+    cut_replica: Vec<bool>,
     /// The steps taken (printed on failure, written to the evidence).
     pub schedule: Vec<String>,
     /// The phases observed.
@@ -358,6 +444,15 @@ impl Cluster {
             link_lines: vec![Vec::new(); n],
             rstatus,
             rstarts: vec![Vec::new(); n],
+            starts: Vec::new(),
+            replica_lines: vec![Vec::new(); n],
+            reseeded: vec![None; n],
+            reseed_driven: vec![false; n],
+            hold_at_end: vec![None; n],
+            mount_dirty: false,
+            skip_cut_at_validate: false,
+            cut_primary: false,
+            cut_replica: vec![false; n],
             schedule: Vec::new(),
             phases: Vec::new(),
             notes: Vec::new(),
@@ -382,10 +477,13 @@ impl Cluster {
     /// Replica `i`'s WAL directory.
     #[must_use]
     pub fn replica_dir(&self, i: usize) -> PathBuf {
-        self.cfg.root.join(&self.cfg.replicas[i].name)
+        let r = &self.cfg.replicas[i];
+        r.dir.clone().unwrap_or_else(|| self.cfg.root.join(&r.name))
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    /// A file of the run directory.
+    #[must_use]
+    pub fn path(&self, name: &str) -> PathBuf {
         self.cfg.root.join(name)
     }
 
@@ -429,6 +527,17 @@ impl Cluster {
 
     /// Start replica `i` and point its proxy at the port it bound.
     pub fn start_replica(&mut self, i: usize, extra: &[&str]) -> Step<()> {
+        self.start_replica_with(i, extra, &[])
+    }
+
+    /// [`start_replica`](Cluster::start_replica) with extra environment for
+    /// this start only (RM7b: the shim).
+    pub fn start_replica_with(
+        &mut self,
+        i: usize,
+        extra: &[&str],
+        env: &[(String, String)],
+    ) -> Step<()> {
         if self.replicas[i].is_some() {
             return harness(format!("replica {i} is already running"));
         }
@@ -461,11 +570,14 @@ impl Cluster {
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         self.poll_replica_status(i);
         let before = self.rstarts[i].len();
+        let mut all_env = self.cfg.replica_env.clone();
+        all_env.extend(r.env.iter().cloned());
+        all_env.extend(env.iter().cloned());
         let mut node = self.spawn(
             &self.bins.replica,
             &format!("{}.log", r.name),
             &args,
-            &self.cfg.replica_env,
+            &all_env,
         )?;
         let end = Instant::now() + LONG;
         loop {
@@ -474,7 +586,13 @@ impl Cluster {
                 break;
             }
             if let Ok(Some(st)) = node.child.try_wait() {
-                return harness(format!("replica {} exited at start: {st}", r.name));
+                let what = format!("replica {} exited at start: {st}", r.name);
+                if self.cut_replica[i] {
+                    return Err(Stop::RecoveryFailed(format!(
+                        "recovery failed after a power cut: {what}"
+                    )));
+                }
+                return harness(what);
             }
             if Instant::now() >= end {
                 return harness(format!("replica {} did not report its port", r.name));
@@ -483,6 +601,41 @@ impl Cluster {
         }
         let port = *self.rstarts[i].last().expect("start line");
         self.proxies[i].set_upstream(port);
+        self.replicas[i] = Some(node);
+        self.cut_replica[i] = false;
+        Ok(())
+    }
+
+    /// Spawn replica `i` **without** waiting for its start line and without
+    /// pointing its proxy at it: for a kill during its start (RM7b E3). The
+    /// only things to do with it are [`kill_replica`](Cluster::kill_replica)
+    /// and, after that, a normal [`start_replica`](Cluster::start_replica).
+    pub fn spawn_replica_unwatched(&mut self, i: usize, extra: &[&str]) -> Step<()> {
+        if self.replicas[i].is_some() {
+            return harness(format!("replica {i} is already running"));
+        }
+        let r = self.cfg.replicas[i].clone();
+        self.step(format!("spawn replica {} {extra:?} (not watched)", r.name));
+        let mut args: Vec<String> = [
+            ("--dir", self.replica_dir(i).display().to_string()),
+            (
+                "--status",
+                self.path(&format!("{}.status", r.name))
+                    .display()
+                    .to_string(),
+            ),
+            ("--segment-size", self.cfg.wal.segment_size.to_string()),
+            (
+                "--max-record-size",
+                self.cfg.wal.max_record_size.to_string(),
+            ),
+            ("--replica-id", i.to_string()),
+        ]
+        .into_iter()
+        .flat_map(|(k, v)| [k.to_owned(), v])
+        .collect();
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        let node = self.spawn(&self.bins.replica, &format!("{}.log", r.name), &args, &[])?;
         self.replicas[i] = Some(node);
         Ok(())
     }
@@ -495,7 +648,63 @@ impl Cluster {
                         self.rstarts[i].push(p as u16);
                     }
                 }
+                self.replica_lines[i].push(l);
             }
+        }
+    }
+
+    /// Replica `i`'s latest status-file line (`start`, `status` or `exit`),
+    /// after a refresh: `(durable, last)`. Phase detection only.
+    pub fn replica_marks(&mut self, i: usize) -> Option<(u64, u64)> {
+        self.poll_replica_status(i);
+        let l = self.replica_lines[i].last()?;
+        l.u64("durable").zip(l.u64("last"))
+    }
+
+    /// Wait until replica `i`'s status file shows a line for which `pred`
+    /// holds, among the lines at index `>= from` of
+    /// [`replica_lines`](Cluster::replica_lines). A deadline is INCONCLUSIVE.
+    pub fn wait_replica_line(
+        &mut self,
+        i: usize,
+        what: &str,
+        from: usize,
+        deadline: Duration,
+        mut pred: impl FnMut(&Line) -> bool,
+    ) -> Step<Line> {
+        let end = Instant::now() + deadline;
+        let mut next = from;
+        loop {
+            self.poll_replica_status(i);
+            while next < self.replica_lines[i].len() {
+                if pred(&self.replica_lines[i][next]) {
+                    return Ok(self.replica_lines[i][next].clone());
+                }
+                next += 1;
+            }
+            if Instant::now() >= end {
+                return inconclusive(format!(
+                    "replica {}: {what}: not observed within {deadline:?}",
+                    self.cfg.replicas[i].name
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The number of replica `i` status lines read so far.
+    pub fn replica_mark(&mut self, i: usize) -> usize {
+        self.poll_replica_status(i);
+        self.replica_lines[i].len()
+    }
+
+    fn died(&mut self, t: Target) {
+        let dir = match t {
+            Target::Primary => self.primary_dir(),
+            Target::Replica(i) => self.replica_dir(i),
+        };
+        if self.cfg.lazyfs.as_ref().is_some_and(|l| l.holds(&dir)) {
+            self.mount_dirty = true;
         }
     }
 
@@ -511,6 +720,7 @@ impl Cluster {
         match self.replicas[i].take() {
             Some(n) => {
                 drop(n);
+                self.died(Target::Replica(i));
                 Ok(())
             }
             None => harness(format!("replica {i} is not running")),
@@ -524,7 +734,10 @@ impl Cluster {
             return harness(format!("replica {i} is not running"));
         };
         n.signal(libc::SIGTERM);
-        match n.wait(LONG) {
+        let st = n.wait(LONG);
+        drop(n);
+        self.died(Target::Replica(i));
+        match st {
             Some(st) => Ok(st.code().unwrap_or(-1)),
             None => harness(format!("replica {i} did not exit on SIGTERM")),
         }
@@ -537,7 +750,10 @@ impl Cluster {
             return harness(format!("replica {i} is not running"));
         };
         match n.wait(deadline) {
-            Some(st) => Ok(st.code().unwrap_or(-1)),
+            Some(st) => {
+                self.died(Target::Replica(i));
+                Ok(st.code().unwrap_or(-1))
+            }
             None => {
                 self.replicas[i] = Some(n);
                 inconclusive(format!("replica {i} did not exit within {deadline:?}"))
@@ -549,6 +765,12 @@ impl Cluster {
 
     /// Start the primary with the next incarnation.
     pub fn start_primary(&mut self, extra: &[&str]) -> Step<()> {
+        self.start_primary_with(extra, &[])
+    }
+
+    /// [`start_primary`](Cluster::start_primary) with extra environment for
+    /// this start only (RM7b: the shim).
+    pub fn start_primary_with(&mut self, extra: &[&str], env: &[(String, String)]) -> Step<()> {
         if self.primary.is_some() {
             return harness("the primary is already running");
         }
@@ -607,12 +829,9 @@ impl Cluster {
             .flat_map(|(k, v)| [k.to_owned(), v])
             .collect();
         args.extend(extra.iter().map(|s| (*s).to_owned()));
-        let mut node = self.spawn(
-            &self.bins.primary,
-            "primary.log",
-            &args,
-            &self.cfg.primary_env,
-        )?;
+        let mut all_env = self.cfg.primary_env.clone();
+        all_env.extend(env.iter().cloned());
+        let mut node = self.spawn(&self.bins.primary, "primary.log", &args, &all_env)?;
         let end = Instant::now() + LONG;
         loop {
             self.refresh();
@@ -624,7 +843,13 @@ impl Cluster {
                 break;
             }
             if let Ok(Some(st)) = node.child.try_wait() {
-                return harness(format!("the primary exited at start: {st}"));
+                let what = format!("the primary exited at start: {st}");
+                if self.cut_primary {
+                    return Err(Stop::RecoveryFailed(format!(
+                        "recovery failed after a power cut: {what}"
+                    )));
+                }
+                return harness(what);
             }
             if Instant::now() >= end {
                 return harness("the primary did not start");
@@ -632,7 +857,155 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.primary = Some(node);
+        self.cut_primary = false;
         Ok(())
+    }
+
+    /// The `start` line of the current incarnation.
+    #[must_use]
+    pub fn start_info(&self) -> Option<&StartInfo> {
+        self.starts.iter().rev().find(|s| s.inc == self.incarnation)
+    }
+
+    /// Append one line to the primary's control file (`quiesce`, `resume`,
+    /// `reseed <id>`, `end_reseed <id>`). The file is append-only and its
+    /// lines are consumed in order.
+    pub fn control(&mut self, line: &str) -> Step<()> {
+        self.step(format!("control: {line}"));
+        let r = crate::files::open_append(&self.path("primary.control"), false)
+            .and_then(|mut f| crate::files::append_line(&mut f, line));
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) => harness(format!("control file: {e}")),
+        }
+    }
+
+    /// `reseed <id>`: wait for the primary's `reseed id= s=` line and return
+    /// `s`. A `reseed_err` line is a FAIL of the cell.
+    pub fn reseed(&mut self, id: usize) -> Step<u64> {
+        let from = self.mark();
+        self.control(&format!("reseed {id}"))?;
+        let i = self.wait_event(
+            "the reseed line",
+            from,
+            LONG,
+            |e| matches!(e, Event::Reseed { id: k, .. } | Event::ReseedErr { id: k } if *k == id),
+        )?;
+        match self.events[i] {
+            Event::Reseed { s, .. } => Ok(s),
+            _ => Err(Stop::Fail(format!("begin_reseed failed for replica {id}"))),
+        }
+    }
+
+    /// Wait for a shim marker file. A deadline is INCONCLUSIVE.
+    pub fn wait_marker(&mut self, path: &Path, deadline: Duration) -> Step<Marker> {
+        let end = Instant::now() + deadline;
+        loop {
+            if let Some(m) = shim::read_marker(path) {
+                self.phases.push(format!(
+                    "shim fired: mode={} file={} count={} global={}",
+                    m.mode, m.file, m.count, m.global
+                ));
+                return Ok(m);
+            }
+            if Instant::now() >= end {
+                return inconclusive(format!(
+                    "the shim marker {} was not written within {deadline:?}",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Append a driver marker line to link `i`'s proxy file, after that
+    /// link's pumps have drained (so the line is ordered after everything
+    /// the dead or stopped node sent).
+    pub fn link_marker(&mut self, i: usize, line: &str) -> Step<()> {
+        self.step(format!(
+            "marker on link {}: {line}",
+            self.cfg.replicas[i].name
+        ));
+        if !self.proxies[i].marker(line, Duration::from_secs(5)) {
+            self.notes
+                .push("a proxy pump was still blocked at a marker and was cut".into());
+        }
+        Ok(())
+    }
+
+    /// A power cut of `t` (RM7b): SIGKILL it (if it is still running), reap
+    /// it, drain its links, `lazyfs::clear-cache`, wait for the log barrier.
+    /// Its WAL directory must be on the run's LazyFS mount.
+    pub fn power_cut(&mut self, t: Target) -> Step<()> {
+        let dir = match t {
+            Target::Primary => self.primary_dir(),
+            Target::Replica(i) => self.replica_dir(i),
+        };
+        let Some(lazy) = self.cfg.lazyfs.clone() else {
+            return harness("power_cut: this run has no LazyFS mount");
+        };
+        if !lazy.holds(&dir) {
+            return harness(format!(
+                "power_cut: {} is not on the LazyFS mount {}",
+                dir.display(),
+                lazy.mnt.display()
+            ));
+        }
+        self.step(format!("power cut {t:?} (SIGKILL, reap, clear-cache)"));
+        let links: Vec<usize> = match t {
+            Target::Primary => {
+                self.primary = None;
+                self.cut_primary = true;
+                (0..self.replicas.len()).collect()
+            }
+            Target::Replica(i) => {
+                self.replicas[i] = None;
+                self.cut_replica[i] = true;
+                vec![i]
+            }
+        };
+        for i in links {
+            if !self.proxies[i].drain(Duration::from_secs(5)) {
+                self.notes
+                    .push("a proxy pump was still blocked at a power cut and was cut".into());
+            }
+        }
+        match lazy.clear_cache() {
+            Ok(()) => {
+                self.mount_dirty = false;
+                Ok(())
+            }
+            Err(e) => harness(format!("power_cut: {e}")),
+        }
+    }
+
+    /// After a power cut of replica `i` and before its restart: the driver
+    /// opens the replica's directory, reads the recovered `durable_lsn` `c`,
+    /// closes it and appends `powercut recovered=<c>` to the link's proxy
+    /// file (validator rule 3). Returns `c`. A recovery that fails is FAIL.
+    pub fn powercut_marker(&mut self, i: usize) -> Step<u64> {
+        if !self.cut_replica[i] || self.mount_dirty {
+            return harness("powercut_marker: no power cut of this replica precedes it");
+        }
+        let dir = self.replica_dir(i);
+        let name = self.cfg.replicas[i].name.clone();
+        let c = match open_wal::Wal::open(&dir, self.cfg.wal) {
+            Ok((w, r)) => {
+                let tail: String = format!("{:?}", r.tail_state).split_whitespace().collect();
+                self.notes.push(format!(
+                    "power cut of {name}: recovered durable_lsn {} tail {tail}",
+                    w.durable_lsn().0
+                ));
+                w.durable_lsn().0
+            }
+            Err(e) => {
+                return Err(Stop::RecoveryFailed(format!(
+                    "recovery failed after a power cut: replica {name}: {e}"
+                )));
+            }
+        };
+        self.link_marker(i, &format!("powercut recovered={c}"))?;
+        Ok(c)
     }
 
     /// SIGKILL the primary and reap it. Returns the wall-clock time of the
@@ -643,6 +1016,7 @@ impl Cluster {
             Some(n) => {
                 let t = now_ms();
                 drop(n);
+                self.died(Target::Primary);
                 Ok(t)
             }
             None => harness("the primary is not running"),
@@ -656,7 +1030,10 @@ impl Cluster {
             return harness("the primary is not running");
         };
         n.signal(libc::SIGTERM);
-        match n.wait(LONG) {
+        let st = n.wait(LONG);
+        drop(n);
+        self.died(Target::Primary);
+        match st {
             Some(st) => Ok(st.code().unwrap_or(-1)),
             None => harness("the primary did not exit on SIGTERM"),
         }
@@ -669,7 +1046,10 @@ impl Cluster {
             return harness("the primary is not running");
         };
         match n.wait(deadline) {
-            Some(st) => Ok(st.code().unwrap_or(-1)),
+            Some(st) => {
+                self.died(Target::Primary);
+                Ok(st.code().unwrap_or(-1))
+            }
             None => {
                 self.primary = Some(n);
                 inconclusive(format!("the primary did not exit within {deadline:?}"))
@@ -790,10 +1170,33 @@ impl Cluster {
             };
             let ev = match l.kind.as_str() {
                 "status" => PrimaryStatus::from_line(&l).map(Event::Status),
-                "start" => l
-                    .u64("inc")
-                    .zip(l.u64("oldest"))
-                    .map(|(inc, oldest)| Event::Start { inc, oldest }),
+                "start" => {
+                    if let (Some(inc), Some(durable), Some(oldest)) =
+                        (l.u64("inc"), l.u64("durable"), l.u64("oldest"))
+                    {
+                        self.starts.push(StartInfo {
+                            inc,
+                            durable,
+                            oldest,
+                            tail: l.get("tail").unwrap_or("").to_owned(),
+                        });
+                    }
+                    l.u64("inc")
+                        .zip(l.u64("oldest"))
+                        .map(|(inc, oldest)| Event::Start { inc, oldest })
+                }
+                "committing" => l
+                    .u64("first")
+                    .zip(l.u64("last"))
+                    .map(|(first, last)| Event::Committing { first, last }),
+                "commit_err" => l.u64("durable").map(|durable| Event::CommitErr { durable }),
+                "reseed" => l
+                    .u64("id")
+                    .zip(l.u64("s"))
+                    .map(|(id, s)| Event::Reseed { id: id as usize, s }),
+                "reseed_err" => l.u64("id").map(|id| Event::ReseedErr { id: id as usize }),
+                "end_reseed" => l.u64("id").map(|id| Event::EndReseed { id: id as usize }),
+                "resumed" => Some(Event::Resumed),
                 "hold" => l
                     .get("point")
                     .zip(l.u64("lsn"))
@@ -1109,9 +1512,7 @@ impl Cluster {
     pub fn quiesce(&mut self) -> Step<u64> {
         self.step("quiesce");
         let from = self.mark();
-        if let Err(e) = std::fs::write(self.path("primary.control"), "quiesce\n") {
-            return harness(format!("control file: {e}"));
-        }
+        self.control("quiesce")?;
         let inc = self.incarnation;
         let i = self.wait_event(
             "quiesced",
@@ -1160,9 +1561,13 @@ impl Cluster {
             return;
         }
         self.step("SIGKILL every node");
-        self.primary = None;
-        for r in &mut self.replicas {
-            *r = None;
+        if self.primary.take().is_some() {
+            self.died(Target::Primary);
+        }
+        for i in 0..self.replicas.len() {
+            if self.replicas[i].take().is_some() {
+                self.died(Target::Replica(i));
+            }
         }
     }
 
@@ -1199,6 +1604,23 @@ impl Cluster {
                     .push("a proxy pump was still blocked at validation and was cut".into());
             }
         }
+        // The validator opens every WAL directory, and since WAL §8.1 step 5
+        // an open makes the page cache durable: on a LazyFS run the power
+        // must be cut first if the node on the mount died without a cut.
+        if self.mount_dirty {
+            if self.skip_cut_at_validate {
+                self.step("NO clear-cache before validation (the no-cut control)");
+            } else if let Some(lazy) = self.cfg.lazyfs.clone() {
+                self.step("clear-cache before validation (the node on the mount died without one)");
+                if let Err(e) = lazy.clear_cache() {
+                    let mut r = validate(&self.input(quiesced));
+                    r.verdict = Verdict::HarnessError;
+                    r.harness_errors.push(e);
+                    return r;
+                }
+                self.mount_dirty = false;
+            }
+        }
         self.step(format!("validate (quiesced: {quiesced})"));
         validate(&self.input(quiesced))
     }
@@ -1220,6 +1642,9 @@ impl Cluster {
                     proxy_file: self.path(&format!("{}.proxy", r.name)),
                     archive: r.archive,
                     base: 1,
+                    reseed_driven: self.reseed_driven[i],
+                    reseeded_at: self.reseeded[i],
+                    hold_at_end: self.hold_at_end[i],
                 })
                 .collect(),
             seed: self.cfg.seed,
@@ -1357,7 +1782,9 @@ pub fn run(
         root: root.clone(),
     };
     match Cluster::new(bins, cfg) {
-        Err(Stop::Harness(e) | Stop::Inconclusive(e) | Stop::Fail(e)) => out.reason = e,
+        Err(Stop::Harness(e) | Stop::Inconclusive(e) | Stop::Fail(e) | Stop::RecoveryFailed(e)) => {
+            out.reason = e
+        }
         Ok(mut c) => {
             match body(&mut c) {
                 Ok(report) => {
@@ -1380,6 +1807,13 @@ pub fn run(
                     }
                 }
                 Err(Stop::Fail(e)) => {
+                    out.verdict = Verdict::Fail;
+                    out.reason = e;
+                }
+                Err(Stop::RecoveryFailed(e)) => {
+                    // The recovery that failed is the finding: FAIL. The
+                    // validator says which rule (1 or 2).
+                    out.report = Some(c.triage());
                     out.verdict = Verdict::Fail;
                     out.reason = e;
                 }

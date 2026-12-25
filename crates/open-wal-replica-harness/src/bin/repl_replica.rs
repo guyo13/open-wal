@@ -60,6 +60,8 @@ fn run() -> Result<i32, String> {
         "batch-interval-ms",
         "idle-timeout-ms",
         "die-at",
+        "installed",
+        "status-interval-ms",
     ])?;
     let dir = PathBuf::from(a.req("dir")?);
     let status_path = PathBuf::from(a.req("status")?);
@@ -72,6 +74,9 @@ fn run() -> Result<i32, String> {
     cfg.batch_records = a.get("batch-records", 256)?;
     cfg.batch_interval = Duration::from_millis(a.get("batch-interval-ms", 2)?);
     cfg.idle_timeout = Some(Duration::from_millis(a.get("idle-timeout-ms", 1000)?));
+    // How often the status thread samples the watermarks (RM7b's random
+    // power cuts use 1 ms, to see a commit in flight).
+    let status_interval = Duration::from_millis(a.get("status-interval-ms", 10)?);
     let die_at = match a.str("die-at") {
         None => None,
         Some(s) => {
@@ -86,11 +91,19 @@ fn run() -> Result<i32, String> {
     proc::die_with_parent(a.opt("parent-pid")?);
     proc::install_sigterm_flag();
 
-    let (mut rx, _report) =
-        match Receiver::open_seeded(&dir, cfg, None, || KillPoint { calls: 0, die_at }) {
-            Ok(r) => r,
-            Err(e) => fail(exit::OPEN_ERR, &format!("open_seeded: {e}")),
-        };
+    // `--installed <s>`: the LSN of the re-seed snapshot this replica has
+    // installed (§10.1). The harness has no application state: the driver
+    // passes it.
+    let installed: Option<u64> = a.opt("installed")?;
+    let (mut rx, report) = match Receiver::open_seeded(&dir, cfg, installed.map(Lsn), || {
+        KillPoint { calls: 0, die_at }
+    }) {
+        Ok(r) => r,
+        Err(e) => fail(exit::OPEN_ERR, &format!("open_seeded: {e}")),
+    };
+    if let Some(p) = &report.set_aside {
+        eprintln!("repl_replica: set aside {}", p.display());
+    }
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) => fail(exit::REPLICA_LISTENER, &format!("bind: {e}")),
@@ -143,7 +156,7 @@ fn run() -> Result<i32, String> {
                     let _ = append_line(&mut status, &l);
                     last = now;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(status_interval);
             }
         });
     }

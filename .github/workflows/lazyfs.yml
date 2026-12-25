@@ -7,6 +7,13 @@ name: LazyFS gate
 # heavier than the main `ci.yml` (it builds + mounts a FUSE filesystem), so it
 # lives in its own workflow and only runs when the code it covers changes.
 #
+# The same job then runs the replica harness's LazyFS cells (RM7b, replica spec
+# §15.5 / §15.8.1; `scripts/replica/harness-lazyfs.sh`): power loss on the
+# primary (A1–A4) and on a replica (B1, B2), a failed fdatasync followed by a
+# power cut (C1), a poisoned replica followed by one (D) and the negative
+# controls N6, N7 (its own build), N8, N11. That script fails unless every one
+# of those test names appears as "ok" in its output.
+#
 # BLOCKING (owner decision, 2026-11-27): a failing gate test fails the job.
 # Until then the "Run the gate" step was `continue-on-error`, so a failing
 # power-loss test still showed a green job. (To make this a *required* check,
@@ -32,6 +39,9 @@ on:
       - "scripts/lazyfs-torn.manifest"
       - ".github/workflows/lazyfs.yml"
       - "Cargo.toml"
+      - "crates/open-wal-replica/**"
+      - "crates/open-wal-replica-harness/**"
+      - "scripts/replica/**"
   pull_request:
     paths:
       - "src/recovery.rs"
@@ -50,6 +60,9 @@ on:
       - "scripts/lazyfs-torn.manifest"
       - ".github/workflows/lazyfs.yml"
       - "Cargo.toml"
+      - "crates/open-wal-replica/**"
+      - "crates/open-wal-replica-harness/**"
+      - "scripts/replica/**"
   workflow_dispatch:
 
 # A hung FUSE daemon must not pin a stuck run; cancel superseded ones.
@@ -68,7 +81,8 @@ jobs:
     name: power-loss gate (LazyFS)
     runs-on: ubuntu-latest
     # Bound the whole job so a wedged mount can't run to the 6h default.
-    timeout-minutes: 20
+    # (40 since RM7b: the replica harness cells and their second build.)
+    timeout-minutes: 40
     env:
       # Keep LAZYFS_REF in sync with the script's default; the cache key pins it.
       # LAZYFS_SRC/LAZYFS_WORK are set from $RUNNER_TEMP in the first step — the
@@ -119,6 +133,24 @@ jobs:
         run: |
           echo "==== ${LAZYFS_WORK}/lazyfs.log ===="
           cat "${LAZYFS_WORK}/lazyfs.log" 2>/dev/null || echo "(no log)"
+
+      # RM7b: the replica harness on the same mount (serial; one node's WAL
+      # directory on the mount per cell). The script checks the mount is there
+      # ("NOT EXERCISED" and a failure otherwise) and that every cell ran.
+      - name: Replica harness on LazyFS (RM7b)
+        id: rm7b
+        run: scripts/replica/harness-lazyfs.sh run
+
+      - name: Upload replica harness evidence (and the directories of any failed run)
+        if: always() && steps.rm7b.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-harness-lazyfs
+          path: |
+            target/tmp/rm7b
+            ${{ env.LAZYFS_WORK }}/root
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Unmount
         if: always()

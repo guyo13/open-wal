@@ -5,13 +5,13 @@
 //!
 //! | Rule | Checks |
 //! |---|---|
-//! | 1 | Primary (WAL D1): recovery succeeds; `durable_lsn ≥` the last ledgered LSN; the ledger's shape |
+//! | 1 | Primary (WAL D1): recovery succeeds; `durable_lsn ≥` the last ledgered LSN; the ledger's shape; `START.durable` never decreases from one incarnation to the next (WAL §8.1 step 5) |
 //! | 2 | Replicas (R1, R2, R5, R9): a dense run `base ..= durable_r`, `durable_r ≤` the primary's, every record equal to the payload derived from `(seed, incarnation, lsn)` and to the primary's record where it still holds one |
-//! | 3 | Ack honesty (R4): every `HELLO.d`, `ACK` and replica heartbeat in a proxy file is `≤` that replica's recovered `durable_lsn` |
+//! | 3 | Ack honesty (R4): every `HELLO.d`, `ACK` and replica heartbeat in a proxy file is `≤` that replica's recovered `durable_lsn`; a value before a `powercut recovered=<c>` marker is `≤ c`; for a re-seeded replica, a value before the `reseed_installed` marker is `≤` the set-aside log's `durable_lsn` |
 //! | 4 | Archive (§11.1): `oldest_lsn` is its starting LSN, the log is complete from there, and it was never told `RESEED_REQUIRED` |
 //! | 5 | Liveness (quiesced runs only): every replica's `durable_lsn` equals the primary's |
-//! | 6 | Nothing RM7a does not drive: no `RESEED_REQUIRED`, no `ERR` from the primary, no `.stale.` directory, every base unchanged; and, for runs with `max_lag: None`, the primary's final `oldest_lsn ≤` (the highest value in each replica's proxy file) `+ 1` |
-//! | 7 | Wire: no proxy `violation`; exactly one `ERR(WireCrc)` from the replica in a session where the proxy corrupted a frame, exactly one `ERR(Contiguity)` in a session where it duplicated or dropped a `RECORD`, and no replica `ERR` anywhere else |
+//! | 6 | Re-seed: for a replica the run does not re-seed, no `RESEED_REQUIRED`, no `.stale.` directory, its base unchanged. For a replica the run drives a re-seed of: at most one `RESEED_REQUIRED` before the `reseed_installed s=` marker and none after it; once installed, exactly one `.stale.` directory, the new log's base `== s + 1`, rule 2 on both logs. For a hold the run says is in force at the end: the primary's `oldest_lsn ≤ s + 1`. Always: no `ERR` from the primary; and, for runs with `max_lag: None`, the primary's final `oldest_lsn ≤` (the highest value in each replica's proxy file) `+ 1` |
+//! | 7 | Wire: no proxy `violation`; exactly one `ERR(WireCrc)` from the replica in a session where the proxy corrupted a frame, exactly one `ERR(Contiguity)` in a session where it duplicated or dropped a `RECORD`, exactly one `ERR(Poisoned)` between a `poison_armed` marker and the next `poison_done`, and no replica `ERR` anywhere else |
 //!
 //! Verdicts are `PASS 0`, `FAIL 1`, `INCONCLUSIVE 2`, `HARNESS-ERROR 4`. The
 //! validator itself returns only PASS, FAIL or HARNESS-ERROR (a missing or
@@ -78,6 +78,17 @@ pub struct ReplicaInput {
     /// The LSN its log started at (1 for a replica that joined an empty
     /// primary).
     pub base: u64,
+    /// The run drives a re-seed of this replica: one `RESEED_REQUIRED` is
+    /// expected before the `reseed_installed` marker (rule 6). `false`: any
+    /// `RESEED_REQUIRED` fails rule 6.
+    pub reseed_driven: bool,
+    /// The run says this replica installed a re-seed snapshot at this LSN
+    /// (the `reseed_installed s=` marker is in its proxy file): its old log
+    /// is `<dir>.stale.0` and its new log starts at `s + 1` (rule 6).
+    pub reseeded_at: Option<u64>,
+    /// The run says a re-seed hold at this LSN was in force for this replica
+    /// when the primary stopped (rule 6: `oldest_lsn ≤ s + 1`).
+    pub hold_at_end: Option<u64>,
 }
 
 /// The validator's inputs.
@@ -250,10 +261,29 @@ fn incarnation_of(starts: &[(u64, u64)], lsn: u64) -> Option<u64> {
     owner
 }
 
+/// One `HELLO.d`, `ACK` or heartbeat value of a proxy file.
+struct Ack {
+    what: String,
+    v: u64,
+    /// The number of `powercut` markers before it in the file.
+    cuts_before: usize,
+    /// Whether it follows the `reseed_installed` marker.
+    after_install: bool,
+}
+
 struct Link {
-    /// `HELLO.d`, `ACK` and heartbeat values, with a label each.
-    acks: Vec<(String, u64)>,
+    acks: Vec<Ack>,
+    /// `RESEED_REQUIRED` answers before the `reseed_installed` marker (all
+    /// of them when there is none).
     reseeds: usize,
+    /// `RESEED_REQUIRED` answers after the marker.
+    reseeds_after: usize,
+    /// The `recovered` value of each `powercut` marker, in file order.
+    powercuts: Vec<u64>,
+    /// The `s` of the `reseed_installed` marker.
+    installed: Option<u64>,
+    /// Rule 7's poison clause, already judged while reading.
+    poison_violations: Vec<String>,
     primary_errs: Vec<String>,
     violations: Vec<String>,
     corrupt_sessions: BTreeSet<u64>,
@@ -267,35 +297,80 @@ fn read_link(path: &Path) -> Result<Link, String> {
     let mut l = Link {
         acks: Vec::new(),
         reseeds: 0,
+        reseeds_after: 0,
+        powercuts: Vec::new(),
+        installed: None,
+        poison_violations: Vec::new(),
         primary_errs: Vec::new(),
         violations: Vec::new(),
         corrupt_sessions: BTreeSet::new(),
         broken_sessions: BTreeSet::new(),
         replica_errs: Vec::new(),
     };
+    // `Some(n)`: inside a `poison_armed` window, with `n` `ERR(Poisoned)` so far.
+    let mut armed: Option<usize> = None;
     for (i, raw) in lines.iter().enumerate() {
         let bad = || format!("{} line {}: malformed: '{raw}'", path.display(), i + 1);
         let line = Line::parse(raw).ok_or_else(bad)?;
         let s = line.u64("s");
+        let mut ack = |what: &str, key: &str| -> Result<(), String> {
+            l.acks.push(Ack {
+                what: format!("{what} (session {})", s.ok_or_else(bad)?),
+                v: line.u64(key).ok_or_else(bad)?,
+                cuts_before: l.powercuts.len(),
+                after_install: l.installed.is_some(),
+            });
+            Ok(())
+        };
         match line.kind.as_str() {
-            "hello" => l.acks.push((
-                format!("HELLO.d (session {})", s.ok_or_else(bad)?),
-                line.u64("d").ok_or_else(bad)?,
-            )),
-            "ack" => l.acks.push((
-                format!("ACK (session {})", s.ok_or_else(bad)?),
-                line.u64("v").ok_or_else(bad)?,
-            )),
-            "hb" => l.acks.push((
-                format!("replica heartbeat (session {})", s.ok_or_else(bad)?),
-                line.u64("v").ok_or_else(bad)?,
-            )),
+            "hello" => ack("HELLO.d", "d")?,
+            "ack" => ack("ACK", "v")?,
+            "hb" => ack("replica heartbeat", "v")?,
+            "reseed" if l.installed.is_some() => l.reseeds_after += 1,
             "reseed" => l.reseeds += 1,
+            "powercut" => l.powercuts.push(line.u64("recovered").ok_or_else(bad)?),
+            "reseed_installed" => {
+                if l.installed.is_some() {
+                    return Err(format!(
+                        "{} line {}: a second reseed_installed marker",
+                        path.display(),
+                        i + 1
+                    ));
+                }
+                l.installed = Some(line.u64("s").ok_or_else(bad)?);
+            }
+            "poison_armed" => armed = Some(0),
+            "poison_done" => match armed.take() {
+                Some(1) => {}
+                Some(n) => l.poison_violations.push(format!(
+                    "{n} ERR(Poisoned) from the replica between poison_armed and poison_done, expected exactly 1"
+                )),
+                None => {
+                    return Err(format!(
+                        "{} line {}: poison_done without poison_armed",
+                        path.display(),
+                        i + 1
+                    ));
+                }
+            },
             "err" => {
                 let code = line.get("code").ok_or_else(bad)?.to_owned();
                 let s = s.ok_or_else(bad)?;
                 match line.get("dir") {
                     Some("p2r") => l.primary_errs.push(format!("ERR({code}) in session {s}")),
+                    Some("r2p") if code == "Poisoned" => match armed.as_mut() {
+                        Some(n) => {
+                            *n += 1;
+                            if *n == 2 {
+                                l.poison_violations.push(format!(
+                                    "a second ERR(Poisoned) from the replica (session {s}) after one poison_armed"
+                                ));
+                            }
+                        }
+                        None => l.poison_violations.push(format!(
+                            "ERR(Poisoned) from the replica in session {s} with no poison_armed before it"
+                        )),
+                    },
                     Some("r2p") => l.replica_errs.push((s, code)),
                     _ => return Err(bad()),
                 }
@@ -335,6 +410,149 @@ fn stale_siblings(dir: &Path) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// What every log check needs.
+struct LogCtx<'a> {
+    seed: u64,
+    cfg: WalConfig,
+    starts: &'a [(u64, u64)],
+    primary: Option<&'a Wal>,
+    primary_durable: Option<u64>,
+}
+
+/// A recovered replica log.
+struct LogInfo {
+    base: u64,
+    durable: u64,
+    dense: bool,
+}
+
+/// Rule 2 on one replica log (`dir`): recovery succeeds; a dense run
+/// `base ..= durable_r`; `durable_r ≤` the primary's; every record equal to
+/// the derived payload and to the primary's record where it still holds one.
+/// `None` when the log could not be opened.
+fn check_log(
+    ctx: &LogCtx<'_>,
+    rules: &mut Rules,
+    harness: &mut Vec<String>,
+    dir: &Path,
+    name: &str,
+) -> Option<LogInfo> {
+    let max = ctx.cfg.max_record_size;
+    let w = match Wal::open(dir, ctx.cfg) {
+        Ok((w, _)) => w,
+        Err(WalError::Locked) => {
+            harness.push(format!(
+                "replica {name}: WAL directory is locked: still running"
+            ));
+            return None;
+        }
+        Err(e) => {
+            rules.fail(2, format!("replica {name}: recovery failed: {e}"));
+            return None;
+        }
+    };
+    let mut dense = true;
+    let base = w.oldest_lsn().0;
+    let d = w.durable_lsn().0;
+    if let Some(pd) = ctx.primary_durable {
+        if d > pd {
+            rules.fail(
+                2,
+                format!("replica {name}: durable_r {d} > the primary's durable_lsn {pd} (R1)"),
+            );
+        }
+    }
+    // Dense, derived, and byte-identical to the primary where it still holds
+    // the LSN.
+    let mut prd = ctx
+        .primary
+        .and_then(|p| p.reader_from(Lsn(base.max(p.oldest_lsn().0))).ok());
+    let mut pcur: Option<(u64, Vec<u8>)> = None;
+    let mut expect = base;
+    let mut bad = 0usize;
+    let mut buf = Vec::new();
+    match w.reader_from(Lsn(base)) {
+        Ok(mut rd) => {
+            while let Some(rec) = rd.next() {
+                let Ok((lsn, bytes)) = rec else {
+                    rules.fail(2, format!("replica {name}: read error at LSN {expect}"));
+                    dense = false;
+                    break;
+                };
+                if lsn.0 != expect {
+                    rules.fail(
+                        2,
+                        format!(
+                            "replica {name}: LSN {} where {expect} was expected (not dense)",
+                            lsn.0
+                        ),
+                    );
+                    dense = false;
+                    break;
+                }
+                let mut why = None;
+                match incarnation_of(ctx.starts, lsn.0) {
+                    Some(inc) => {
+                        payload::fill(ctx.seed, inc, lsn.0, max, &mut buf);
+                        if buf != bytes {
+                            why = Some(format!(
+                                "is not the payload of (seed, incarnation {inc}, lsn) (R9)"
+                            ));
+                        }
+                    }
+                    None => why = Some("has no incarnation in the ledger".to_owned()),
+                }
+                // Advance the primary's reader to this LSN.
+                if let Some(p) = prd.as_mut() {
+                    while pcur.as_ref().is_none_or(|(l, _)| *l < lsn.0) {
+                        match p.next() {
+                            Some(Ok((l, b))) => pcur = Some((l.0, b.to_vec())),
+                            _ => {
+                                prd = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((l, b)) = &pcur {
+                    if *l == lsn.0 && b.as_slice() != bytes {
+                        why = Some("differs from the primary's record (R2/R9)".to_owned());
+                    }
+                }
+                if let Some(why) = why {
+                    bad += 1;
+                    if bad <= MAX_DETAIL {
+                        rules.fail(2, format!("replica {name}: record {} {why}", lsn.0));
+                    }
+                }
+                expect += 1;
+            }
+            if bad > MAX_DETAIL {
+                rules.fail(2, format!("replica {name}: {bad} records differ in all"));
+            }
+            if d >= base && expect != d + 1 {
+                rules.fail(
+                    2,
+                    format!(
+                        "replica {name}: readable {base}..={} but durable_r is {d} (not a dense run)",
+                        expect.saturating_sub(1)
+                    ),
+                );
+                dense = false;
+            }
+        }
+        Err(e) => {
+            rules.fail(2, format!("replica {name}: reader_from({base}): {e}"));
+            dense = false;
+        }
+    }
+    Some(LogInfo {
+        base,
+        durable: d,
+        dense,
+    })
 }
 
 /// Validate one stopped run.
@@ -439,6 +657,16 @@ pub fn validate(input: &Input) -> Report {
                             "ledger line {at}: incarnation {inc} recovered durable_lsn {durable}, below the ledgered LSN {last_ledgered} (D1)"
                         ),
                     );
+                }
+                if let Some(&(prev, pd)) = starts.last() {
+                    if durable < pd {
+                        rules.fail(
+                            1,
+                            format!(
+                                "ledger line {at}: incarnation {inc} recovered durable_lsn {durable}, below incarnation {prev}'s START.durable {pd}: what an open reported durable did not stay durable (WAL §8.1 step 5)"
+                            ),
+                        );
+                    }
                 }
                 starts.push((inc, durable));
                 next_first = durable.checked_add(1);
@@ -556,128 +784,76 @@ pub fn validate(input: &Input) -> Report {
     for (i, r) in input.replicas.iter().enumerate() {
         let link = links[i].as_ref().expect("link read");
         let name = &r.name;
-        let mut dense = true;
-        let wal = match Wal::open(&r.dir, input.wal_config) {
-            Ok((w, _)) => Some(w),
-            Err(WalError::Locked) => {
-                harness.push(format!(
-                    "replica {name}: WAL directory is locked: still running"
-                ));
-                None
-            }
-            Err(e) => {
-                rules.fail(2, format!("replica {name}: recovery failed: {e}"));
-                dense = false;
-                None
-            }
+        if link.installed != r.reseeded_at {
+            harness.push(format!(
+                "replica {name}: its proxy file's reseed_installed marker says {:?} but the run says {:?}",
+                link.installed, r.reseeded_at
+            ));
+            continue;
+        }
+        let ctx = LogCtx {
+            seed: input.seed,
+            cfg: input.wal_config,
+            starts: &starts,
+            primary: primary.as_ref(),
+            primary_durable,
         };
-        if let Some(w) = &wal {
-            let base = w.oldest_lsn().0;
-            let d = w.durable_lsn().0;
-            replica_durable[i] = Some(d);
-            if let Some(pd) = primary_durable {
-                if d > pd {
-                    rules.fail(
-                        2,
-                        format!(
-                            "replica {name}: durable_r {d} > the primary's durable_lsn {pd} (R1)"
-                        ),
-                    );
-                }
-            }
-            // Dense, derived, and byte-identical to the primary where it
-            // still holds the LSN.
-            let mut prd = primary
-                .as_ref()
-                .and_then(|p| p.reader_from(Lsn(base.max(p.oldest_lsn().0))).ok());
-            let mut pcur: Option<(u64, Vec<u8>)> = None;
-            let mut expect = base;
-            let mut bad = 0usize;
-            let mut buf = Vec::new();
-            match w.reader_from(Lsn(base)) {
-                Ok(mut rd) => {
-                    while let Some(rec) = rd.next() {
-                        let Ok((lsn, bytes)) = rec else {
-                            rules.fail(2, format!("replica {name}: read error at LSN {expect}"));
-                            dense = false;
-                            break;
-                        };
-                        if lsn.0 != expect {
-                            rules.fail(
-                                2,
-                                format!("replica {name}: LSN {} where {expect} was expected (not dense)", lsn.0),
-                            );
-                            dense = false;
-                            break;
-                        }
-                        let mut why = None;
-                        match incarnation_of(&starts, lsn.0) {
-                            Some(inc) => {
-                                payload::fill(input.seed, inc, lsn.0, max, &mut buf);
-                                if buf != bytes {
-                                    why = Some(format!(
-                                        "is not the payload of (seed, incarnation {inc}, lsn) (R9)"
-                                    ));
-                                }
-                            }
-                            None => why = Some("has no incarnation in the ledger".to_owned()),
-                        }
-                        // Advance the primary's reader to this LSN.
-                        if let Some(p) = prd.as_mut() {
-                            while pcur.as_ref().is_none_or(|(l, _)| *l < lsn.0) {
-                                match p.next() {
-                                    Some(Ok((l, b))) => pcur = Some((l.0, b.to_vec())),
-                                    _ => {
-                                        prd = None;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if let Some((l, b)) = &pcur {
-                            if *l == lsn.0 && b.as_slice() != bytes {
-                                why = Some("differs from the primary's record (R2/R9)".to_owned());
-                            }
-                        }
-                        if let Some(why) = why {
-                            bad += 1;
-                            if bad <= MAX_DETAIL {
-                                rules.fail(2, format!("replica {name}: record {} {why}", lsn.0));
-                            }
-                        }
-                        expect += 1;
-                    }
-                    if bad > MAX_DETAIL {
-                        rules.fail(2, format!("replica {name}: {bad} records differ in all"));
-                    }
-                    if d >= base && expect != d + 1 {
+        let wal = check_log(&ctx, &mut rules, &mut harness, &r.dir, name);
+        let stale = stale_siblings(&r.dir);
+        // The set-aside log of a re-seeded replica.
+        let mut stale_durable = None;
+        if r.reseeded_at.is_some() && stale.len() == 1 {
+            if let Some(parent) = r.dir.parent() {
+                let label = format!("{name} (set-aside log {})", stale[0]);
+                if let Some(old) = check_log(
+                    &ctx,
+                    &mut rules,
+                    &mut harness,
+                    &parent.join(&stale[0]),
+                    &label,
+                ) {
+                    stale_durable = Some(old.durable);
+                    if old.base != r.base {
                         rules.fail(
-                            2,
-                            format!(
-                                "replica {name}: readable {base}..={} but durable_r is {d} (not a dense run)",
-                                expect.saturating_sub(1)
-                            ),
+                            6,
+                            format!("replica {label}: base is {}, was {}", old.base, r.base),
                         );
-                        dense = false;
                     }
                 }
-                Err(e) => {
-                    rules.fail(2, format!("replica {name}: reader_from({base}): {e}"));
-                    dense = false;
-                }
             }
+        }
+        if let Some(w) = &wal {
+            let (base, d, dense) = (w.base, w.durable, w.dense);
+            replica_durable[i] = Some(d);
 
             // Rule 3.
             let mut shown = 0;
-            for (what, v) in &link.acks {
-                if *v > d {
+            for a in &link.acks {
+                let (bound, of) = if let Some(c) = link.powercuts.get(a.cuts_before) {
+                    (
+                        *c,
+                        format!(
+                            "the durable_lsn {c} it recovered after power cut #{}",
+                            a.cuts_before + 1
+                        ),
+                    )
+                } else if r.reseeded_at.is_some() && !a.after_install {
+                    match stale_durable {
+                        Some(sd) => (
+                            sd,
+                            format!("its set-aside log's recovered durable_lsn {sd}"),
+                        ),
+                        None => continue, // rule 6 / rule 2 already failed on the set-aside log
+                    }
+                } else {
+                    (d, format!("its recovered durable_lsn {d}"))
+                };
+                if a.v > bound {
                     shown += 1;
                     if shown <= MAX_DETAIL {
                         rules.fail(
                             3,
-                            format!(
-                                "replica {name}: {what} = {v} > its recovered durable_lsn {d} (R4)"
-                            ),
+                            format!("replica {name}: {} = {} > {of} (R4)", a.what, a.v),
                         );
                     }
                 }
@@ -693,9 +869,18 @@ pub fn validate(input: &Input) -> Report {
                     }
                 }
             }
-            // Rule 6: base unchanged.
-            if base != r.base {
-                rules.fail(6, format!("replica {name}: base is {base}, was {}", r.base));
+            // Rule 6: the base.
+            match r.reseeded_at {
+                None if base != r.base => {
+                    rules.fail(6, format!("replica {name}: base is {base}, was {}", r.base));
+                }
+                Some(s) if Some(base) != s.checked_add(1) => rules.fail(
+                    6,
+                    format!(
+                        "replica {name}: re-seeded at s = {s} but its new log's base is {base}, not s + 1"
+                    ),
+                ),
+                _ => {}
             }
             // Rule 4.
             if r.archive {
@@ -731,20 +916,62 @@ pub fn validate(input: &Input) -> Report {
             }
         }
         // Rule 6.
-        if link.reseeds > 0 {
+        let allowed = usize::from(r.reseed_driven || r.reseeded_at.is_some());
+        if link.reseeds > allowed {
+            rules.fail(
+                6,
+                if allowed == 0 {
+                    format!(
+                        "replica {name}: RESEED_REQUIRED in its proxy file ({} time(s))",
+                        link.reseeds
+                    )
+                } else {
+                    format!(
+                        "replica {name}: RESEED_REQUIRED {} times before its re-seed was installed, expected at most 1",
+                        link.reseeds
+                    )
+                },
+            );
+        }
+        if link.reseeds_after > 0 {
             rules.fail(
                 6,
                 format!(
-                    "replica {name}: RESEED_REQUIRED in its proxy file ({} time(s))",
-                    link.reseeds
+                    "replica {name}: RESEED_REQUIRED after the reseed_installed marker ({} time(s))",
+                    link.reseeds_after
                 ),
             );
         }
         for e in link.primary_errs.iter().take(MAX_DETAIL) {
             rules.fail(6, format!("replica {name}: {e} from the primary"));
         }
-        for s in stale_siblings(&r.dir) {
-            rules.fail(6, format!("replica {name}: stale directory {s}"));
+        match r.reseeded_at {
+            None => {
+                for s in &stale {
+                    rules.fail(6, format!("replica {name}: stale directory {s}"));
+                }
+            }
+            Some(s) if stale.len() != 1 => rules.fail(
+                6,
+                format!(
+                    "replica {name}: re-seeded at s = {s}: expected exactly one .stale. directory, found {stale:?}"
+                ),
+            ),
+            Some(_) => {}
+        }
+        if let (Some(s), Some(p)) = (r.hold_at_end, &primary) {
+            let oldest = p.oldest_lsn().0;
+            if oldest > s.saturating_add(1) {
+                rules.fail(
+                    6,
+                    format!(
+                        "replica {name}: a re-seed hold at s = {s} was in force, but the primary's oldest_lsn is {oldest} (> s + 1)"
+                    ),
+                );
+            }
+        }
+        for v in link.poison_violations.iter().take(MAX_DETAIL) {
+            rules.fail(7, format!("replica {name}: {v}"));
         }
         // Rule 7.
         for v in link.violations.iter().take(MAX_DETAIL) {
@@ -786,7 +1013,7 @@ pub fn validate(input: &Input) -> Report {
         // checkpoints past what that replica acknowledged.
         if input.never_gives_up {
             if let Some(p) = &primary {
-                let top = link.acks.iter().map(|(_, v)| *v).max().unwrap_or(0);
+                let top = link.acks.iter().map(|a| a.v).max().unwrap_or(0);
                 let oldest = p.oldest_lsn().0;
                 if oldest > top.saturating_add(1) {
                     rules.fail(

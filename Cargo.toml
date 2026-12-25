@@ -59,6 +59,15 @@ exclude = ["fuzz", "crates/open-wal-replica/fuzz"]
 # build. See docs/m8-runbook.md §14.4d.
 inject_no_dir_fsync = []
 
+# Test-only NEGATIVE CONTROL for §8.1 step 1a (audit F1): with this feature a
+# recovering `open` does NOT ask the kernel to release the segment files' cached
+# pages before it reads them (`segment::drop_cached_pages` is a no-op). It exists
+# so the F1 tests can observe the defect on the same commit: the behavioural
+# gate `scripts/m8/f1-reopen.sh` (and `scripts/m8/dm-flakey.sh f1`) must print
+# `VIOLATION(F1)` with it, and `scripts/m8/cache-drop-presence.sh` must see no
+# `fadvise64`. No other job may enable it. NEVER enable in a real build.
+inject_no_cache_drop = []
+
 # M9 (§14.5): expose the internal parse entry points (the `fuzzing` module in
 # `src/lib.rs`) and compile in the bounded-forward-scan instrumentation (the
 # thread-local scan probe + in-loop `assert!` in `src/recovery.rs`) for the
