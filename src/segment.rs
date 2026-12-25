@@ -123,6 +123,104 @@ pub(crate) fn sync_data_fully(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
+/// Ask the kernel to release the cached pages of a segment file, so that the
+/// reads that follow are served from the device (§8.1 step 1a; D1, D3, audit F1).
+///
+/// `posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`: offset 0 and length 0 mean
+/// the whole file, the last partial page included. A recovering `open` issues
+/// it on every descriptor it reads a segment through, right after opening the
+/// file and before the first read or write. The reason: after a failed
+/// `fdatasync` the kernel marks the failed pages clean while they still hold
+/// the new bytes, so a same-boot reopen would read from the cache records the
+/// device does not have, and §8.1 step 5's sync on a new descriptor would
+/// return 0.
+///
+/// This is a request, not a proof. The kernel keeps a page that is dirty,
+/// under write-back, locked, mapped by any process or pinned by a concurrent
+/// reader, and `Ok` does not say that anything was released (§12).
+///
+/// `ENOSYS` and `EOPNOTSUPP` are ignored (the pair [`create`] tolerates from
+/// `fallocate`). Any other errno is returned; the error keeps the OS error's
+/// kind, names `posix_fadvise` in its text and carries the OS error as its
+/// `source()`.
+///
+/// No sync precedes it and none is to be added: §8.1 step 5 issues the only
+/// `fdatasync` of each segment.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "inject_no_cache_drop")
+))]
+pub(crate) fn drop_cached_pages(file: &File) -> io::Result<()> {
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed) {
+        Ok(()) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => {
+            let os = io::Error::from(e);
+            Err(io::Error::new(os.kind(), CacheDropError(os)))
+        }
+    }
+}
+
+/// No-op twin of the function above: every target other than Linux and Android
+/// (rustix has no `fadvise` on Apple targets, and macOS has no call that evicts
+/// a file's cached pages, §8.3), and every target under the test-only
+/// `inject_no_cache_drop` feature (the negative control of the F1 tests).
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "inject_no_cache_drop")
+)))]
+pub(crate) fn drop_cached_pages(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// The payload of the `io::Error` that [`drop_cached_pages`] returns: it names
+/// the call, so that an operator whose sandbox refuses `fadvise64` can tell what
+/// failed, and it keeps the OS error as `source()`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "inject_no_cache_drop")
+))]
+struct CacheDropError(io::Error);
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "inject_no_cache_drop")
+))]
+impl std::fmt::Display for CacheDropError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "posix_fadvise(POSIX_FADV_DONTNEED) on a segment file failed: {}",
+            self.0
+        )
+    }
+}
+
+// `Debug` prints the same text plus the OS error's own `Debug` (which has the
+// errno), because callers commonly print a `WalError` with `{:?}`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "inject_no_cache_drop")
+))]
+impl std::fmt::Debug for CacheDropError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "posix_fadvise(POSIX_FADV_DONTNEED) on a segment file failed: {:?}",
+            self.0
+        )
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(feature = "inject_no_cache_drop")
+))]
+impl std::error::Error for CacheDropError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// Create, pre-allocate, header-write, and sync a fresh segment at `base_lsn`.
 ///
 /// `O_CREAT|O_EXCL` (never clobber an existing segment), `fallocate` to
