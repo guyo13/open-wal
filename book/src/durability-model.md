@@ -123,9 +123,51 @@ swallow.
 `Wal::open` syncs too — it makes a recovered log durable before it reports
 `durable_lsn` (see [Recovery](recovery.md#what-open-does)) — and that sync can
 fail the same way. There is no handle to poison then: `open` just returns
-`FsyncFailed` (or `Io`), and the same caution applies. A later `open` that
-succeeds does not prove the earlier data reached the disk; treat the storage as
-suspect rather than retrying until it works.
+`FsyncFailed` (or `Io`), and the same caution applies.
+
+### Reopening after a failed sync
+
+After a failed write-back, Linux marks the failed pages *clean* and keeps
+their new contents in memory, and it reports the error once. A reopen in the
+same boot could therefore read a failed batch back from the page cache, find
+every checksum valid, and report the batch as durable while the disk has none
+of it.
+
+So every `open` of an existing log first asks the kernel to release the cached
+pages of every segment file
+(`posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`), and then reads. Recovery
+reads from the disk every page the kernel agreed to release. This is a
+request, not a proof:
+
+- The kernel keeps a page that is dirty, being written, locked, or **mapped by
+  any process**. `open` does not check what was kept. **Never `mmap` a segment
+  file of a live log.** With a segment mapped by another process (a backup or
+  tailing tool, say), a reopen after a failed sync has been measured to report
+  the failed batch as durable, exactly as if this step did not exist.
+- It is done on Linux and Android only. On macOS nothing is done.
+- File-system metadata (a file's name, its size) is not covered.
+- A failed batch can have reached the disk in part. The reopen then reports a
+  truncated tail, or fails with `TornMidLog` if a middle block is missing,
+  although no acknowledged record is lost. Before this step the same-boot
+  reopen read the cache and succeeded; a reboot would have shown the same
+  `TornMidLog`.
+- A read error on a sealed segment now fails `open` right away; before, the
+  page could be served from the cache until it was evicted.
+- `open` can fail once with `FsyncFailed` for an old write-back error that
+  nobody had been told about. The next `open` does not.
+
+What to do after `FsyncFailed` or `Io` from `commit` or `open`:
+
+1. Treat the storage as suspect. Look at the error's errno and the kernel log
+   before reopening. Never call `open` in a loop until it succeeds.
+2. After a reopen, compare `RecoveryReport::durable_lsn` with the last LSN
+   for which `commit` returned `Ok`. If it is lower, acknowledged data is
+   gone: stop, and restore or re-seed. Higher is legal: those are records of
+   the failed batch that did reach the disk.
+3. If you have a replica, promote it and re-seed this node instead of
+   continuing on it.
+4. Only an unmount and mount, a reboot, or a system-wide cache drop removes
+   the dependence on what the kernel agreed to release.
 
 ## What this buys you
 

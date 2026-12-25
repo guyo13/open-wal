@@ -25,6 +25,8 @@
 #   h3       [fs]         physical fsync-failure → poison (default fs=ext4).
 #   dirfsync-negative [fs] §14.4d: correct build passes, inject build FAILS.
 #   teardown              unmount + remove the dm device + loop.
+#   f1       [fs]         audit F1, test P2: same-boot reopen after a failed sync
+#                         (case a of tests/f1_reopen_after_failed_sync.rs).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -611,10 +613,116 @@ cmd_dirfsync_negative() {
   return "$verdict_exit"
 }
 
+# ---------------------------------------------------------------------------
+# f1 — §8.1 step 1a / §12, audit F1, test P2: the same-boot reopen after a
+# failed sync, with the fault supplied by dm-flakey (a real block-layer EIO)
+# instead of the full tmpfs of scripts/m8/f1-reopen.sh (P1).
+#
+# It runs case a of tests/f1_reopen_after_failed_sync.rs only. The TEST switches
+# the fault: it runs F1_FAULT_ON (`flakey_fault error_writes`) immediately before
+# the failing `commit` and F1_FAULT_OFF (`flakey_up`) as soon as that call has
+# returned, so the window is one `commit` long. Both builds run, each on a new
+# file system: the default build must print PASS, the build with
+# `--features inject_no_cache_drop` must print VIOLATION(F1).
+#
+# NOT VERIFIED WHEN WRITTEN: the sandbox this was written in has no
+# device-mapper. Known risk: `error_writes` fails EVERY write on the device, the
+# journal's included; a journal commit that lands in the window aborts the
+# journal and the reopen cannot work. That, a feature build that does not print
+# VIOLATION(F1), and a verdict without a source-confirmed block-layer error are
+# all INCONCLUSIVE (exit 2): loud, never a pass. If `error_writes` proves
+# unusable, the designated replacement is a table that maps only the segment's
+# extents (from `filefrag -v`) to the `error` target and the rest to `linear`.
+#
+#   exit 0  PASS          default PASS and inject VIOLATION(F1), each with a
+#                         block-layer error seen in the kernel log
+#   exit 1  FAIL          the default build printed VIOLATION(F1) or FAIL
+#   exit 2  INCONCLUSIVE  anything else
+F1_LINE=""; F1_CLASS=""; F1_BLOCK_EIO=""
+_f1_attempt() {  # _f1_attempt <variant> <fs>
+  local variant="$1" fs="$2" bin_dir="${WAL_F1_BIN_DIR:-$REPO_ROOT/target/f1/bin}"
+  local out="$WORK/f1.out" self="$REPO_ROOT/scripts/m8/dm-flakey.sh"
+  cmd_teardown
+  setup "$fs"
+  sync
+  local pre
+  pre="$(as_root dmesg 2>/dev/null | wc -l)" || pre=0
+  set +e
+  as_root env WAL_M8_DM_WORK="$WORK" PATH="$PATH" \
+      F1_CASE=a F1_DIR="$MNT/f1wal" F1_FS="$fs" \
+      F1_FAULT_ON="'$self' _f1-fault-on" F1_FAULT_OFF="'$self' _f1-fault-off" \
+      "$bin_dir/f1-$variant" --ignored --exact f1_case --nocapture --test-threads=1 \
+      >"$out" 2>&1
+  set -e
+  sed 's/^/    | /' "$out" >&2
+  F1_BLOCK_EIO="$(_block_eio_since "$pre")"
+  # Best effort: the test already ran `flakey_up`; make sure of it before teardown.
+  flakey_up 2>/dev/null || true
+  cmd_teardown
+  F1_LINE="$(grep '^F1-VERDICT ' "$out" | tail -n 1 || true)"
+  F1_CLASS="$(printf '%s\n' "$F1_LINE" | awk '{print $4}')"
+  [ -n "$F1_CLASS" ] || F1_CLASS="NO-VERDICT"
+}
+
+cmd_f1() {
+  local fs="${1:-ext4}"
+  cmd_check
+  "$REPO_ROOT/scripts/m8/f1-reopen.sh" build
+  local variant n verdict="PASS" verdict_exit=0
+  local line_default="" line_inject="" eio_default=0 eio_inject=0 attempts=0
+  for variant in default inject; do
+    local want="PASS"
+    [ "$variant" = inject ] && want="VIOLATION(F1)"
+    for n in 1 2 3; do
+      attempts=$((attempts + 1))
+      log "F1 (P2) case a on $fs, $variant build, attempt $n of 3 (want $want)"
+      _f1_attempt "$variant" "$fs"
+      log "  $variant: ${F1_LINE:-no F1-VERDICT line}  block_layer_eio=$F1_BLOCK_EIO"
+      if [ "$F1_CLASS" = "$want" ] && [ "$F1_BLOCK_EIO" = 1 ]; then break; fi
+      # A loss on the default build is a result, not noise: do not retry it away.
+      if [ "$variant" = default ] && { [ "$F1_CLASS" = "VIOLATION(F1)" ] || [ "$F1_CLASS" = "FAIL" ]; }; then break; fi
+    done
+    if [ "$variant" = default ]; then
+      line_default="$F1_LINE"; eio_default="$F1_BLOCK_EIO"
+    else
+      line_inject="$F1_LINE"; eio_inject="$F1_BLOCK_EIO"
+    fi
+    if [ "$F1_CLASS" = "$want" ] && [ "$F1_BLOCK_EIO" = 1 ]; then
+      continue
+    fi
+    if [ "$variant" = default ] && { [ "$F1_CLASS" = "VIOLATION(F1)" ] || [ "$F1_CLASS" = "FAIL" ]; }; then
+      verdict="FAIL"; verdict_exit=1
+      break
+    fi
+    [ "$verdict_exit" -eq 1 ] || { verdict="INCONCLUSIVE"; verdict_exit=2; }
+  done
+
+  case "$verdict" in
+    PASS) log "F1 (P2) PASS on $fs: after a block-layer EIO on commit's sync, the default build's same-boot reopen reported only what the device holds; the build without the cache drop lost an acknowledged commit." ;;
+    FAIL) log "F1 (P2) FAIL on $fs: the DEFAULT build printed '$line_default' — a same-boot reopen after a failed sync reported, or lost, what it must not (D1, D3)." ;;
+    *)    log "F1 (P2) INCONCLUSIVE on $fs: NOT a pass. default='${line_default:-none}' (block_eio=$eio_default) inject='${line_inject:-none}' (block_eio=$eio_inject). error_writes fails every write, the journal's included; see the comment above cmd_f1." ;;
+  esac
+
+  emit_evidence f1 \
+    gate=f1-p2 \
+    "target.uname=$(uname -sr)" "target.host=$(hostname)" \
+    "storage.fs=$fs" "storage.block_device=$DM_DEV" \
+    "cut.mechanism=dm-flakey error_writes around one commit" \
+    "run.attempts_used=$attempts" \
+    "detail.default_line=$line_default" "detail.inject_line=$line_inject" \
+    "detail.block_layer_eio_default=$eio_default" "detail.block_layer_eio_inject=$eio_inject" \
+    "verdict=$verdict"
+
+  return "$verdict_exit"
+}
+
 case "${1:-check}" in
   check)             cmd_check ;;
   h3)                shift; cmd_h3 "${1:-ext4}" ;;
   dirfsync-negative) shift; cmd_dirfsync_negative "${1:-ext4}" ;;
   teardown)          cmd_teardown ;;
+  f1)                shift; cmd_f1 "${1:-ext4}" ;;
+  _f1-fault-on)      flakey_fault error_writes ;;
+  _f1-fault-off)     flakey_up ;;
   *)                 die "usage: $0 {check|h3 [fs]|dirfsync-negative [fs]|teardown}" ;;
 esac

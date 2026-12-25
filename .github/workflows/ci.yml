@@ -232,6 +232,63 @@ jobs:
       - name: open-sync presence (active tail zeroed to EOF, then one sync per recovered segment + one dir fsync, then one parent fsync last; cold start unchanged)
         run: scripts/m8/open-sync-presence.sh
 
+  cache-drop-presence:
+    # §8.1 step 1a / §14.4k P3 (audit F1; D1, D3): every recovering `open` asks
+    # the kernel to release the cached pages of every segment file it reads —
+    # `fadvise64(fd, 0, 0, POSIX_FADV_DONTNEED)` on the descriptor it reads the
+    # file through, before the first read or write. Straces an `open` that
+    # recovers and does nothing else over the fixtures of the open-sync job:
+    # one call per reading descriptor with exactly those arguments (the highest
+    # file twice: the §8.4 check and recovery), none on a sync-only descriptor,
+    # `LOCK` or a directory, no fdatasync before a drop, none on a cold start.
+    # With strace's fault injection: ENOSYS / EOPNOTSUPP are ignored; EIO /
+    # EINVAL fail `open` with `Io` naming `posix_fadvise`, at the §8.4 site and
+    # (`:when=2`) at the `recover_all` site, before anything is written. The
+    # `inject_no_cache_drop` build must fail the checker. Presence only: the
+    # behavioural test is the `f1-reopen` job below.
+    name: §8.1 cache-drop presence (strace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install strace
+        run: sudo apt-get update -y && sudo apt-get install -y strace
+      - name: cache-drop presence (one fadvise64 DONTNEED per reading descriptor before its first read; errors; cold start; negative control)
+        run: scripts/m8/cache-drop-presence.sh
+
+  f1-reopen:
+    # §8.1 step 1a / §12 / §14.4k P1 (audit F1; D1, D3), BEHAVIOURAL: after a
+    # failed sync, a same-boot reopen must not report as durable what only the
+    # page cache holds. The file system under test is on a loop device whose
+    # backing file sits on a full tmpfs (writes to never-written blocks fail;
+    # no device-mapper). Three cases on ext4 (failed commit sync on the active
+    # segment; failed sync inside a roll; a sealed segment restored under the
+    # fault), each on the default build (must print PASS) and on the
+    # `inject_no_cache_drop` build (must print VIOLATION(F1); the roll case may
+    # print MASKED on a kernel that stores a rewrite of a failed page). If the
+    # build without the cache drop prints PASS, the runner does not produce the
+    # F1 state and the job is red (exit 4). XFS and Btrfs run the first case and
+    # are informational. Red on FAIL (1), INCONCLUSIVE after three attempts (2)
+    # and HARNESS (4). Uses sudo for mount / losetup / drop_caches.
+    name: F1 reopen after a failed sync (loop on tmpfs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install file-system tools
+        run: sudo apt-get update -y && sudo apt-get install -y e2fsprogs xfsprogs btrfs-progs util-linux
+      - name: Kernel and memory (the verdicts below were first measured on 6.18)
+        run: |
+          uname -r
+          free -m
+      - name: F1 reopen (default build PASS, build without the cache drop VIOLATION)
+        run: scripts/m8/f1-reopen.sh run
+
   book:
     # User-facing documentation (book/). `mdbook build` catches broken SUMMARY
     # entries and malformed chapters; the *code* in the book is verified
@@ -291,8 +348,12 @@ jobs:
     # N4, N5. N2 is its own build (a receiver that ACKs before commit) and its
     # own step. No root, no tc, no iptables, no FUSE. INCONCLUSIVE is never
     # PASS: a cell whose phase was not observed fails the job.
-    # NOT covered here (RM7b): power loss (LazyFS), the EIO split-batch
-    # failure, replica poison, a driven re-seed.
+    # Since RM7b (kickoff J) the same `cargo test` also runs, with no FUSE:
+    # C2 (a failed fdatasync in a split-batch commit, preload shim), D (a
+    # poisoned replica), E1–E4b (a driven re-seed), N9 and N10. The shim is
+    # compiled with `cc` by the tests.
+    # NOT covered here: power loss. The LazyFS cells (A, B, C1, D with a power
+    # cut, N6–N8, N11) run in lazyfs.yml.
     name: replica — multi-process harness (§15.8, RM7a)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -307,7 +368,7 @@ jobs:
         run: cargo clippy -p open-wal-replica-harness --all-targets -- -D warnings
       - name: clippy (N2 build)
         run: cargo clippy -p open-wal-replica-harness --all-targets --features inject_ack_before_commit -- -D warnings
-      - name: test (runs A–E, N1, N3, N4, N5)
+      - name: test (RM7a runs A–E, N1, N3, N4, N5; RM7b C2, D, E1–E4b, N9, N10)
         run: cargo test -p open-wal-replica-harness -- --nocapture
       - name: N2 — ACK before commit must FAIL rule 3
         run: cargo test -p open-wal-replica-harness --features inject_ack_before_commit --test n2 -- --nocapture
@@ -316,7 +377,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: replica-harness-evidence
-          path: target/tmp/rm7a
+          path: |
+            target/tmp/rm7a
+            target/tmp/rm7b
           if-no-files-found: warn
           retention-days: 14
 

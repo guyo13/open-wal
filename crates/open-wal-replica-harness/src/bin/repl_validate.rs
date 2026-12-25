@@ -3,7 +3,8 @@
 //! ```text
 //! repl_validate --primary-dir P --ledger L --seed S \
 //!     --replica name:dir:proxyfile [--replica …] [--archive name] \
-//!     [--segment-size N] [--max-record-size N] [--quiesced] [--max-lag-none]
+//!     [--segment-size N] [--max-record-size N] [--quiesced] [--max-lag-none] \
+//!     [--reseed-driven name] [--reseeded name:s] [--hold name:s]
 //! ```
 //! Exit codes: `0` PASS, `1` FAIL, `4` HARNESS-ERROR (and `2` for bad
 //! arguments is avoided: bad arguments are HARNESS-ERROR too).
@@ -27,7 +28,25 @@ fn run() -> Result<i32, String> {
         "max-record-size",
         "quiesced",
         "max-lag-none",
+        "reseed-driven",
+        "reseeded",
+        "hold",
     ])?;
+    // `name:lsn` options (RM7b, rule 6).
+    let named = |opt: &str, name: &str| -> Result<Option<u64>, String> {
+        for v in a.all(opt) {
+            let (n, lsn) = v
+                .split_once(':')
+                .ok_or_else(|| format!("--{opt} '{v}' is not name:lsn"))?;
+            if n == name {
+                return lsn
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| format!("--{opt} '{v}': bad LSN"));
+            }
+        }
+        Ok(None)
+    };
     let archives = a.all("archive");
     let mut replicas = Vec::new();
     for r in a.all("replica") {
@@ -41,6 +60,9 @@ fn run() -> Result<i32, String> {
             proxy_file: PathBuf::from(proxy),
             archive: archives.iter().any(|a| a == name),
             base: 1,
+            reseed_driven: a.all("reseed-driven").iter().any(|n| n == name),
+            reseeded_at: named("reseeded", name)?,
+            hold_at_end: named("hold", name)?,
         });
     }
     for n in archives {

@@ -171,6 +171,25 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Audit F1, test P2 (§14.4k): the same-boot reopen after a failed sync, with
+      # the fault from dm-flakey (`error_writes` around ONE commit, switched by the
+      # test itself). Default build must print PASS, the `inject_no_cache_drop`
+      # build VIOLATION(F1), each with a block-layer error in the kernel log.
+      # INFORMATIONAL: INCONCLUSIVE (2) is loud and not red — `error_writes` fails
+      # journal writes too, and this step had never run anywhere when it was added.
+      # The per-PR behavioural gate is the `f1-reopen` job of ci.yml (P1).
+      - name: F1 reopen after a failed sync — ext4 on dm-flakey (P2; informational)
+        if: steps.dmcheck.outputs.available == 'true'
+        env:
+          WAL_M8_EVIDENCE_DIR: ${{ github.workspace }}/m8-evidence/f1
+        run: |
+          set +e; scripts/m8/dm-flakey.sh f1 ext4; rc=$?; set -e
+          case "$rc" in
+            0) echo "::notice title=F1 P2 PASS::default build PASS, build without the cache drop VIOLATION(F1), block-layer EIO confirmed.";;
+            2) echo "::warning title=F1 P2 INCONCLUSIVE::dm-flakey could not show the F1 state cleanly (see the step log and the evidence artifact); NOT a pass.";;
+            *) echo "::error title=F1 P2 FAIL::exit ${rc} — the default build reported or lost what it must not after a failed sync (D1, D3)."; exit 1;;
+          esac
+
       - name: Upload evidence ledger
         if: always()
         uses: actions/upload-artifact@v4
