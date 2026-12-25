@@ -25,6 +25,10 @@
 #                            (review round 1: a retry that waits the full timeout again)
 #   timed_swallows_timeouts  receiver_peer (review round 1: "timeouts never fire")
 #   reader_swallows_timeouts wire_decode   (the same, inside FrameReader)
+#   timed_restarts_when_used_up  timed::tests::a_signal_after_the_timeout_is_used_up_is_timed_out
+#                            (review round 2: "a used-up timeout starts over")
+#   is_timeout_wouldblock_only   receiver::tests::timed_out_with_records_pending_commits_acks_and_keeps_the_session
+#                            (review round 2)
 #   release_on_capture       model
 #   catchup_one_late         model           (extra row)
 import sys
@@ -117,6 +121,31 @@ ROWS = {
 """,
         """                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
                 other => break other,
+""")]),
+    "timed_restarts_when_used_up": (T, [(
+        """        let started = Instant::now();
+""",
+        """        let mut started = Instant::now();
+"""), (
+        """                    let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    };
+                    if left.is_zero() {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    }
+""",
+        """                    let left = match timeout.checked_sub(started.elapsed()) {
+                        Some(left) if !left.is_zero() => left,
+                        _ => {
+                            started = Instant::now();
+                            timeout
+                        }
+                    };
+""")]),
+    "is_timeout_wouldblock_only": (R, [(
+        """        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+""",
+        """        io::ErrorKind::WouldBlock
 """)]),
     "reader_swallows_timeouts": (W, [(
         """        let n = self.inner.read(&mut self.buf[self.end..])?;

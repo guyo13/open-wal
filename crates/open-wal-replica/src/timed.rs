@@ -254,6 +254,40 @@ mod tests {
         );
     }
 
+    /// The `TimedOut` branch itself: a signal that arrives when nothing is
+    /// left of the timeout ends the read. (In the periodic test above, the
+    /// fake's own timeout ends the read first.)
+    #[test]
+    fn a_signal_after_the_timeout_is_used_up_is_timed_out() {
+        // The first attempt is interrupted only after the whole timeout.
+        let fake = Fake::new(vec![Step::Signal(80 * MS), Step::Data(b"late")], None);
+        let mut t = Timed::new(fake, Some(30 * MS)).unwrap();
+        let err = t.read(&mut [0u8; 8]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
+        assert_eq!(t.get_ref().reads, 1, "nothing is left: no retry");
+        assert_eq!(t.get_ref().applied, vec![Some(30 * MS)]);
+
+        // A first signal with time left (one shortened retry), a second one
+        // past the timeout: timed out, and the caller's timeout is restored.
+        let fake = Fake::new(
+            vec![
+                Step::Signal(20 * MS),
+                Step::Signal(120 * MS),
+                Step::Data(b"late"),
+            ],
+            None,
+        );
+        let mut t = Timed::new(fake, Some(100 * MS)).unwrap();
+        let err = t.read(&mut [0u8; 8]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
+        let a = &t.get_ref().applied;
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert!(a[1].unwrap() <= 80 * MS, "{a:?}");
+        assert_eq!(a[2], Some(100 * MS), "the caller's timeout is restored");
+        // The next read is a new read with the full timeout: it gets the data.
+        assert_eq!(t.read(&mut [0u8; 8]).unwrap(), 4);
+    }
+
     #[test]
     fn a_timeout_of_the_source_is_returned_as_it_is() {
         let fake = Fake::new(vec![Step::WouldBlock, Step::Data(b"x")], None);

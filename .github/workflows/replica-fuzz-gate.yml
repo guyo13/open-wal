@@ -4,8 +4,8 @@ name: Replica fuzz gate (self-hosted, replica §15.6)
 # from the per-PR smoke (ci.yml) and from the nightly contingent run
 # (replica-fuzz.yml). Modelled on fuzz-gate.yml (the WAL's): it runs on the
 # self-hosted `fuzz-rig` box, pins each target to its own core, and PASSES only
-# on MEASURED CPU-hours (real User+System time) >= N per target AND zero crash
-# artifacts. A hosted runner cannot satisfy it (shared vCPUs). It emits an
+# on MEASURED CPU-hours (real User+System time) >= N per target, a non-zero
+# execution count per target, AND zero crash artifacts. A hosted runner cannot satisfy it (shared vCPUs). It emits an
 # evidence JSON with scripts/m8/evidence.sh, so the gate is met by an artifact.
 #
 # The gate clock is PER TARGET and starts at the last commit that changed the
@@ -179,11 +179,14 @@ jobs:
             case "${execs:-}" in ''|*[!0-9]*) execs=0 ;; esac
             ok_cpu=$([ "$cpu" -ge $(( NEED * 95 / 100 )) ] && echo true || echo false)  # 5% steal slack
             ok_crash=$([ "$crashes" -eq 0 ] && echo true || echo false)
-            [ "$ok_cpu" = true ] && [ "$ok_crash" = true ] || PASS=0
+            # A run that printed no stats line did not fuzz (a build failure, a
+            # target that died at start): CPU seconds alone are not a pass.
+            ok_exec=$([ "$execs" -gt 0 ] && echo true || echo false)
+            [ "$ok_cpu" = true ] && [ "$ok_crash" = true ] && [ "$ok_exec" = true ] || PASS=0
             var="BASELINE_${t}"
             base="${!var}"
-            echo "$t: baseline=$base cpu_seconds=$cpu (need~$NEED ok=$ok_cpu) executions=$execs crashes=$crashes (ok=$ok_crash)"
-            ROWS+=("{\"target\":\"$t\",\"baseline\":\"$base\",\"cpu_seconds\":$cpu,\"executions\":$execs,\"crashes\":$crashes,\"cpu_ok\":$ok_cpu,\"crash_ok\":$ok_crash}")
+            echo "$t: baseline=$base cpu_seconds=$cpu (need~$NEED ok=$ok_cpu) executions=$execs (ok=$ok_exec) crashes=$crashes (ok=$ok_crash)"
+            ROWS+=("{\"target\":\"$t\",\"baseline\":\"$base\",\"cpu_seconds\":$cpu,\"executions\":$execs,\"crashes\":$crashes,\"cpu_ok\":$ok_cpu,\"exec_ok\":$ok_exec,\"crash_ok\":$ok_crash}")
           done
           TARGETS_JSON=$(IFS=,; echo "[${ROWS[*]}]")
           VERDICT=$([ "$PASS" -eq 1 ] && echo PASS || echo FAIL)
@@ -218,5 +221,5 @@ jobs:
       - name: Fail the run if the gate did not pass
         if: steps.eval.outputs.verdict != 'PASS'
         run: |
-          echo "::error::Replica fuzz gate did NOT pass (see evidence/replica_fuzz_gate.json). Either a target fell short of measured CPU-hours, or a crash artifact was produced: file the reproducer, fix, and that target's clock restarts at the fix."
+          echo "::error::Replica fuzz gate did NOT pass (see evidence/replica_fuzz_gate.json). Either a target fell short of measured CPU-hours, or reported no executions, or a crash artifact was produced: file the reproducer, fix, and that target's clock restarts at the fix."
           exit 1

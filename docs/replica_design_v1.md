@@ -1432,7 +1432,7 @@ commit that changed the code it is about: `src/wire.rs` for R-F1; `src/wire.rs`,
 restarts that target's clock, and a change to a script format or to those files calls for a
 corpus regrow and `cargo fuzz cmin`. The dispatchable workflow `replica-fuzz-gate.yml` runs the
 gate and records the evidence (baselines read from git history, CPU seconds, executions, crash
-count). The per-PR smoke (`ci.yml`, a fixed run count per target) and the nightly time-boxed
+count); a target that reports no executions fails the gate whatever its CPU seconds. The per-PR smoke (`ci.yml`, a fixed run count per target) and the nightly time-boxed
 `replica-fuzz.yml` are not the gate: a green run of either is contingent. Not covered by any of
 the three targets: a failing `commit` on the replica (RM7b), and everything §15.5 and §15.8 are
 for.

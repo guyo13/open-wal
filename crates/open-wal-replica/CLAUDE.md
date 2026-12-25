@@ -1430,6 +1430,15 @@ underspecified, flag it and propose a fix — do not silently diverge.
     (FAIL, FAIL). (2) The `EINTR` retry is bounded (`Timed`, above). (3) "Timeouts never fire"
     is caught by both targets (the two rows above). R-F2's gate clock also counts
     `receiver.rs`. `main` merged in (#77 fixes the T1 test that was red on the first head).
+  - **Review round 2 (2026-12-25, at `7b7c645`: the code accepted; three test / gate items,
+    done).** (1) `timed::tests::a_signal_after_the_timeout_is_used_up_is_timed_out` pins the
+    `TimedOut` branch (mutation "a used-up timeout starts over": `unwrap_err() on an Ok value`).
+    (2) `receiver::tests::timed_out_with_records_pending_commits_acks_and_keeps_the_session`: a
+    scripted `TimeoutRead` source behind `Receiver::session_on` (the session's read side is now
+    a parameter; production passes the socket) — mutation "`is_timeout` is `WouldBlock` only":
+    `the session ended with Err(Io(Kind(TimedOut)))`. (3) The gate fails a target that reports
+    no executions (run locally: no stats line with enough CPU seconds ⇒ FAIL). `main` merged in
+    (RM7b's entry kept above).
   - **Measured (4-vCPU sandbox, ASan, tmpfs):** `wire_decode` 471 exec/s, `receiver_peer` 105
     exec/s, `model` 14 exec/s. Corpora after `cmin`: 134 / 364 / 506 entries; seeds 48 / 42 / 17.
   - **CI:** per-PR blocking job `replica — fuzz smoke (R-F1/R-F2/R-F3)` in `ci.yml`
