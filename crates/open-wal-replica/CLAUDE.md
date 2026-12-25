@@ -276,7 +276,7 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM5** | checkpoint bound (§11): `RetentionPolicy` / `CheckpointBound` / `Shipper::checkpoint_bound` / `replica_seen`; promotion and former-primary rejection proven by scenario tests (§12); the operator runbook (`book/src/replication.md`) | §15.3 archive / promotion / former-primary, kickoff G G1–G6 + all mutation rows |
 | **RM6** | model/oracle harness: `tests/model/mod.rs` (proptest-free executor, reused by RM8's fuzz target) + `tests/model_oracle.rs` | §15.4, kickoff H directed scripts + corpus test + all mutation rows |
 | **RM7a** | the §15.8 multi-process harness (`crates/open-wal-replica-harness`: `repl_primary` / `repl_replica` / `repl_validate`, fault proxy, driver, validator) and the process-level faults: bounce matrix, SIGKILL matrices, wire corruption, partition, mid-frame cut, archive under a lag policy | §15.5 (process part), §15.8, kickoff I runs A–E + negative controls N1–N5 |
-| **RM7b** | the same harness on LazyFS (replica-never-ahead power-loss headline + negative control), under the EIO shim (split-batch commit failure, replica poison), and a driven re-seed | §15.5 (rest) |
+| **RM7b** | the same harness on LazyFS (replica-never-ahead power-loss headline + negative control), under a preload shim (a commit in flight, split-batch commit failure, replica poison), and a driven re-seed | §15.5 (rest), kickoff J cells A–E + negative controls N6–N11 |
 | **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
 
 ### The RM2 gate (do not skip)
@@ -316,8 +316,12 @@ durability half of R1 is proven by the RM7 LazyFS headline (§15.7.6) — never 
   that ACKs right after `append`): off by default, compiled out otherwise, **never enable it in
   a real build**. CI: `replica — multi-process harness (§15.8, RM7a)` (per-PR, blocking) and the
   scheduled `replica-harness.yml`.
-- Fault injection on a filesystem (RM7b) needs the same LazyFS/FUSE Linux environment as the
-  WAL's §14.4. If unavailable, say so and leave the gate open — never fake or skip it.
+- **RM7b extra:** the harness's LazyFS cells run through `scripts/replica/harness-lazyfs.sh`
+  (`all` | `run` | `random`; needs FUSE, the same LazyFS as the WAL's §14.4; it fails unless
+  every cell's test name appears as `ok`, and prints "NOT EXERCISED" and fails without the
+  mount). The preload shim is compiled with `cc` by the tests. CI: the `power-loss gate
+  (LazyFS)` job of `lazyfs.yml` (blocking) and the `power-cuts` job of `replica-harness.yml`
+  (nightly). If FUSE is unavailable, say so and leave the gate open — never fake or skip it.
 
 ---
 
@@ -1254,8 +1258,99 @@ underspecified, flag it and propose a fix — do not silently diverge.
     ×3 (33 passed, 1 ignored); N2 30 of 30; replica 168; root 202; clippy (all three crates,
     N2 build, `--cfg loom`); fmt; MSRV 1.85 (harness, replica); loom 12/12; root `src tests
     benches fuzz` diff empty.
-- **Current milestone:** RM7a — implemented, PR open, review round 1 addressed, **awaiting
-  designer re-review + owner merge**. RM7b is NOT started.
+- **RM7b — LANDED on a PR branch (2026-12-25; kickoff `docs/kickoff_j_replica_rm7b.md`,
+  contract spec §15.5 and §15.8.1 "RM7b"). Awaiting designer review + owner merge; RM8 not
+  started.** Root `src/` and this crate's `src/` are untouched. The only edit to an existing
+  test is the neutral-field one the kickoff allows (`tests/validator.rs`: three new
+  `ReplicaInput` fields). **No defect found in the WAL or in this crate.**
+  - **Harness additions** (`crates/open-wal-replica-harness`):
+    - `shim/rm7b_preload.c` (+ `src/shim.rs`): wraps libc `fdatasync` for `.wal` files;
+      `hold` / `eio` / `delay:<ms>` at `path:<file>:<k>` or `all`; a marker file.
+    - `src/layout.rs`: which batch splits, by writing through a real `Wal`.
+    - `src/lazyfs.rs`: `clear-cache` + barrier, the mount check, the precondition (N11).
+    - `repl_primary`: `--announce-commits`, `--start-idle`, `commit_err durable=`,
+      `start … tail=`, an append-only control file (`quiesce`, `resume`, `reseed <id>`,
+      `end_reseed <id>`), `--inject-on-commit-after-failed-commit` (N8),
+      `--inject-no-reseed-hold` (N9). `repl_replica`: `--installed <s>`,
+      `--status-interval-ms`.
+    - driver: per-replica directory and environment, per-start environment, `power_cut`,
+      `powercut_marker`, `link_marker`, `control` / `reseed`, `spawn_replica_unwatched`;
+      `Stop::RecoveryFailed` (a node that does not start after a power cut is FAIL, and the
+      validator still runs); a `clear-cache` before any validation when the node on the
+      mount died without one.
+    - validator: rule 1 (`START.durable` never decreases), rule 3 (`powercut recovered=`
+      markers; the set-aside log before `reseed_installed`), rule 6 (a driven re-seed; a
+      hold in force), rule 7 (the poison window). `ReplicaInput` gained `reseed_driven`,
+      `reseeded_at`, `hold_at_end` (the kickoff names only `reseeded_at`; see "flagged").
+  - **Cells, all PASS here (seed 5, 4 KiB segments, 256-byte records, 8-record batches; the
+    numbers equal the designer's prototype):**
+    | Cell | Observed |
+    |---|---|
+    | A1 | held at `…001.wal:4`, batch 17..=24 in flight, replicas `Streaming`; after the cut `START.durable = 16`; highest wire value 16 |
+    | A2 data / creation | batch 25..=32, new segment base 29; `START.durable = 28` for both; creation leaves `…029.wal.discarded` |
+    | A3 | 30 cuts: 28 lossy, 1 zero-length new segment (7 s). 300 cuts (10 runs): 23–29 lossy per run |
+    | A4 | SIGKILL, idle restart `START.durable = 24`, replica ACK 24, power cut, `START.durable = 24` |
+    | B1 first / second segment | status `last=16`, recovered 9 / status `last >= 29`, recovered 28 |
+    | B2 | 30 + 30 cuts: 26–30 lossy per run after the 1 ms status sampler (20 s + 23 s) |
+    | C1 data / creation | `commit_err durable=28`, `os error 5`, no `BATCH`, highest wire value 24; after the cut `START.durable = 28` |
+    | C2 data / creation | the same without a cut: `START.durable = 32` / `28` |
+    | D | one `ERR(Poisoned)`, exit 21; last ACK 9, `HELLO.d` 16 after the restart; with a power cut: recovered 9, `HELLO.d` 9 |
+    | E1 | left behind (`oldest 105 > acked 25 + 1`), `RESEED_REQUIRED`, exit 20, `s = 176`; a1 acked ≥ 276 and two more checkpoints with `oldest = 152`; `HELLO{176}` served |
+    | E2 | primary SIGKILLed after `reseed`; two checkpoint calls of incarnation 2; `HELLO{176}` served |
+    | E3 | (a) directory missing, (b) only `LOCK`, (c) zero-length `.wal` (a `.wal.discarded` remains): all converge with one `.stale.` directory; 20 seeded SIGKILLs: 5 "old log not set aside yet", 15 "set aside, new log started" |
+    | E4a | `s = 104`; old incarnation's `HELLO{120}` served; every replica acked ≥ 204, two more checkpoints, `oldest = 105`; continuation: after `end_reseed`, `oldest = 294` |
+    | E4b | stopped at 104, `s = 128`, `HELLO{128}` served, then `oldest = 161` |
+  - **Negative controls (each run; message observed):**
+    | # | Result |
+    |---|---|
+    | N6 | FAIL rule 2: `replica r0: durable_r 24 > the primary's durable_lsn 16 (R1)`. The same cell without the `clear-cache`: PASS |
+    | N7 | FAIL rule 3 only: `replica r0: ACK (session 0) = 10 > the durable_lsn 9 it recovered after power cut #1 (R4)` |
+    | N8 | FAIL rule 2: `replica r0: durable_r 32 > the primary's durable_lsn 28 (R1)` |
+    | N9 | FAIL rule 6: `replica r0: RESEED_REQUIRED after the reseed_installed marker (1 time(s))` (anti-vacuity: `oldest 333 > s + 1 = 177`) |
+    | N10 | rules 2, 3, 6, 3, 1, 7, 7 (and 7 for a closed window with no `ERR`); the same inputs without the defect PASS |
+    | N11 | HARNESS-ERROR: `the node directory … is not on the FUSE mount …`; the cell body does not run |
+  - **Mutation rows (`docs/mutation-rows/seed/m_rm7b.py`; each applied, run, reverted; `git
+    status` clean after):**
+    | Mutation | Cell | Result |
+    |---|---|---|
+    | hold released on any Serve | E4a | FAIL rule 6: `a re-seed hold at s = 104 was in force, but the primary's oldest_lsn is 266 (> s + 1)` |
+    | `open_seeded` keeps a stale log | E1 | FAIL rule 6: `RESEED_REQUIRED after the reseed_installed marker`, `new log's base is 1, not s + 1`, `expected exactly one .stale. directory, found []` |
+    | the receiver sends no `ERR(Poisoned)` | D | FAIL rule 7: `0 ERR(Poisoned) from the replica between poison_armed and poison_done, expected exactly 1` |
+    | the receiver answers `RESEED_REQUIRED` with a protocol error and re-joins | E1 | FAIL rules 6 and 7, by the triage (`after an inconclusive step: replica 0 did not exit within 20s`) |
+    | WAL kickoff K reverted (`m_k.py none`) | A4 | FAIL rules 1 and 2: `incarnation 3 recovered durable_lsn 16, below incarnation 2's START.durable 24: what an open reported durable did not stay durable` |
+  - **Flagged to the designer (built as described; none weakens a rule):**
+    1. **`RM7B_CUTS=300` is ten runs of 30 cuts on consecutive seeds, not one run of 300.** A
+       node's log only grows during a run and every restart recovers all of it through FUSE:
+       one 300-cut A3 run took 348 s (30 cuts: 7 s), and a 300-cut B2 catch-up run had done
+       180 cuts after 10 minutes. As ten runs: 506 s for A3 + both B2 cells.
+    2. **B2's lossy count needed a faster status sampler** (`--status-interval-ms 1`, B2
+       only). With the 10 ms sampler a catch-up run counted 6 to 15 lossy cuts of 30 and one
+       run of four was INCONCLUSIVE; with 1 ms, 26 to 30.
+    3. **Two more `ReplicaInput` fields than the kickoff names:** `reseed_driven` (one
+       `RESEED_REQUIRED` is expected before the marker; needed so that the triage of an E1
+       run that stopped before the marker is not a FAIL) and `hold_at_end`.
+    4. **Rule 7 also fails a closed poison window with no `ERR(Poisoned)`**, and the
+       INCONCLUSIVE case is "the primary's close is the first close or error in the window";
+       the driver then does not write `poison_done`.
+    5. **A1, A4, N6, N8 use a 100 ms batch interval** until the shim fires, so that the
+       replicas are observed `Streaming` before the third batch.
+    6. **E3's 20 kills saw two states only** (old log not set aside yet; new log started).
+       The three intermediate states are covered by the constructed cases.
+    7. **A4's second restart is idle too**, then `resume`. With K reverted the cell fails
+       rule 2 through the primary's own records as well (incarnation 3 rewrites 17..).
+    8. In the per-PR job the LazyFS tests show as ignored; the FUSE job is the only place
+       they run.
+  - **Not claimed:** the list in spec §15.5. Every recovering `open` in these runs reported
+    a `Clean` tail (about 1,100 opens across the 300-cut runs).
+  - **Gates run here:** harness suite ×3 (53 passed, 17 ignored: the 16 LazyFS tests and
+    run F; 107–111 s wall, of which RM7b's per-PR tests take about 6.5 s), each new per-PR
+    test file ×10, `harness-lazyfs.sh run` ×5 before and ×5 after the B2 change (16 + 1
+    each time), the N2 build, `cargo test -p open-wal-replica` (168), root `cargo test`
+    (231), clippy for all three crates and the feature build, fmt, MSRV 1.85 for the
+    harness, `shellcheck` on the new script. **Not run:** `actionlint` (not installed here);
+    the changed workflows themselves.
+- **Current milestone:** RM7b — implemented, PR open, **awaiting designer review + owner
+  merge**.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.

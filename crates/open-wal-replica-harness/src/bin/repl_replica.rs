@@ -61,6 +61,7 @@ fn run() -> Result<i32, String> {
         "idle-timeout-ms",
         "die-at",
         "installed",
+        "status-interval-ms",
     ])?;
     let dir = PathBuf::from(a.req("dir")?);
     let status_path = PathBuf::from(a.req("status")?);
@@ -73,6 +74,9 @@ fn run() -> Result<i32, String> {
     cfg.batch_records = a.get("batch-records", 256)?;
     cfg.batch_interval = Duration::from_millis(a.get("batch-interval-ms", 2)?);
     cfg.idle_timeout = Some(Duration::from_millis(a.get("idle-timeout-ms", 1000)?));
+    // How often the status thread samples the watermarks (RM7b's random
+    // power cuts use 1 ms, to see a commit in flight).
+    let status_interval = Duration::from_millis(a.get("status-interval-ms", 10)?);
     let die_at = match a.str("die-at") {
         None => None,
         Some(s) => {
@@ -152,7 +156,7 @@ fn run() -> Result<i32, String> {
                     let _ = append_line(&mut status, &l);
                     last = now;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(status_interval);
             }
         });
     }

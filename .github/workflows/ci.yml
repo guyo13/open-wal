@@ -291,8 +291,12 @@ jobs:
     # N4, N5. N2 is its own build (a receiver that ACKs before commit) and its
     # own step. No root, no tc, no iptables, no FUSE. INCONCLUSIVE is never
     # PASS: a cell whose phase was not observed fails the job.
-    # NOT covered here (RM7b): power loss (LazyFS), the EIO split-batch
-    # failure, replica poison, a driven re-seed.
+    # Since RM7b (kickoff J) the same `cargo test` also runs, with no FUSE:
+    # C2 (a failed fdatasync in a split-batch commit, preload shim), D (a
+    # poisoned replica), E1–E4b (a driven re-seed), N9 and N10. The shim is
+    # compiled with `cc` by the tests.
+    # NOT covered here: power loss. The LazyFS cells (A, B, C1, D with a power
+    # cut, N6–N8, N11) run in lazyfs.yml.
     name: replica — multi-process harness (§15.8, RM7a)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -307,7 +311,7 @@ jobs:
         run: cargo clippy -p open-wal-replica-harness --all-targets -- -D warnings
       - name: clippy (N2 build)
         run: cargo clippy -p open-wal-replica-harness --all-targets --features inject_ack_before_commit -- -D warnings
-      - name: test (runs A–E, N1, N3, N4, N5)
+      - name: test (RM7a runs A–E, N1, N3, N4, N5; RM7b C2, D, E1–E4b, N9, N10)
         run: cargo test -p open-wal-replica-harness -- --nocapture
       - name: N2 — ACK before commit must FAIL rule 3
         run: cargo test -p open-wal-replica-harness --features inject_ack_before_commit --test n2 -- --nocapture
@@ -316,7 +320,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: replica-harness-evidence
-          path: target/tmp/rm7a
+          path: |
+            target/tmp/rm7a
+            target/tmp/rm7b
           if-no-files-found: warn
           retention-days: 14
 

@@ -9,9 +9,9 @@ use std::process::Command;
 /// repository is needed at run time.
 pub const SOURCE: &str = include_str!("../shim/rm7b_preload.c");
 
-/// Compile the shim into `dir` with `cc` (once: an existing `.so` newer
-/// builds are not checked, the file is rewritten on every call from a new
-/// process). `Err` is a HARNESS-ERROR: no `cc`, or it failed.
+/// Compile the shim into `dir` with `cc`, once per test process (the file
+/// name carries the process id). `Err` is a HARNESS-ERROR: no `cc`, or it
+/// failed.
 pub fn build(dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("shim: create {}: {e}", dir.display()))?;
     let pid = std::process::id();

@@ -1,7 +1,8 @@
 # open-wal-replica-harness
 
 Test-only multi-process harness for `open-wal-replica` (replica spec
-`docs/replica_design_v1.md` §15.5 and §15.8; kickoff `docs/kickoff_i_replica_rm7a.md`).
+`docs/replica_design_v1.md` §15.5 and §15.8; kickoffs `docs/kickoff_i_replica_rm7a.md` and
+`docs/kickoff_j_replica_rm7b.md`).
 Not published, not a default workspace member: every command needs
 `-p open-wal-replica-harness`.
 
@@ -12,6 +13,9 @@ Not published, not a default workspace member: every command needs
 | fault proxy | `src/proxy.rs` | one per link, frame by frame; its file is the **ACK ledger** |
 | driver | `src/driver.rs` | starts, observes phases, injects faults, quiesces, stops, validates |
 | validator | `src/validate.rs`, `repl_validate` | rules 1–7 on stopped directories |
+| preload shim (RM7b) | `shim/rm7b_preload.c`, `src/shim.rs` | holds, fails or delays one chosen `fdatasync` on a `.wal` file |
+| layout (RM7b) | `src/layout.rs` | which batch splits, found by writing through a real `Wal` |
+| LazyFS (RM7b) | `src/lazyfs.rs` | `clear-cache` as a power cut, its barrier, the mount precondition |
 
 Verdicts and exit codes, as in M8: `PASS 0`, `FAIL 1`, `INCONCLUSIVE 2`, `HARNESS-ERROR 4`.
 A phase that was not observed, a deadline, a node that did not start, a missing file: never
@@ -36,6 +40,10 @@ cargo test -p open-wal-replica-harness --features inject_ack_before_commit --tes
 | `n2` (feature) / `n2_control` | N2 (ACK before commit) / the same scenario on the normal build |
 | `validator` | N4: hand-made directories through the library and `repl_validate` |
 | `schedule` | F: randomized schedules (`#[ignore]`) |
+| `commit_failure` | RM7b C2 (a failed `fdatasync` in a split-batch commit, no power cut), D (a poisoned replica) |
+| `reseed` | RM7b E1–E4b (a driven re-seed), N9 |
+| `validator_rm7b` | RM7b N10: hand-made files for the rules RM7b changed |
+| `lazyfs` | RM7b on LazyFS, all `#[ignore]`: N11, A1–A4, B1, B2, C1, D with a power cut, N6, N8; N7 with the feature |
 
 ## Run one cell
 
@@ -94,8 +102,75 @@ echo quiesce > /tmp/h/primary.control   # stop appending, keep polling
 blocks there (points: `after_append`, `after_commit_before_ledger`,
 `after_ledger_before_on_commit`, `after_on_commit`, `at_cutover`; replica: `on_durable`).
 
-## For RM7b and the RM8 soak
+## RM7b: power loss, failed syncs, a driven re-seed
 
-`ClusterConfig` takes the primary's directory (`primary_dir`: a LazyFS mount) and a per-child
-environment (`primary_env`, `replica_env`: `LD_PRELOAD`). The validator does not assume an
-unledgered tail survived. The soak is `tests/schedule.rs` run for hours.
+### The LazyFS cells
+
+They need FUSE and a LazyFS mount, and run serially (`clear-cache` is global to the mount):
+
+```sh
+scripts/lazyfs-gate.sh deps                 # once (apt)
+scripts/replica/harness-lazyfs.sh all       # build LazyFS, mount, run every cell, unmount
+# or, against an existing mount (scripts/lazyfs-gate.sh mount):
+scripts/replica/harness-lazyfs.sh run
+RM7B_CUTS=300 RM7B_SEED=7 scripts/replica/harness-lazyfs.sh random   # A3 and B2 only
+```
+
+- `LAZYFS_WORK` / `TMPDIR` must not contain the characters `-o` (LazyFS then ignores its
+  config and the mount dies): use e.g. `LAZYFS_WORK=$(mktemp -d /tmp/lzt.XXXXXX)`.
+- `lazyfs-gate.sh mount` / `unmount` run `pkill -x lazyfs`: not while another LazyFS mount
+  on the machine is in use.
+- The script fails unless every cell's test name appears as `ok`; without the mount it
+  prints "NOT EXERCISED" and fails. A bare `cargo test` shows the cells as ignored.
+- One cell: `eval "$(scripts/lazyfs-gate.sh env)"; export LAZYFS_MNT LAZYFS_FIFO LAZYFS_LOG;
+  cargo test -p open-wal-replica-harness --test lazyfs -- --ignored --test-threads=1 --nocapture a4_`
+- A power cut is: SIGKILL the node, reap it, `lazyfs::clear-cache`, wait for the log
+  barrier. Every file reverts to its last synced content. **Torn writes are not modelled.**
+- At most one node's WAL directory is on the mount (`<mount>/<cell>-<pid>/<node>`); every
+  other file of a run is under `target/tmp/rm7b/<run>/`. A cell's directory on the mount is
+  removed on PASS and left otherwise.
+- **Nothing may open a WAL directory on the mount between a node's death and the
+  `clear-cache` of that cut** (an open makes the page cache durable). The driver runs
+  `clear-cache` before any validation if the node on the mount died without one.
+
+### The shim
+
+`shim/rm7b_preload.c` wraps libc `fdatasync` for `.wal` files only (directory fsyncs are raw
+syscalls and are not seen). The tests compile it with `cc`.
+
+```sh
+RM7B_SHIM='hold@path:00000000000000000001.wal:4' RM7B_MARKER=/tmp/h/marker \
+  LD_PRELOAD=/path/to/rm7b_preload.so target/debug/repl_primary …
+```
+
+| | |
+|---|---|
+| `hold@<target>` | write the marker, block forever without syncing |
+| `eio@<target>` | write the marker, return `EIO` without syncing |
+| `delay:<ms>@<target>` | sleep, then sync |
+| `path:<file>:<k>` | the k-th sync of this process on that segment file (created by this process: 1 = creation, 2 = first data sync; existed at start: 1 = the open-time sync) |
+| `all` (`delay` only) | every `.wal` sync except each file's first in this process |
+
+The marker file says `mode= file= count= global=`. A shim-armed node is always started on a
+fresh directory.
+
+### New node options and control lines
+
+- `repl_primary --announce-commits` (status `committing first= last=` before each commit),
+  `--start-idle` (no append until `resume`); `commit_err` carries `durable=`, `start`
+  carries `tail=`.
+- The control file is **append-only lines consumed in order**: `quiesce`, `resume`,
+  `reseed <id>` (status `reseed id= s=`), `end_reseed <id>`.
+- `repl_replica --installed <s>` (passed to `Receiver::open_seeded`).
+- Negative-control flags (test code in the binary): `--inject-on-commit-after-failed-commit`
+  (N8), `--inject-no-reseed-hold` (N9).
+
+### Validating a re-seeded run by hand
+
+`repl_validate` takes `--reseed-driven <name>` (one `RESEED_REQUIRED` is expected before the
+marker), `--reseeded <name>:<s>` (the `reseed_installed s=` marker is in the proxy file; the
+old log is `<dir>.stale.0`) and `--hold <name>:<s>` (a hold in force at the end).
+
+## For the RM8 soak
+
+The soak is `tests/schedule.rs` run for hours.

@@ -12,6 +12,9 @@
 //! the log barrier. `clear-cache` reverts every file to its last synced
 //! content; torn writes are not modelled.
 
+// The N7 build compiles only the N7 test: the other cells' helpers are unused there.
+#![cfg_attr(feature = "inject_ack_before_commit", allow(dead_code, unused_imports))]
+
 mod common;
 mod rm7b;
 
@@ -25,12 +28,25 @@ use open_wal_replica_harness::shim;
 use open_wal_replica_harness::validate::{Report, Verdict};
 use rm7b::{Aim, OnMount, ReplicaAim, lazy_cfg, lazy_run};
 
-/// Power cuts per random cell: `RM7B_CUTS`, default 30.
-fn cuts() -> u64 {
-    std::env::var("RM7B_CUTS")
+/// Power cuts per run of a random cell. A node's log only grows during a
+/// run and every restart recovers all of it, so a run is kept this short.
+const CUTS_PER_RUN: u64 = 30;
+
+/// The runs of a random cell: `RM7B_CUTS` power cuts in all (default 30), in
+/// runs of [`CUTS_PER_RUN`] on consecutive seeds. Yields `(run index, cuts)`.
+fn cut_runs() -> Vec<(u64, u64)> {
+    let total: u64 = std::env::var("RM7B_CUTS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(30)
+        .unwrap_or(CUTS_PER_RUN);
+    let mut v = Vec::new();
+    let mut left = total;
+    while left > 0 {
+        let n = left.min(CUTS_PER_RUN);
+        v.push((v.len() as u64, n));
+        left -= n;
+    }
+    v
 }
 
 fn expect_pass(o: &Outcome) {
@@ -95,6 +111,7 @@ fn n11_a_node_directory_off_the_mount_is_a_harness_error() {
     );
     println!("N11: {}", o.reason);
     o.cleanup();
+    let _ = std::fs::remove_dir_all(l.mnt.join(format!("{name}-{}", std::process::id())));
 }
 
 // ---- A ----------------------------------------------------------------------
@@ -134,11 +151,10 @@ fn zero_length_segments(dir: &std::path::Path) -> usize {
         .count()
 }
 
-fn a3(name: &str, seed: u64) -> Outcome {
+fn a3(name: &str, seed: u64, n: u64) -> Outcome {
     let mut cfg = lazy_cfg(name, seed, OnMount::Primary);
     cfg.primary.batch_interval_ms = 0;
     cfg.primary.checkpoint_every = 20;
-    let n = cuts();
     lazy_run(cfg, |c| {
         let so = rm7b::shim_so()?;
         let env = shim::env(&so, "delay:5@all", &c.path("shim.marker"));
@@ -187,7 +203,9 @@ fn a3(name: &str, seed: u64) -> Outcome {
 #[ignore = "needs a LazyFS mount: scripts/replica/harness-lazyfs.sh"]
 fn a3_random_power_cuts_of_the_primary_under_load() {
     let _g = serial();
-    expect_pass(&a3("a3", rm7b::base_seed() + 30));
+    for (k, n) in cut_runs() {
+        expect_pass(&a3(&format!("a3-{k}"), rm7b::base_seed() + 30 + k, n));
+    }
 }
 
 /// A4 (WAL kickoff K at the replication level): process crash, an **idle**
@@ -265,16 +283,21 @@ fn b1_power_loss_with_a_replica_commit_in_flight_second_segment() {
     ));
 }
 
-/// One replica power cut: the status `last=` before it, the cut, the marker.
+/// The replica's extra arguments in B2: a 1 ms status sampler, so that the
+/// last status line before a cut shows a commit in flight.
+const B2_REPLICA: [&str; 2] = ["--status-interval-ms", "1"];
+
+/// One replica power cut: the cut, the status `last=` before it, the marker.
 /// Returns whether the cut was lossy (`last` above the recovered value).
 fn cut_replica(c: &mut Cluster) -> Step<bool> {
-    let last = c.replica_marks(0).map_or(0, |(_, last)| last);
     c.power_cut(Target::Replica(0))?;
+    // The replica is dead: its status file is final.
+    let last = c.replica_marks(0).map_or(0, |(_, last)| last);
     let rec = c.powercut_marker(0)?;
     Ok(last > rec)
 }
 
-fn b2(name: &str, seed: u64, catch_up: bool) -> Outcome {
+fn b2(name: &str, seed: u64, n: u64, catch_up: bool) -> Outcome {
     let mut cfg = lazy_cfg(name, seed, OnMount::Replica0);
     cfg.replicas.truncate(1);
     cfg.replicas[0].archive = false;
@@ -289,12 +312,11 @@ fn b2(name: &str, seed: u64, catch_up: bool) -> Outcome {
         cfg.primary.ring_slots = 32;
         cfg.primary.chunk_records = 6;
     }
-    let n = cuts();
     lazy_run(cfg, |c| {
         let so = rm7b::shim_so()?;
         let env = shim::env(&so, "delay:5@all", &c.path("shim.marker"));
         let mut rng = Rng(seed);
-        c.start_replica_with(0, &[], &env)?;
+        c.start_replica_with(0, &B2_REPLICA, &env)?;
         c.start_primary(&[])?;
         c.phase_streaming(0)?;
         let mut lossy = 0u64;
@@ -316,7 +338,7 @@ fn b2(name: &str, seed: u64, catch_up: bool) -> Outcome {
                     s.durable.saturating_sub(s.replicas[0].acked) >= 300
                 })?;
                 let from = c.mark();
-                c.start_replica_with(0, &[], &env)?;
+                c.start_replica_with(0, &B2_REPLICA, &env)?;
                 c.wait_status("CatchingUp after the restart", from, LONG, |s| {
                     s.replicas[0].status == "CatchingUp"
                 })?;
@@ -335,7 +357,7 @@ fn b2(name: &str, seed: u64, catch_up: bool) -> Outcome {
                 random_delay(&mut rng, 30);
                 lossy += u64::from(cut_replica(c)?);
                 observed += 1;
-                c.start_replica_with(0, &[], &env)?;
+                c.start_replica_with(0, &B2_REPLICA, &env)?;
             }
         }
         let phase = if catch_up { "CatchingUp" } else { "Streaming" };
@@ -361,7 +383,14 @@ fn b2(name: &str, seed: u64, catch_up: bool) -> Outcome {
 #[ignore = "needs a LazyFS mount: scripts/replica/harness-lazyfs.sh"]
 fn b2_random_power_cuts_of_a_replica_while_streaming() {
     let _g = serial();
-    expect_pass(&b2("b2-streaming", rm7b::base_seed() + 40, false));
+    for (k, n) in cut_runs() {
+        expect_pass(&b2(
+            &format!("b2-streaming-{k}"),
+            rm7b::base_seed() + 1000 + k,
+            n,
+            false,
+        ));
+    }
 }
 
 #[cfg(not(feature = "inject_ack_before_commit"))]
@@ -369,7 +398,14 @@ fn b2_random_power_cuts_of_a_replica_while_streaming() {
 #[ignore = "needs a LazyFS mount: scripts/replica/harness-lazyfs.sh"]
 fn b2_random_power_cuts_of_a_replica_while_catching_up() {
     let _g = serial();
-    expect_pass(&b2("b2-catchup", rm7b::base_seed() + 41, true));
+    for (k, n) in cut_runs() {
+        expect_pass(&b2(
+            &format!("b2-catchup-{k}"),
+            rm7b::base_seed() + 2000 + k,
+            n,
+            true,
+        ));
+    }
 }
 
 // ---- C1, D ------------------------------------------------------------------
