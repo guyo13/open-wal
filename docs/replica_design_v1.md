@@ -1389,6 +1389,27 @@ mutation is demonstrated to fail**; wire-decoder fuzz N CPU-hours zero crashes
 (contingent, dedicated runner); the §15.8 bounce matrix green with its negative controls;
 soak clean. Nothing self-certified without execution.
 
+**The soak gate (release gate; kickoff S).** "Soak clean" means one run of the §15.8.2 soak
+that meets all of the following, with its evidence file kept:
+- **at least 4 hours** of rounds (`REPL_SOAK_SECONDS ≥ 14400`) **on one seed**, in one run
+  (shorter runs are not added up);
+- **zero FAIL rounds**, **no monitor breach** (descriptors, resident memory, threads, and the
+  directory ceilings of the primary and the ordinary replicas), and a run verdict of PASS: the
+  final validation of the stopped directories passes, the archive check passes, and the
+  INCONCLUSIVE rounds are within the stated share (§15.8.2);
+- on the commit that is released, with the default build (no feature).
+
+**What restarts the clock:** any change to `crates/open-wal-replica/src/`, or to the harness
+driver, node binaries or validator (`crates/open-wal-replica-harness/src/` and
+`tests/soak.rs`). A change to the WAL's `src/` restarts it too (the soak runs the WAL under
+both roles). Documentation, CI and the other test files do not.
+
+A run shorter than 4 hours is a **smoke**: it shows that the driver, the monitors and the
+validator work, and it is never the gate. `scripts/replica/soak.sh` prints a SHORT-RUN banner
+for it and records `gate_length_run: false` in the evidence. A failure of any length is a
+real finding. **Status: the gate has not been run** (it needs a dedicated runner: hours of
+wall time and several GiB of disk for the archive replica's log).
+
 ### 15.7 loom — model-checking the ring barrier (RM2 gate; NORMATIVE)
 
 The capture/release/drain ring (§8, §4.2) is this crate's one genuine shared-memory
@@ -1687,7 +1708,8 @@ the archive bound (rule 4).
 
 **Where it runs.** Per PR: one short pass over the bounce matrix (blocking). Scheduled: longer
 randomized schedules. The RM8 soak is this harness for hours on a dedicated runner with the
-fd / RSS / disk monitors of WAL §14.10; a short run is never the soak gate.
+fd / RSS / disk monitors of WAL §14.10; a short run is never the soak gate. The soak as built
+is §15.8.2; its gate is stated in §15.6.
 
 **Not covered here:** power loss (that is the LazyFS headline, §15.5, and H1), and promotion
 (a scenario test, §15.3; the harness may add it later).
@@ -1900,6 +1922,114 @@ Where this differs from the text above, this subsection is what exists.
   fails. Scheduled (`replica-harness.yml`, a second job with FUSE): A3 and B2 with
   `RM7B_CUTS` (default 300), in runs of 30 cuts on consecutive seeds (a node's log only grows
   during a run and every restart recovers all of it, so one long run costs quadratic time).
+
+#### 15.8.2 The soak, as built (RM8, kickoff S)
+
+`crates/open-wal-replica-harness/tests/soak.rs` (`#[ignore]`d), run by
+`scripts/replica/soak.sh [SECONDS] [SEED]`. It is a driver mode of the §15.8 harness, not a
+second harness: the same node binaries, fault proxy, ledgers and validator.
+
+- **Cluster.** One primary, two ordinary replicas (`r0`, `r1`) and one archive replica (`a2`).
+  The primary checkpoints every 20 commits with `checkpoint_bound` under
+  `max_lag: Some(12 000)` with the archive in `pinned`. The archive never checkpoints. The
+  ordinary replicas checkpoint their own logs to `durable_lsn − 2000` after every session
+  (`repl_replica --checkpoint-keep`): a replica can checkpoint only between sessions, because
+  the receiver owns the WAL inside `serve_connection`.
+- **Rounds.** A seeded schedule (`REPL_SOAK_SEED`) repeats rounds until `REPL_SOAK_SECONDS`
+  of wall time are used. A round is one fault, observed progress on every replica, and a
+  boundary. The kinds and their weights (of 86; `soak::WEIGHTS`, printed at the start of a run
+  and written to the evidence):
+
+  | Kind | Weight | What it does |
+  |---|---|---|
+  | `kill_primary` | 8 | SIGKILL and restart of the primary; half of the time a few ms into a burst commit |
+  | `kill_replica` | 12 | SIGKILL and restart of a replica, ordinary or archive; half of the time while a burst is in flight. Before the restart the driver records what the dead process's log recovers to (below) |
+  | `pause` | 8 | SIGSTOP of a node for longer than its peers' timeout, then SIGCONT |
+  | `partition` | 8 | the proxy refuses and cuts the link for 1–8 reconnects |
+  | `slow_link` | 4 | the proxy delays and throttles the link |
+  | `blackhole` | 6 | the proxy discards frames in one or both directions for 0.7–1.6 s |
+  | `cut` | 8 | the proxy cuts the link in the middle of a `RECORD` |
+  | `dup_drop` | 8 | the proxy forwards one `RECORD` twice, or not at all |
+  | `corrupt` | 4 | the proxy flips one payload byte of a `RECORD` |
+  | `burst` | 8 | one batch of 200–800 records (the ring holds 64): some replica must fall back to catch-up, or the round is INCONCLUSIVE |
+  | `checkpoint` | 5 | one checkpoint of the primary, asked for through its control file |
+  | `reseed` | 2 | an ordinary replica is partitioned and fed bursts until it is past `max_lag` and the log has passed it; healed, it is answered `RESEED_REQUIRED` and exits; the driver registers the re-seed (`reseed <id>`), lets the log move on and a checkpoint run, and restarts it with `--installed s`; it must say `HELLO{s}` and be served |
+  | `archive_lag` | 2 | the same hold for the archive across two checkpoints; pinned, it must be answered `SERVING` |
+  | `quiet` | 5 | 0.3–1.5 s undisturbed |
+
+  If a link saw no new session for 8 rounds, or an ordinary replica's directory was above
+  12 MiB at the last boundary, the next round is a `cut` of that link (counted as
+  `forced_cuts`), so that the replica can checkpoint.
+- **The boundary: quiesce, drain, validate, resume.** The primary is quiesced; every link must
+  show an ACK or heartbeat equal to the quiesced LSN; the monitors are sampled; every node's
+  files are **snapshot** (sealed segments hard-linked, the active segment copied; nobody
+  writes at that point, and a recovering `open` of the snapshot writes only to the copied
+  active segment); the validator's rules 1–7 (§15.8.1), unchanged, run on the snapshot as a
+  quiesced run; the primary is resumed (`unquiesce`). **The nodes are not stopped**, so one
+  process is watched over many rounds. What the soak tells the validator:
+  - the proxy files are read from the last boundary that passed (an *epoch*); a boundary that
+    does not pass leaves the epoch open, so nothing is validated less than once;
+  - the ordinary replicas checkpoint, so rule 6's base clause is `oldest_lsn ≥ base` for them
+    (`validate::Options::may_checkpoint`); rule 2 still requires a dense, byte-identical run
+    from `oldest_lsn` to `durable_r`;
+  - a re-seed that a boundary validated (marker, set-aside log, rule 6) is *retired*: the
+    set-aside directory is removed and the replica's base becomes `s + 1`, so the replica can
+    be re-seeded again;
+  - the archive's snapshot holds its segments from the last validated boundary on. That its
+    first segment is still LSN 1 is checked from the file names at every boundary. **Its whole
+    log is read only at the end**: a hole in an already validated part of the archive is found
+    by the final check, not by the next boundary;
+  - after every SIGKILL of a replica the driver opens the dead replica's directory and writes
+    the `durable_lsn` it recovers to into the proxy file (`powercut recovered=<c>`, the RM7b
+    marker: rule 3 bounds every value before it by `c`). Without it a receiver that
+    acknowledged an uncommitted record is healed by its own catch-up before the boundary.
+- **Monitors and gates.** Sampled at every boundary, per node process, from `/proc`: open
+  descriptors, resident memory, threads; and the size of each node's WAL directory. A process
+  is compared with its own first sample: descriptors `≤ baseline + 4`, threads
+  `≤ baseline + 2`, resident memory `≤ baseline + 64 MiB`. The primary's and each ordinary
+  replica's directory must stay `≤ 32 MiB`. The archive's directory grows by design: it is
+  reported (first, last, peak) and not gated. A breach is a FAIL round. Also recorded: sessions
+  and catch-up episodes per replica, re-seeds, the highest LSN, the validator's time per
+  boundary, and the wall time of every restart (the archive's grows with its log: its
+  recovery reads every segment).
+- **Verdicts.** A round is FAIL on a validator rule, a monitor breach, a property the round
+  checks itself (a pinned archive or a re-seeded replica answered `RESEED_REQUIRED`; a
+  replica below `oldest_lsn` not answered it), or a node that exited by itself. A round whose
+  fault could not be shown (a phase not observed before its deadline) is INCONCLUSIVE: the
+  links are healed, dead nodes restarted, and the boundary still validated. The run FAILs on
+  any FAIL round and stops there; the stopped directories are then validated for the record.
+  The run is INCONCLUSIVE (a failure of the job) when more than **5 %** of its rounds were
+  INCONCLUSIVE (one is always allowed, so that one timing miss does not fail a 90 s smoke),
+  or 3 in a row. The share is small because an inconclusive round exercised nothing that it
+  lists; the harness's own cells are inconclusive far less often on a quiet machine.
+- **The end.** Heal, quiesce, drain, SIGTERM every node (each must exit 0), then the validator
+  on the real stopped directories (every log whole, the archive from LSN 1), then
+  `soak::archive_check`, written independently of the validator: the archive starts at LSN 1,
+  is dense to the primary's recovered `durable_lsn`, and every record is the payload of
+  `(seed, incarnation, lsn)` with the incarnation the primary's ledger gives that LSN.
+- **Evidence.** One JSON file per run, written through `scripts/m8/evidence.sh`: the commit,
+  seed, duration, whether the run was gate-length, rounds and rounds per minute, the weights,
+  rounds per kind, verdict counts, monitor baselines / peaks / largest growth, the gates,
+  restart times, and the final validation with the archive check. A per-round log
+  (`<run>.rounds.jsonl`) is written next to the run directory.
+- **Falsifiability** (each mutation applied, a run of at most 10 minutes observed to FAIL,
+  reverted; `docs/mutation-rows/seed/m_s.py`): one descriptor leaked per session in the
+  receiver ⇒ the fd gate; an ordinary replica that never checkpoints ⇒ the disk gate;
+  `checkpoint_bound` ignoring `pinned` ⇒ the `archive_lag` round, and rules 4 and 6 and the
+  archive check on the stopped directories; release on capture in the shipper ⇒ a boundary's
+  validation; the `inject_ack_before_commit` build ⇒ rule 3 at a boundary after a replica
+  SIGKILL.
+- **Where it runs.** Per PR: `replica — soak smoke (§15.6, RM8b; NOT the gate)` in `ci.yml`,
+  90 s on the fixed seed, blocking. Scheduled and by dispatch: `replica-soak.yml` (600 s by
+  default on a hosted runner; a gate-length run is dispatched with `seconds ≥ 14400` on the
+  dedicated runner).
+- **Not covered.** Power loss (the page cache survives every fault here; §15.5, RM7b);
+  promotion; a failing `fdatasync`; the first-open crash states of a re-seed (RM7b E3); more
+  than one fault at a time.
+- **Cost of a long run.** The archive's log grows by roughly 2 GiB an hour at these settings
+  (64 KiB segments), and every start of the archive recovers all of it; the final validation
+  reads it twice. The harness's text files (status, proxy, ledger) grow by roughly 150 MiB an
+  hour.
 
 ## 16. Deferred (explicit)
 - **Sync replication** (barrier gating client acks) — surface in §13; v2.

@@ -662,7 +662,17 @@ fn exited(c: &mut Cluster) -> Option<String> {
     all.extend((0..3).map(|i| (Target::Replica(i), NAMES[i])));
     all.into_iter().find_map(|(t, name)| {
         c.exited(t).map(|st| {
-            format!("{name} exited by itself ({st}); its output is {name}.log in the run directory")
+            let told = st.ends_with(&format!(": {}", exit::REPLICA_RESEED)) && name != "primary";
+            format!(
+                "{name} exited by itself ({st}){}; its output is {name}.log in the run directory",
+                if told {
+                    format!(
+                        ": it was answered RESEED_REQUIRED outside a re-seed round. Either the primary gave it up wrongly, or it was out of its session for more than max_lag ({MAX_LAG} records, about 15 s of workload: a stalled machine)"
+                    )
+                } else {
+                    String::new()
+                }
+            )
         })
     })
 }

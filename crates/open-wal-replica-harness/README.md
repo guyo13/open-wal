@@ -176,6 +176,49 @@ fresh directory.
 marker), `--reseeded <name>:<s>` (the `reseed_installed s=` marker is in the proxy file; the
 old log is `<dir>.stale.0`) and `--hold <name>:<s>` (a hold in force at the end).
 
-## For the RM8 soak
+## The soak (RM8b, kickoff S)
 
-The soak is `tests/schedule.rs` run for hours.
+`tests/soak.rs` (`#[ignore]`d), the pieces in `src/soak.rs`; replica spec §15.8.2, the gate
+in §15.6. One primary, two ordinary replicas (`r0`, `r1`) and one archive replica (`a2`) run
+a seeded fault per round until a wall-clock budget is used. Every round boundary is
+validated (quiesce, drain, snapshot, rules 1–7, resume) without stopping the nodes; the
+monitors (descriptors, resident memory, threads, directory sizes) are gated; the stopped
+directories and the whole archive are checked at the end.
+
+```sh
+scripts/replica/soak.sh                 # 60 s on the fixed seed: a smoke
+scripts/replica/soak.sh 1800 42         # 30 minutes, seed 42: still a smoke
+scripts/replica/soak.sh 14400           # 4 hours: a gate-length run (spec §15.6)
+# or without the script (no evidence file):
+REPL_SOAK_SECONDS=60 REPL_SOAK_SEED=1 \
+  cargo test -p open-wal-replica-harness --test soak -- --ignored --nocapture
+```
+
+- **A run shorter than 4 hours is not the release gate.** The script prints a SHORT-RUN
+  banner and writes `gate_length_run: false`.
+- Exit 0 is PASS. Anything else fails: a FAIL round (a validator rule, a monitor breach, a
+  node that exited by itself), a failed final validation or archive check, more than 5 % of
+  the rounds INCONCLUSIVE (or 3 in a row), a harness error.
+- The evidence file is `target/tmp/rm8b/soak-evidence.json` (`REPL_SOAK_EVIDENCE` to move
+  it). Next to the run directory `target/tmp/rm8b/soak-<seed>/` are
+  `soak-<seed>.summary.json` and `soak-<seed>.rounds.jsonl` (one line per round). The run
+  directory is removed on PASS and kept otherwise; `snap/` in it is the snapshot the failing
+  boundary validated.
+- The weights are `soak::WEIGHTS`; a run prints them first. The schedule reproduces from the
+  seed as far as timing allows (the faults are the same; where a kill lands is not).
+- A long run needs disk: the archive's log grows by roughly 2 GiB an hour, and the status,
+  proxy and ledger files by roughly 150 MiB an hour.
+- `REPL_SOAK_FEATURES=inject_ack_before_commit` is the negative control (the run must FAIL
+  rule 3). The other falsifiability rows are source edits: `docs/mutation-rows/seed/m_s.py`.
+
+### What the soak added to the harness
+
+| Where | What |
+|---|---|
+| `repl_primary` control lines | `unquiesce` (status `unquiesced`), `burst <n>` (the next batch has `n` records and is due at once; status `burst_done first= last=`), `checkpoint` (one checkpoint after the next commit; status `checkpoint_done oldest=`) |
+| `repl_replica --checkpoint-keep <n>` | after every session (and at start) checkpoint the replica WAL to `durable_lsn − n`; status `checkpoint up_to= oldest=`. Never for the archive |
+| `validate::validate_with`, `Options::may_checkpoint` | for a replica that checkpoints, rule 6's base clause is `oldest_lsn ≥ base`. `validate` is unchanged |
+| `Cluster::crash_marker` | after a SIGKILL of a replica: what its log recovers to, as a `powercut recovered=` line (rule 3) |
+| `Cluster::trim_history`, `pid`, `exited`, `start_deadline` | for a run of hours |
+| `soak::snapshot_wal_dir` | a quiesced node's directory, for the validator: sealed segments hard-linked, the active one copied |
+

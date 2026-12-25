@@ -277,7 +277,7 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM6** | model/oracle harness: `tests/model/mod.rs` (proptest-free executor, reused by RM8's fuzz target) + `tests/model_oracle.rs` | §15.4, kickoff H directed scripts + corpus test + all mutation rows |
 | **RM7a** | the §15.8 multi-process harness (`crates/open-wal-replica-harness`: `repl_primary` / `repl_replica` / `repl_validate`, fault proxy, driver, validator) and the process-level faults: bounce matrix, SIGKILL matrices, wire corruption, partition, mid-frame cut, archive under a lag policy | §15.5 (process part), §15.8, kickoff I runs A–E + negative controls N1–N5 |
 | **RM7b** | the same harness on LazyFS (replica-never-ahead power-loss headline + negative control), under a preload shim (a commit in flight, split-batch commit failure, replica poison), and a driven re-seed | §15.5 (rest), kickoff J cells A–E + negative controls N6–N11 |
-| **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
+| **RM8** | decoder fuzz, soak (primary + 2 replicas + 1 archive replica: the §15.8 harness for hours, §15.8.2), CI | §15.6 |
 
 ### The RM2 gate (do not skip)
 Do not start RM3 until loom L1–L6 pass **and** each of the seven §15.7.5 mutations is
@@ -322,6 +322,19 @@ durability half of R1 is proven by the RM7 LazyFS headline (§15.7.6) — never 
   mount). The preload shim is compiled with `cc` by the tests. CI: the `power-loss gate
   (LazyFS)` job of `lazyfs.yml` (blocking) and the `power-cuts` job of `replica-harness.yml`
   (nightly). If FUSE is unavailable, say so and leave the gate open — never fake or skip it.
+- **RM8b extra (the soak; spec §15.8.2, gate in §15.6):** `scripts/replica/soak.sh [SECONDS]
+  [SEED]` runs `tests/soak.rs` of the harness crate (one primary, two ordinary replicas, one
+  archive replica; a seeded fault per round; every round boundary validated without stopping
+  the nodes; fd / memory / thread / disk gates; the whole archive checked at the end) and
+  writes `target/tmp/rm8b/soak-evidence.json`. Default 60 s. **The release gate is one run
+  of at least 4 hours on one seed with zero FAIL rounds and no monitor breach; a change to
+  this crate's `src/`, to the WAL's `src/` or to the harness driver, node binaries or
+  validator restarts the clock. Anything shorter is a smoke: never report it as the gate.**
+  CI: `replica — soak smoke (§15.6, RM8b; NOT the gate)` in `ci.yml` (per-PR, 90 s, blocking)
+  and `replica-soak.yml` (scheduled 600 s; dispatch `seconds ≥ 14400` on the dedicated runner
+  for a gate-length run). A long run needs several GiB of disk (the archive grows by roughly
+  2 GiB an hour). If a run FAILs, it is a finding: keep the run directory, do not rerun until
+  it is understood.
 
 ---
 
