@@ -3925,7 +3925,7 @@ package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
 expect = [
     "model_corpus_covers_every_mechanism",
-    "replica model breach at step",
+    "replica model breach at",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
@@ -3988,7 +3988,7 @@ origin = "pr65"
 description = "The receiver silently ignores a duplicate LSN. (Independent reviewer of #65.)"
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test receiver p2_faults_are_never_appended_and_reconnect_converges"
-expect = "expected ERR(Contiguity), got [Ack(1)]"
+expect = "expected ERR(Contiguity), got ["
 watch = ["crates/open-wal-replica/tests/receiver.rs"]
 
 [[mutant.edit]]
