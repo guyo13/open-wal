@@ -26,4 +26,5 @@ pub mod payload;
 pub mod proc;
 pub mod proxy;
 pub mod shim;
+pub mod soak;
 pub mod validate;

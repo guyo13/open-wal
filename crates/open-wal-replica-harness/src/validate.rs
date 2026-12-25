@@ -555,9 +555,29 @@ fn check_log(
     })
 }
 
+/// What a run tells the validator beyond [`Input`] (RM8b, the soak).
+/// `Options::default()` is what [`validate`] uses: nothing below applies.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Per replica, by index (missing: `false`): this replica checkpoints its
+    /// own log, so its `oldest_lsn` may be **above** its base. Rule 6's base
+    /// clause is then `oldest_lsn ≥ base` (a re-seeded one: `≥ s + 1`; its
+    /// set-aside log: `≥` the old base) instead of equality. Every other
+    /// clause is unchanged: rule 2 still requires a dense, byte-identical run
+    /// from `oldest_lsn` to `durable_r`. Never set for an archive replica
+    /// (rule 4 keeps equality).
+    pub may_checkpoint: Vec<bool>,
+}
+
 /// Validate one stopped run.
 #[must_use]
 pub fn validate(input: &Input) -> Report {
+    validate_with(input, &Options::default())
+}
+
+/// [`validate`] with [`Options`].
+#[must_use]
+pub fn validate_with(input: &Input, options: &Options) -> Report {
     let mut rules = Rules(
         (1..=7u8)
             .map(|id| Rule {
@@ -784,6 +804,8 @@ pub fn validate(input: &Input) -> Report {
     for (i, r) in input.replicas.iter().enumerate() {
         let link = links[i].as_ref().expect("link read");
         let name = &r.name;
+        // A replica that checkpoints its own log (never the archive).
+        let moves = !r.archive && options.may_checkpoint.get(i).copied().unwrap_or(false);
         if link.installed != r.reseeded_at {
             harness.push(format!(
                 "replica {name}: its proxy file's reseed_installed marker says {:?} but the run says {:?}",
@@ -813,7 +835,7 @@ pub fn validate(input: &Input) -> Report {
                     &label,
                 ) {
                     stale_durable = Some(old.durable);
-                    if old.base != r.base {
+                    if old.base != r.base && !(moves && old.base > r.base) {
                         rules.fail(
                             6,
                             format!("replica {label}: base is {}, was {}", old.base, r.base),
@@ -871,6 +893,8 @@ pub fn validate(input: &Input) -> Report {
             }
             // Rule 6: the base.
             match r.reseeded_at {
+                None if moves && base >= r.base => {}
+                Some(s) if moves && s.checked_add(1).is_some_and(|b| base >= b) => {}
                 None if base != r.base => {
                     rules.fail(6, format!("replica {name}: base is {base}, was {}", r.base));
                 }
