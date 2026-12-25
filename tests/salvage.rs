@@ -384,11 +384,12 @@ fn tmp() -> tempfile::TempDir {
 
 // --- C1: the F3 state ----------------------------------------------------------
 
-/// Records 1..=3 committed; the batch 4..=13 written by a real `commit`
+/// Records 1..=3 committed; the batch 4..=150 written by a real `commit`
 /// (standing in for "`pwrite` done, `fdatasync` not returned"); the block
 /// `[4096, 8192)` did not persist. The audit's F3 state, as
 /// `tests/torn_fabricated.rs::f3_middle_block_of_unacked_batch_lost_characterization`
-/// builds it, on a `4 x 64 KiB` segment.
+/// builds it, on a `4 x 64 KiB` segment and with a batch long enough to reach
+/// into the third 64 KiB chunk (so a cut that zeroes only a window shows).
 fn f3_state(dir: &Path) -> (Plan, WalConfig) {
     let cfg = cfg(8192);
     let (mut wal, _) = Wal::open(dir, cfg).unwrap();
@@ -396,7 +397,7 @@ fn f3_state(dir: &Path) -> (Plan, WalConfig) {
         wal.append(&payload(0, lsn, P)).unwrap();
     }
     assert_eq!(wal.commit().unwrap(), Lsn(3));
-    for lsn in 4..=13 {
+    for lsn in 4..=150 {
         wal.append(&payload(0, lsn, P)).unwrap();
     }
     wal.commit().unwrap();
@@ -409,7 +410,7 @@ fn f3_state(dir: &Path) -> (Plan, WalConfig) {
             cfg,
             payload_len: P,
             acked: 3,
-            appended: 13,
+            appended: 150,
         },
         cfg,
     )
@@ -430,9 +431,9 @@ fn c1_the_f3_state_is_salvaged_and_nothing_old_comes_back() {
             durable: 3,
             x: 3136,
             first_dropped: 4,
-            // Records 9..=13 persisted whole; 4..=8 were damaged.
-            last_valid_dropped: 13,
-            valid_dropped: 5,
+            // Records 9..=150 persisted whole; 4..=8 were damaged.
+            last_valid_dropped: 150,
+            valid_dropped: 142,
             evidence_seq: 0,
         }
     );
