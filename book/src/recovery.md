@@ -9,6 +9,18 @@ lives here. It runs inside every `Wal::open`, before the handle is returned.
 1. **Discover.** List the directory, collect `*.wal` segment files, parse each
    base LSN from the filename, and sort. (Never trusting directory iteration
    order — recovery must be deterministic.)
+   Then, for every segment file and before reading a byte of it, `open` asks
+   the kernel to **release the file's cached pages**
+   (`posix_fadvise(…, POSIX_FADV_DONTNEED)`; Linux and Android only), so that
+   recovery reads what the disk holds and not what an earlier failed write
+   left in memory (see
+   [Reopening after a failed sync](durability-model.md#reopening-after-a-failed-sync)).
+   The cost: every restart reads the whole log from the disk, and the pages
+   are also evicted for any other process that was reading the files. The
+   kernel may decline (a page mapped by another process stays), and `open`
+   does not check. If the call itself fails with anything other than "not
+   supported", `open` returns `Io`, and the error text names `posix_fadvise`;
+   a sandbox that forbids the `fadvise64` system call is the one known cause.
 2. **Validate headers.** Each segment starts with a checksummed header written
    and synced at creation. A corrupt header on a sealed segment is fatal. One
    special case is forgiven: a highest-base file with a bad header and

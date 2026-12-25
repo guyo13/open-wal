@@ -30,6 +30,7 @@
 #   cold_start_too                 P3 rule 6
 #   in_sync_recovered_log          P3 rule 4
 #   feature_default                P1 (the default build prints VIOLATION(F1)), P3
+#   error_not_named                P3 rule 8 (the error must name posix_fadvise)
 import sys
 S='src/segment.rs'; W='src/wal.rs'; C='Cargo.toml'
 def sub(p,a,b,n=1):
@@ -105,6 +106,7 @@ ROWS={
     "        let active = segment::create(dir, seed, segment_size)?;\n        segment::drop_cached_pages(&active)?;\n"),
  'in_sync_recovered_log': lambda: sub(W,"        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;\n    }\n",
     "        segment::drop_cached_pages(&file)?;\n        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;\n    }\n"),
+ 'error_not_named': lambda: sub(S,FATAL,"        Err(e) => Err(io::Error::from(e)),\n"),
  'feature_default': lambda: sub(C,"inject_no_cache_drop = []\n",'inject_no_cache_drop = []\ndefault = ["inject_no_cache_drop"]\n'),
 }
 if __name__=='__main__':

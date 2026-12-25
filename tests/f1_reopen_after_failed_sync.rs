@@ -59,6 +59,10 @@
 //! Between the failed call and the reopen the test issues no `fadvise`, no
 //! `drop_caches` and no unmount: each could do the work of the rule under test.
 
+// Linux only: the fault, the eviction (`/proc/sys/vm/drop_caches`) and the
+// rule under test (§8.3) do not exist elsewhere.
+#![cfg(target_os = "linux")]
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
