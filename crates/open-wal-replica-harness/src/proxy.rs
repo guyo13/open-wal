@@ -19,6 +19,8 @@
 //! `close s= side=primary|replica t=` (that side closed or reset its
 //! connection), `end s= records= t=`, `refused t=`, `partition t=`, `heal t=`,
 //! `blackhole dir=p2r|r2p|both t=`, `unblackhole t=`, `violation s= what=`.
+//! Driver marker lines (RM7b, [`FaultProxy::marker`]): `powercut recovered=`,
+//! `poison_armed`, `poison_done`, `reseed_installed s=`.
 //!
 //! # Wire checks (per session)
 //! `SERVING.from == HELLO.d + 1`; `RECORD` LSNs dense from `SERVING.from`;
@@ -224,6 +226,17 @@ impl FaultProxy {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Append a **driver marker line** to the proxy file (`powercut
+    /// recovered=`, `poison_armed`, `poison_done`, `reseed_installed s=`),
+    /// after a [`drain`](FaultProxy::drain): the file has one writer (this
+    /// proxy) and the line follows everything the sessions so far logged.
+    /// Returns whether the drain finished without cutting.
+    pub fn marker(&self, line: &str, deadline: Duration) -> bool {
+        let natural = self.drain(deadline);
+        self.inner.log(line);
+        natural
     }
 
     /// Sessions established so far.

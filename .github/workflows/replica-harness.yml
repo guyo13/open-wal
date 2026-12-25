@@ -1,4 +1,4 @@
-name: Replica harness — randomized schedules (RM7a)
+name: Replica harness — randomized schedules (RM7a) and random power cuts (RM7b)
 
 # Randomized fault schedules on the multi-process replica harness
 # (docs/replica_design_v1.md §15.8; crates/open-wal-replica-harness,
@@ -14,6 +14,11 @@ name: Replica harness — randomized schedules (RM7a)
 #
 # WHAT THIS IS NOT: a power-loss test (the page cache survives every fault
 # here; LazyFS is RM7b), and not the RM8 soak (hours, with resource monitors).
+#
+# Second job (RM7b, kickoff J): random power cuts on a LazyFS mount — A3 (the
+# primary) and B2 (a replica, while streaming and while catching up) with
+# RM7B_CUTS cuts each (default 300), in runs of 30 on consecutive seeds. Scheduled + manual
+# only; the per-PR FUSE job (lazyfs.yml) runs the same cells with 30 cuts.
 #
 # A non-PASS verdict is a failure of this job: FAIL is a real bug, and
 # INCONCLUSIVE / HARNESS-ERROR is a harness bug. The schedule reproduces from
@@ -37,6 +42,14 @@ on:
         description: "RM7A_SEED (base seed; empty = the built-in default)"
         required: false
         default: ""
+      cuts:
+        description: "RM7B_CUTS (power cuts per random LazyFS cell, in runs of 30 on consecutive seeds)"
+        required: false
+        default: "300"
+      cut_seed:
+        description: "RM7B_SEED of the first run"
+        required: false
+        default: "5"
 
 concurrency:
   group: replica-harness-${{ github.ref }}
@@ -77,3 +90,55 @@ jobs:
           path: target/tmp/rm7a
           if-no-files-found: warn
           retention-days: 14
+
+  power-cuts:
+    name: replica — harness random power cuts (LazyFS, RM7b)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Keep in sync with scripts/lazyfs-gate.sh; the cache key pins it.
+      LAZYFS_REF: 045a0b3a1126725e693934e29d3ba15e08cc39ec
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure LazyFS paths
+        run: |
+          echo "LAZYFS_SRC=$RUNNER_TEMP/lazyfs-src" >> "$GITHUB_ENV"
+          echo "LAZYFS_WORK=$RUNNER_TEMP/lazyfs-work" >> "$GITHUB_ENV"
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FUSE + build deps
+        run: scripts/lazyfs-gate.sh deps
+      - name: Prepare FUSE device
+        run: |
+          sudo modprobe fuse || true
+          sudo chmod 666 /dev/fuse || true
+      - name: Cache LazyFS build
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LAZYFS_SRC }}
+          key: lazyfs-${{ runner.os }}-${{ env.LAZYFS_REF }}
+      - name: Build and mount LazyFS
+        run: |
+          scripts/lazyfs-gate.sh build
+          scripts/lazyfs-gate.sh mount
+      - name: Random power cuts (A3, B2)
+        env:
+          RM7B_CUTS: ${{ inputs.cuts || '300' }}
+          RM7B_SEED: ${{ inputs.cut_seed || '5' }}
+        run: |
+          echo "::notice::Random power cuts (§15.5): clear-cache reverts every file to its last synced content; torn writes are not modelled."
+          scripts/replica/harness-lazyfs.sh random
+      - name: Upload evidence (and the directories of any failed run)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-harness-power-cuts
+          path: |
+            target/tmp/rm7b
+            ${{ env.LAZYFS_WORK }}/root
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Unmount
+        if: always()
+        run: scripts/lazyfs-gate.sh unmount
