@@ -127,6 +127,42 @@ not lower, log the event and carry on.
 A second `open` right after the first reports `Clean`: the report is given
 once, by the `open` that erased the bytes.
 
+## Refusing a log that ends too early
+
+`StaleBytesCleared` and `TruncatedAt` are reports given **after** the tail was
+erased. If you know an LSN that was acknowledged, you can have `open` compare
+first: pass it as
+[`acknowledged_floor`](getting-started.md#the-acknowledged-floor).
+
+`open` then works in two phases. It first reads everything it needs to decide:
+the directory, every header, every record, and the active segment's tail. Any
+error it finds there (`TornMidLog`, `Corruption`, `BadSegmentHeader`,
+`ContiguityViolation`) is returned as usual. Then it compares the `durable_lsn`
+it is about to report with your floor. Only if the floor is met does it write:
+set an incomplete segment file aside, clear the active segment's tail, sync.
+
+If the log ends below the floor, `open` returns
+
+```text
+WalError::BelowAcknowledgedFloor { floor, recovered, tail_state }
+```
+
+and has written nothing: the torn or stale bytes are still in the active
+segment, an incomplete segment file still has its name, and no directory or
+segment was created. `recovered` and `tail_state` are what an `open` without
+the floor would report. No handle exists and the directory lock is released.
+
+What to do with it: acknowledged records are missing from this log. Keep the
+directory (it is the evidence, and a copy of it may be all that is left of
+those records), and restore from a backup or re-seed from a replica. Opening
+again without the floor accepts the loss: recovery clears the tail and carries
+on from `recovered`.
+
+The floor is your knowledge, not the WAL's. It cannot be checked, an LSN from
+`append` must never be used for it, and a floor that is too low lets a loss
+above it through. Without a floor, `open` behaves as described in the rest of
+this chapter.
+
 ## Torn tail vs. mid-log corruption — the crucial distinction
 
 A crash mid-`commit` leaves a partially written record at the physical tail of
@@ -201,6 +237,9 @@ A crash while a segment is being created (at a cold start, or when a commit
 rolls to a new segment) can leave a file with the segment's name and no valid
 header. The next `open` renames it to `<name>.wal.discarded`, for example
 `00000000000000000042.wal.discarded`, and carries on with the previous segment.
+The rename is one of `open`'s writes, so it happens only once `open` has read
+the whole log without an error and the acknowledged floor, if you passed one,
+is met. An `open` that fails or is refused leaves the file under its own name.
 
 - The WAL never reads, writes or deletes a `.discarded` file again, and a new
   segment with the same number does not collide with it. **It is yours to

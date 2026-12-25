@@ -30,7 +30,7 @@
 //! writes nothing. The one write recovery ever makes — zeros over
 //! `[X, segment_size)` of the **active** segment — is [`zero_tail`], issued by
 //! the caller afterwards. `open` puts its acknowledged-floor check between the
-//! two (§8.1 steps 4–6), so an `open` that is refused has not zeroed anything.
+//! two (§8.1.1 steps 4–6), so an `open` that is refused has not zeroed anything.
 //! [`recover_segment`] is "`scan_segment`, then `zero_tail`" in one call.
 //!
 //! The zeros are **not** synced here: `open` syncs the active segment exactly
@@ -83,7 +83,7 @@ struct RecoverCtx {
 /// only). Same result and same bytes as the single-pass form it replaced.
 ///
 /// `open` does not call this: it runs the two halves separately, with the
-/// acknowledged-floor check between them (§8.1 steps 4–6). It is kept for the
+/// acknowledged-floor check between them (§8.1.1 steps 4–6). It is kept for the
 /// unit tests below and the `fuzzing` accessors in `lib.rs`.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn recover_segment(

@@ -136,6 +136,60 @@ assert_eq!(wal.append(b"first")?, Lsn(1001));
   with `InvalidConfig`.
 - **`observer(o)`** is the same durability hook as `Wal::open_with`; see
   [external access](external-access.md#publishing-the-watermark-durabilityobserver).
+- **`acknowledged_floor(lsn)`** tells `open` the highest LSN you know was
+  acknowledged. If the log ends below it, `open` refuses and writes nothing.
+  See the next section.
+
+### The acknowledged floor
+
+Recovery cannot know which records you were told are durable. Some damage
+inside acknowledged data looks, on disk, exactly like an unfinished last
+write, and recovery then ends the log early, clears what follows and reports
+success (see [Recovery](recovery.md#refusing-a-log-that-ends-too-early)). You
+often know better: you hold an LSN that `commit` returned, a replica's durable
+LSN, the LSN of a durable snapshot, or a downstream consumer's cursor. Pass it:
+
+```rust,ignore
+// `acked`: the highest LSN you know was acknowledged.
+match Wal::options().acknowledged_floor(acked).open(dir, config) {
+    Ok((wal, report)) => {
+        // report.durable_lsn >= acked. Use `wal` as usual.
+    }
+    Err(WalError::BelowAcknowledgedFloor { floor, recovered, tail_state }) => {
+        // The log ends at `recovered`, below `floor`: acknowledged records
+        // are missing. `open` wrote nothing, so the directory is exactly as
+        // it was. Keep it, and restore from a backup or re-seed from a
+        // replica. `tail_state` is what recovery would have reported.
+    }
+    Err(e) => return Err(e),
+}
+```
+
+- **What counts as acknowledged:** an LSN returned by `commit`, a
+  `durable_lsn` reported by an earlier `open`, an LSN passed to
+  `DurabilityObserver::on_durable`. **An LSN returned by `append` does not
+  count**: it is not durable until a `commit` covers it.
+- **The WAL cannot check your floor.** A floor that is too high makes `open`
+  refuse a healthy log. A floor that is too low lets a loss above it through.
+- **Refused means untouched.** `open` creates no directory and no segment,
+  renames nothing, does not clear the tail and syncs nothing. The one thing it
+  may leave is an empty `LOCK` file in a directory that already existed. No
+  handle exists and the lock is released, so you can open again at once.
+- **Other errors come first.** `TornMidLog`, `Corruption`, `BadSegmentHeader`,
+  `ContiguityViolation`, `Locked` and `InvalidConfig` are returned exactly as
+  without a floor.
+- **Only the end of the log is compared.** A floor below `oldest_lsn()` (in a
+  prefix you already checkpointed away) passes. On an empty directory the
+  value compared is `seed - 1`.
+- **It reads what the kernel returns,** like the rest of recovery.
+- **Restoring an older copy on purpose?** Lower the floor to what that copy is
+  meant to hold, or leave it out for that one `open`.
+- **A dry run:** `acknowledged_floor(Lsn(u64::MAX))` never succeeds on a real
+  log. The error tells you the `durable_lsn` and the tail state recovery would
+  report, and nothing is changed.
+
+`Lsn(0)`, the default, means no floor; `Wal::open` and `Wal::open_with` pass
+none.
 
 The current retention floor — the oldest LSN still in the log — is available
 at any time as `wal.oldest_lsn()` (it equals `RecoveryReport::oldest_lsn` at

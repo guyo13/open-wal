@@ -1,4 +1,4 @@
-//! Kickoff Q1 (audit F3, Part A; spec v7.3 §6, §8.1 steps 2–6) —
+//! Kickoff Q1 (audit F3, Part A; spec v7.3 §6, §8.1.1) —
 //! `OpenOptions::acknowledged_floor`.
 //!
 //! With a floor, `open` runs all of recovery's reads first and, if the

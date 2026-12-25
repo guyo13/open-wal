@@ -69,7 +69,7 @@
 #   §8.4.1's creation walk issues on an existing directory fails with EEXIST
 #   and is not counted).
 #
-# Kickoff Q1-7 (spec §8.1 steps 2–6, `OpenOptions::acknowledged_floor`): `open`
+# Kickoff Q1-7 (spec §8.1.1, `OpenOptions::acknowledged_floor`): `open`
 # decides first and writes second, so an `open` the floor refuses has written
 # NOTHING. The workload passes `WAL_ACK_FLOOR` to `open` and exits 9 when the
 # open is refused.
@@ -188,13 +188,13 @@ if issued:
     names = sorted({WRITE_CLASS.search(l).group(1) for l in issued})
     fail(f"a refused open issued write-class calls ({names}): with a floor, open "
          f"must compare first and write nothing — no zero write, no sync, no "
-         f"rename, no mkdir (§8.1 steps 4–6); the calls: {issued}")
+         f"rename, no mkdir (§8.1.1 steps 4–6); the calls: {issued}")
 
 creates = [l for l in lines if re.search(r'\bopenat\(', l) and "O_CREAT" in l]
 if case == "floor-refused-missing-dir":
     if creates:
         fail(f"openat with O_CREAT for a missing directory under an unsatisfiable "
-             f"floor: nothing may be created (§8.1 step 2); the calls: {creates}")
+             f"floor: nothing may be created (§8.1.1 step 2); the calls: {creates}")
     if os.path.lexists(wal_dir):
         fail("the WAL directory exists after the refused open")
 else:
@@ -267,7 +267,7 @@ if not a:
 if a != b:
     print(f"FAIL [{case}]: an open whose floor is satisfied must issue the same "
           f"write-class calls, in the same order, as the open without a floor "
-          f"(§8.1 step 6).\n  no floor:   {a}\n  with floor: {b}", file=sys.stderr)
+          f"(§8.1.1 step 6).\n  no floor:   {a}\n  with floor: {b}", file=sys.stderr)
     sys.exit(1)
 print(f"ok [{case}]: {len(a)} write-class calls, identical with and without the floor",
       file=sys.stderr)

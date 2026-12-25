@@ -98,7 +98,7 @@ pub enum WalError {
     /// `open` was given an
     /// [`acknowledged_floor`](crate::OpenOptions::acknowledged_floor) and the
     /// log ends below it: the `durable_lsn` this `open` would have reported is
-    /// lower than an LSN the caller knows was acknowledged (v7.3, §8.1
+    /// lower than an LSN the caller knows was acknowledged (v7.3, §8.1.1
     /// step 5).
     ///
     /// Returned by `open` only, **before recovery wrote anything**: no

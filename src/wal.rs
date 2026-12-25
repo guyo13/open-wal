@@ -44,6 +44,10 @@ pub struct RecoveryReport {
 /// Whatever the variant, a recovering `open` has zeroed the active segment from
 /// the end of records to the end of the segment and synced it before it
 /// returned (§8.2.1, §8.1 step 5).
+///
+/// Inside [`WalError::BelowAcknowledgedFloor`] the same value says what an
+/// `open` without the floor **would** report: nothing was truncated or cleared
+/// (§8.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailState {
     /// The tail ended cleanly (sentinel / end of records) and nothing non-zero
@@ -179,7 +183,7 @@ impl<O: DurabilityObserver> Wal<O> {
     /// `open_with` pass `Lsn::FIRST`, preserving the v6 behavior exactly.
     ///
     /// `floor` is the acknowledged floor (v7.3; `Lsn::NONE` = none, which is
-    /// what `open` / `open_with` pass). The order of §8.1 is **decide first,
+    /// what `open` / `open_with` pass). The order of §8.1.1 is **decide first,
     /// write second**:
     ///
     /// 1. config and seed validation;
@@ -214,7 +218,7 @@ impl<O: DurabilityObserver> Wal<O> {
             return Err(WalError::InvalidConfig);
         }
 
-        // Pre-check (v7.3, §8.1 step 2). A missing directory can only become a
+        // Pre-check (v7.3, §8.1.1 step 2). A missing directory can only become a
         // cold start, whose `durable_lsn` is `seed − 1`. If that is below the
         // floor, refuse before the directory (or any missing ancestor) is
         // created. Only `NotFound` counts: any other `metadata` result goes on
@@ -260,7 +264,7 @@ impl<O: DurabilityObserver> Wal<O> {
         }
         bases.sort_unstable();
 
-        // ---- Read phase (§8.1 step 4). Nothing below writes until the
+        // ---- Read phase (§8.1.1 step 4). Nothing below writes until the
         // floor check has passed. ----
 
         // §8.4: a highest-base file with an incomplete/absent header (crash mid
@@ -271,9 +275,9 @@ impl<O: DurabilityObserver> Wal<O> {
         let pending_discard = Self::discard_incomplete_highest(dir, &mut bases, config)?;
 
         let rec = if bases.is_empty() {
-            // Floor check (§8.1 step 5): a cold start reports `seed − 1`.
+            // Floor check (§8.1.1 step 5): a cold start reports `seed − 1`.
             check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
-            // ---- Write phase (§8.1 step 6). ----
+            // ---- Write phase (§8.1.1 step 6). ----
             set_aside(dir, pending_discard.as_deref())?;
             Self::cold_start(dir, config.segment_size, seed)?
         } else {
@@ -430,7 +434,7 @@ impl<O: DurabilityObserver> Wal<O> {
         Ok(Some(name))
     }
 
-    /// Multi-segment recovery (§8.1 steps 4–6) of an existing log. `bases` is
+    /// Multi-segment recovery (§8.1.1 steps 4–6) of an existing log. `bases` is
     /// non-empty and sorted ascending; its last element is the active segment.
     ///
     /// 1. **Read phase:** [`scan_all`](Self::scan_all) — every header, the
@@ -480,7 +484,7 @@ impl<O: DurabilityObserver> Wal<O> {
         })
     }
 
-    /// The read phase of multi-segment recovery (§8.1 step 4): validate each
+    /// The read phase of multi-segment recovery (§8.1.1 step 4): validate each
     /// header, scan each segment's record run (§8.2 — only the highest-base
     /// segment is `is_active`, so only it may carry a torn tail), and verify
     /// cross-segment LSN continuity. **Writes nothing** (the `fadvise` of §8.1
@@ -979,7 +983,7 @@ fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
     fsync_dir(dir)
 }
 
-/// The acknowledged-floor check (v7.3, §8.1 step 5): `k` is the `durable_lsn`
+/// The acknowledged-floor check (v7.3, §8.1.1 step 5): `k` is the `durable_lsn`
 /// this `open` is about to report and `tail_state` the tail state it is about
 /// to report. `floor == Lsn(0)` is "no floor" and can never fail (`k ≥ 0`).
 ///
