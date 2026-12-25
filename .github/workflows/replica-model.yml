@@ -1,0 +1,73 @@
+name: Replica model / oracle (RM6)
+
+# High-iteration run of the replica model / oracle test
+# (docs/replica_design_v1.md §15.4; crates/open-wal-replica/tests/model_oracle.rs),
+# off the per-PR path. The per-PR `replica — test + clippy` job (ci.yml) already
+# runs the directed scripts, the fixed-seed corpus test and 24 random scripts.
+# Here the random scripts run at 2,000 cases (PROPTEST_CASES), plus the corpus
+# test. Scheduled + manual only.
+#
+# WHAT THIS IS: randomized op-scripts (append / commit / checkpoint / primary
+# crash / replica restart / partition / re-seed) against the real Shipper and
+# two real Receivers, checked by an oracle independent of the shipper.
+#
+# WHAT THIS IS NOT: a crash or power-loss test. The crash model is the
+# process-crash STATE MACHINE (a dropped primary handle loses staged records; a
+# replica restart is always clean). No SIGKILL, no power loss, no torn write —
+# a receiver that did not really fsync would pass. Those are RM7 (§15.5).
+#
+# A failure here is a real bug: either in the crate, or a flaky assert in the
+# harness (which is a harness bug). proptest prints the shrunk op-script.
+on:
+  schedule:
+    # 07:17 UTC daily — offset from the bench (03:17), fuzz (04:17), soak
+    # (05:17) and loom-deep (06:17) jobs.
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "PROPTEST_CASES for model_random_scripts"
+        required: false
+        default: "2000"
+      corpus:
+        description: "MODEL_CORPUS (scripts in the fixed-seed corpus test)"
+        required: false
+        default: "300"
+
+concurrency:
+  group: replica-model-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  model:
+    name: replica — model / oracle (high iteration)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Banner
+        run: |
+          echo "::notice::Replica model/oracle (§15.4): process-crash STATE MACHINE only — not SIGKILL, not power loss (those are RM7, §15.5)."
+      - name: Random scripts (PROPTEST_CASES)
+        env:
+          PROPTEST_CASES: ${{ inputs.cases || '2000' }}
+        run: >-
+          cargo test -p open-wal-replica --test model_oracle
+          model_random_scripts -- --exact --nocapture
+      - name: Corpus coverage test
+        env:
+          MODEL_CORPUS: ${{ inputs.corpus || '300' }}
+        run: >-
+          cargo test -p open-wal-replica --test model_oracle
+          model_corpus_covers_every_mechanism -- --exact --nocapture
+      - name: Directed scripts
+        run: cargo test -p open-wal-replica --test model_oracle d

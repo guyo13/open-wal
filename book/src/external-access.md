@@ -74,6 +74,31 @@ Backup needs no watermark and no coordination beyond retention:
    recovery — `Wal::open` on the copied directory truncates the torn tail and
    yields a consistent dense prefix.
 
+**Restoring** is copying the files back into a directory and calling
+`Wal::open` on it. Your copy tool does not need to sync anything: a copy leaves
+the files in the page cache, and `open` syncs every segment and fsyncs the
+directory before it reports `durable_lsn` — `open` is what makes the restored
+log durable. It also fsyncs the restored directory's parent, so the directory's
+*own* entry is durable too; your restore procedure does not need to. What is
+still your job: finish the copy before you call `open` (it syncs the files it
+finds and cannot know one is missing or short), and note the two cases where
+`open` skips the parent fsync without telling you — the parent cannot be opened
+(`PermissionDenied`), or its file system has no directory fsync (`EINVAL`, e.g.
+a read-only image such as squashfs). In those cases, and when the path you pass
+is a symlink, the directory's own entry is the deployment's responsibility.
+
+A copy of the **active** segment taken while the writer is running can also
+contain a block of zeros followed by later records (the copy read that block
+before the writer filled it). The restoring `open` ends the log at the zeros,
+erases what follows and reports `TailState::StaleBytesCleared`. The WAL cannot
+tell a block the copy missed inside acknowledged data from an unacknowledged
+tail, so after a restore **compare the reported `durable_lsn` with the LSN the
+backup was meant to contain**, and treat a lower value as an incomplete backup.
+See [Recovery](recovery.md#stalebytescleared--what-it-means-for-an-operator).
+Note also that every `open` of an existing log rewrites the active segment's
+tail with zeros, which costs up to one segment of new blocks on snapshot or
+thin-provisioned storage.
+
 A backup taken this way may include a few records that were never durable on
 the primary (the visibility gap above). For backup that is harmless: the
 restore is still an internally consistent log. Only if a backup must match an
@@ -109,9 +134,13 @@ What v1 does **not** include: a cross-process watermark channel (so
 failover. The crate's responsibility ends at providing committed records in
 order plus a truthful watermark, `oldest_lsn()` (so a shipper can tell
 "serve from the log" from "the replica must re-seed"), a `reader_from` that
-seeks straight to the segment containing `from`, and a cold-start
+seeks straight to the segment containing `from`, a
+[resumable reader position](writing-and-reading.md#resuming-a-reader) so a
+shipper serving catch-up in bounded chunks does not rescan a segment prefix per
+chunk, and a cold-start
 [`seed`](getting-started.md#open-time-options) so a replica can mirror the
 primary's LSN space. Async primary/replica replication on top of those is the
-companion `open-wal-replica` crate's job. See
+companion `open-wal-replica` crate's job; operating it (checkpoint policy,
+re-seed, manual failover) is the [next chapter](replication.md). See
 [§15 of the design spec](https://github.com/guyo13/open-wal/blob/main/docs/wal_design_v7.md)
 for the full normative treatment of external access.

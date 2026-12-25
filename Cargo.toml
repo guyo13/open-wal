@@ -36,6 +36,16 @@ exclude = [
     "benches",
 ]
 
+# Workspace: `open-wal` stays the ROOT package (src/, tests/, benches/ untouched)
+# and is the only default member, so every existing `cargo` invocation in CI and
+# scripts/ keeps building/testing exactly `open-wal`. The replication companion
+# crate is a member; build it with `-p open-wal-replica` (or `--workspace`).
+# `fuzz/` is a cargo-fuzz crate that declares its own `[workspace]`; excluding it
+# keeps it standalone.
+[workspace]
+members = ["crates/open-wal-replica", "crates/open-wal-replica-harness"]
+exclude = ["fuzz"]
+
 [features]
 # Test-only NEGATIVE CONTROL for §14.4d (M8): build the writer to deliberately
 # OMIT the directory fsync after a segment roll, so the rolled segment's filename
@@ -100,4 +110,12 @@ trybuild = "1"
 # tier (§14.11); per-PR CI only compile-checks them (`cargo bench --no-run`).
 [[bench]]
 name = "wal"
+harness = false
+
+# LazyFS torn-write cases (§14.4b `torn-op` / `torn-seq`). `harness = false`: a
+# plain program that `scripts/lazyfs-torn.sh` runs once per case, because every
+# LazyFS torn fault kills LazyFS and each case therefore owns its mounts. Under a
+# bare `cargo test` it prints one line and exits 0 (it tests nothing there).
+[[test]]
+name = "lazyfs_torn"
 harness = false

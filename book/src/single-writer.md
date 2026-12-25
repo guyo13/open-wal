@@ -46,6 +46,21 @@ drop(wal); // releases the lock; now a new writer may open
 let (_wal, _) = Wal::open(dir, WalConfig::default())?;
 ```
 
+**What the lock cannot do.** It is an advisory lock on the `LOCK` *file*, and it
+only holds if that file is left alone:
+
+- **Never remove, rename or replace `LOCK` while any process has the log
+  open.** The lock belongs to the open file, not to its name. If `LOCK` is
+  deleted or swapped, a second process creates a new file under that name,
+  locks it without trouble, and you have two writers appending to the same
+  segments. Nothing detects this: neither process gets an error. Make sure
+  cleanup scripts, backup and restore tools leave `LOCK` in place while a
+  writer runs.
+- **Network file systems with local locks are not supported.** On NFS mounted
+  without a lock manager (`nolock`, `local_lock=flock`), or any network or FUSE
+  file system that does not pass advisory locks to the server, a writer on
+  another host is not excluded. Mount the directory on one host only.
+
 One operational wrinkle: after a writer process *crashes*, the OS may release
 its lock a beat after the process disappears, so an immediate restart can see
 a transient `Locked`. Retry briefly (up to ~1 s) before concluding another

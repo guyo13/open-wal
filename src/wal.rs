@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Result, WalError};
 use crate::observer::{DurabilityObserver, NullObserver};
-use crate::reader::Reader;
+use crate::reader::{Reader, ReaderPos};
 use crate::recovery;
-use crate::segment::{self, HEADER_SIZE};
+use crate::segment::{self, HEADER_SIZE, ScanOutcome};
 use crate::{Lsn, WalConfig};
 
 /// Outcome of recovery, returned by [`Wal::open`] (§6).
@@ -40,9 +40,14 @@ pub struct RecoveryReport {
 }
 
 /// State of the active segment's tail after recovery (§6).
+///
+/// Whatever the variant, a recovering `open` has zeroed the active segment from
+/// the end of records to the end of the segment and synced it before it
+/// returned (§8.2.1, §8.1 step 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailState {
-    /// The tail ended cleanly (sentinel / end of records); no truncation.
+    /// The tail ended cleanly (sentinel / end of records) and nothing non-zero
+    /// followed it; no truncation.
     Clean,
     /// A torn tail was detected, truncated, and durably zeroed at this offset of
     /// the active segment (§8.2.1).
@@ -51,6 +56,24 @@ pub enum TailState {
         segment_base: Lsn,
         /// Byte offset within that segment at which the tail was truncated.
         offset: u64,
+    },
+    /// The records ended cleanly, but non-zero bytes were found after the end of
+    /// records in the active segment and were durably zeroed (§8.2.1).
+    ///
+    /// Nothing at or below the reported `durable_lsn` was removed. Known causes:
+    /// the storage lost or reordered writes of an unacknowledged batch; an
+    /// earlier recovery's zeroing was interrupted; the directory was restored
+    /// from a copy taken while the writer was running. The same bytes can also
+    /// come from a zeroed block **inside acknowledged data** — the format cannot
+    /// tell these apart, the records after the hole are erased, and this report
+    /// is the only trace. Compare `durable_lsn` with what you were acknowledged.
+    StaleBytesCleared {
+        /// `base_lsn` of the active segment.
+        segment_base: Lsn,
+        /// Offset of the end of records (where zeroing started).
+        offset: u64,
+        /// Offset of the first non-zero byte found.
+        first_stale: u64,
     },
 }
 
@@ -122,10 +145,24 @@ impl<O: DurabilityObserver> Wal<O> {
     ///
     /// Runs full recovery (§8): it cold-starts an empty directory (creating
     /// `…0001.wal`) or discovers every `*.wal` segment, sorts them by `base_lsn`,
-    /// validates each header, discards an incomplete-header highest-base file left
-    /// by a crash mid-create (§8.4), recovers each segment's record run (§8.2 —
+    /// validates each header, sets aside an incomplete highest-base file left
+    /// by a crash mid-create (§8.4: renamed to `<name>.wal.discarded`, never
+    /// unlinked, and only when everything after its header is zero), recovers each segment's record run (§8.2 —
     /// torn-tail truncation + durable zeroing on the active segment, fatal mid-log
     /// corruption), and verifies cross-segment LSN continuity (§8.1).
+    ///
+    /// When it recovers an existing log it then syncs every retained segment and
+    /// fsyncs the directory **before** it reports `durable_lsn` (§8.1 step 5):
+    /// `open` never reports as durable anything it has not made durable. If one
+    /// of those syncs fails, `open` returns [`FsyncFailed`](WalError::FsyncFailed)
+    /// (or [`Io`](WalError::Io) for the directory) and no handle exists.
+    ///
+    /// Every successful open — cold start or recovery — then fsyncs the
+    /// directory's **parent** as its last sync, so the directory's own entry is
+    /// durable (§8.4.1). That fsync is skipped silently when the directory
+    /// pre-existed and its parent cannot be opened (`PermissionDenied`), or when
+    /// the parent's file system has no directory fsync (`EINVAL`); any other
+    /// failure is [`Io`](WalError::Io).
     pub fn open_with(
         dir: &Path,
         config: WalConfig,
@@ -156,7 +193,10 @@ impl<O: DurabilityObserver> Wal<O> {
             return Err(WalError::InvalidConfig);
         }
 
-        std::fs::create_dir_all(dir)?;
+        // §8.4.1 rule 1: create every missing level top-down, fsyncing each new
+        // level's parent before going on. `dir_existed` drives the tolerated
+        // unopenable-parent case of the parent fsync below.
+        let dir_existed = !create_dir_durable(dir)?;
 
         // Exclusive writer lock for the handle's lifetime (§6.2).
         let lock = OpenOptions::new()
@@ -196,6 +236,17 @@ impl<O: DurabilityObserver> Wal<O> {
         } else {
             Self::recover_all(dir, &bases, config)?
         };
+
+        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
+        // before it returns, as its last sync. After a cold start that is once
+        // the first segment exists and `dir` is fsynced; after a recovery it is
+        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
+        // step 5). The recovery case covers a directory whose own entry was
+        // never made durable: one an earlier `open` cold-started before dying
+        // short of this call, or a log copied in by a restore (§15.6). A
+        // failure here returns `Io` with no handle; a torn-tail truncation that
+        // recovery already made durable stays, which is harmless (D7).
+        fsync_parent_of(dir, dir_existed)?;
 
         let durable_lsn = rec.last_lsn;
         let report = RecoveryReport {
@@ -244,18 +295,29 @@ impl<O: DurabilityObserver> Wal<O> {
         })
     }
 
-    /// §8.4 discard of the incomplete-header highest-base file. If the
-    /// highest-base segment's header does **not** validate, it is either a crash
-    /// mid `segment::create` (header never fully written/synced — and since the
-    /// header is synced *before* any record, such a file holds **no durable
-    /// records**, so discarding it loses nothing) or media corruption of a
-    /// *populated* active segment (fatal, §14.4e). The two are distinguished by
-    /// whether a valid record exists at the first record slot:
-    /// - **no record** ⇒ incomplete create ⇒ unlink it + dir-fsync, drop it from
-    ///   `bases` (the prior segment becomes active; an emptied `bases` ⇒ cold
-    ///   start);
-    /// - **a record present** ⇒ a real segment with a corrupt header ⇒ fatal
-    ///   [`BadSegmentHeader`].
+    /// §8.4: the highest-base file whose header does not validate is either
+    /// the residue of a crash inside `segment::create` (an *incomplete create*)
+    /// or a populated segment with a damaged header. The header is written and
+    /// synced before any record, and `segment::create` leaves everything after
+    /// the header zero, so the two are told apart by the **whole body**
+    /// (audit F10), not by the first record slot:
+    ///
+    /// 1. size 0 ⇒ incomplete create (after `create_new`, before allocation);
+    /// 2. size 1–63 ⇒ fatal [`BadSegmentHeader`](WalError::BadSegmentHeader): a
+    ///    real segment physically truncated into its header (§14.4f);
+    /// 3. size ≥ 64 ⇒ `[64, segment_size)` is read once
+    ///    ([`segment::first_nonzero`]; bytes past a short file's end count as
+    ///    zero, a file longer than `segment_size` is checked up to
+    ///    `segment_size`): all zero ⇒ incomplete create; **any non-zero byte ⇒
+    ///    fatal `BadSegmentHeader`** — the file may hold records, and `open`
+    ///    never deletes or hides what may be data.
+    ///
+    /// An incomplete create is **never unlinked**. It is renamed to
+    /// `<name>.wal.discarded` in the same directory (replacing an older file of
+    /// that name), the directory is fsynced, and the base is dropped from
+    /// `bases` (the prior segment becomes active; an emptied `bases` ⇒ cold
+    /// start). A `.discarded` name is not a segment name: discovery, recovery
+    /// and `checkpoint` never touch it, and it is the operator's to delete.
     ///
     /// A bad header on a *non-highest* (sealed) segment is always fatal (§8.1
     /// step 2) and is handled later in [`recover_all`], not here.
@@ -268,7 +330,8 @@ impl<O: DurabilityObserver> Wal<O> {
             return Ok(());
         };
         let base = Lsn(highest);
-        let path = dir.join(segment::filename_for(base));
+        let name = segment::filename_for(base);
+        let path = dir.join(&name);
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
 
         let mut header = [0u8; HEADER_SIZE as usize];
@@ -282,30 +345,24 @@ impl<O: DurabilityObserver> Wal<O> {
                 {
                     return Ok(());
                 }
-                // A full 64-byte header that does not validate. Discard iff the
-                // file holds no record (a `fallocate`d but not-yet-header-written
-                // create); a populated segment with a corrupt header is fatal
-                // (§14.4e segment-header corruption ⇒ FATAL), not a discard.
-                let mut buf = Vec::new();
-                let first = segment::read_record_at(
-                    &file,
-                    HEADER_SIZE,
-                    config.segment_size,
-                    config.max_record_size,
-                    &mut buf,
-                )?;
-                if matches!(first, segment::ScanOutcome::Record { .. }) {
+                // Rule 3: a full 64-byte header that does not validate. An
+                // incomplete create has nothing but zeros after it; a single
+                // non-zero byte anywhere in the body means this may be a
+                // populated segment whose header was damaged (§14.4e) — fatal,
+                // and the file is left exactly as it is.
+                if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size)?.is_some() {
                     return Err(WalError::BadSegmentHeader);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                // Fewer than 64 bytes on disk. `segment::create` leaves the file
-                // at size 0 (after `create_new`, before `fallocate`) and only ever
-                // jumps to `segment_size` thereafter — so size 0 is a clean
-                // incomplete create (discard), while 1..63 bytes can only be a
-                // real segment physically truncated into its header (§14.4f),
-                // which is fatal `BadSegmentHeader` (the records below 64 are
-                // gone, so this is not a recoverable torn tail).
+                // Rules 1 and 2: fewer than 64 bytes on disk. `segment::create`
+                // leaves the file at size 0 (after `create_new`, before
+                // `fallocate`) and only ever jumps to `segment_size` thereafter
+                // — so size 0 is a clean incomplete create, while 1..63 bytes
+                // can only be a real segment physically truncated into its
+                // header (§14.4f), which is fatal `BadSegmentHeader` (the
+                // records below 64 are gone, so this is not a recoverable torn
+                // tail).
                 if file.metadata()?.len() != 0 {
                     return Err(WalError::BadSegmentHeader);
                 }
@@ -313,10 +370,13 @@ impl<O: DurabilityObserver> Wal<O> {
             Err(e) => return Err(WalError::Io(e)),
         }
 
-        // Incomplete create: unlink and make the unlink durable (dir-fsync), then
-        // drop it so the prior segment (if any) is treated as active.
+        // Incomplete create: set it aside under a name segment discovery does
+        // not match, make the rename durable (dir-fsync), then drop the base so
+        // the prior segment (if any) is treated as active. `rename` replaces an
+        // older `.discarded` file of the same name; if that name is a
+        // directory it fails and `open` returns `Io`.
         drop(file);
-        std::fs::remove_file(&path)?;
+        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
         fsync_dir(dir)?;
         bases.pop();
         Ok(())
@@ -400,8 +460,17 @@ impl<O: DurabilityObserver> Wal<O> {
             }
         }
 
+        let active = active.expect("bases is non-empty ⇒ an active segment was set");
+
+        // §8.1 step 5 (D1, D3, D10): recovery only *read* the records, and it
+        // wrote zeros over the active segment's tail without syncing them
+        // (§8.2.1); nothing so far proves any of it, or the segments' names,
+        // reached stable storage. Make them durable before any `durable_lsn` is
+        // reported.
+        sync_recovered_log(dir, bases, &active)?;
+
         Ok(Recovered {
-            active: active.expect("bases is non-empty ⇒ an active segment was set"),
+            active,
             write_offset,
             last_lsn,
             oldest_lsn,
@@ -481,9 +550,9 @@ impl<O: DurabilityObserver> Wal<O> {
                     self.poisoned = true;
                     return Err(WalError::Io(e));
                 }
-                if segment::sync_data_fully(&self.active).is_err() {
+                if let Err(e) = segment::sync_data_fully(&self.active) {
                     self.poisoned = true;
-                    return Err(WalError::FsyncFailed);
+                    return Err(WalError::FsyncFailed(e));
                 }
                 self.write_offset += (scan - pos) as u64;
                 self.durable_lsn = prefix_last_lsn;
@@ -558,6 +627,11 @@ impl<O: DurabilityObserver> Wal<O> {
 
     /// A streaming replay [`Reader`] starting at `from` (§6).
     ///
+    /// The reader never yields a record above [`durable_lsn`](Wal::durable_lsn)
+    /// as it is when this is called (§15.2). That matters only on a handle
+    /// whose last `commit` failed: the records it wrote and could not sync are
+    /// in the files, and no reader on that handle yields them.
+    ///
     /// `from == Lsn(0)` means "from the beginning". A `from` below the oldest
     /// available LSN is a fatal gap (§15.4) — the needed records were
     /// checkpointed away; never a silent skip.
@@ -584,6 +658,103 @@ impl<O: DurabilityObserver> Wal<O> {
             effective_from,
             self.segment_size,
             self.max_record_size,
+            self.durable_lsn,
+        ))
+    }
+
+    /// A streaming replay [`Reader`] that starts exactly at `pos` — a position
+    /// previously returned by [`Reader::position`] on this log — **without
+    /// scanning the segment prefix** (v7.2, §8.7). Costs one segment-file open
+    /// plus one record read, where [`reader_from`](Wal::reader_from) reads and
+    /// CRC-checks every record of the containing segment below `from`.
+    ///
+    /// For a genuine position it yields exactly what
+    /// `reader_from(pos.next_lsn())` yields, and fails with
+    /// [`ContiguityViolation`](WalError::ContiguityViolation) exactly when that
+    /// would (the records were checkpointed away, §15.4). A position stays valid
+    /// across `append`, `commit`, roll and `checkpoint` on the same handle. After
+    /// closing and reopening the directory, discard every position whose
+    /// `next_lsn()` is above the recovered `durable_lsn + 1`.
+    ///
+    /// Like [`reader_from`](Wal::reader_from), the reader never yields a record
+    /// above the current `durable_lsn` (§15.2).
+    ///
+    /// Any other value (e.g. one from a different log) yields
+    /// [`InvalidPosition`](WalError::InvalidPosition) or a dense (possibly
+    /// empty) run of CRC-valid records starting at `next_lsn` — never a panic,
+    /// never unbounded I/O.
+    /// `InvalidPosition` does not poison the handle.
+    pub fn reader_at(&self, pos: ReaderPos) -> Result<Reader<'_>> {
+        let next = pos.next_lsn;
+
+        // Rule 1 (§8.7): below the retention floor is the same fatal gap as
+        // `reader_from` (§15.4), whatever the rest of the position says.
+        if next < self.oldest_lsn {
+            return Err(WalError::ContiguityViolation);
+        }
+
+        // Rule 2, the segment-base rule: `next_lsn` is the base of live segment
+        // `j` ⇒ start at that segment's first record, exactly as
+        // `reader_from(base_j)` does (which scans no prefix). `segment_base` and
+        // `offset` are ignored, which is what keeps a sealed-segment-end position
+        // valid after `checkpoint` deletes the segment it names.
+        if let Ok(j) = self.segments.binary_search(&next) {
+            let first = File::open(self.dir.join(segment::filename_for(next)))?;
+            return Ok(Reader::new(
+                &self.dir,
+                &self.segments,
+                j,
+                first,
+                next,
+                self.segment_size,
+                self.max_record_size,
+                self.durable_lsn,
+            ));
+        }
+
+        // Rule 3: structural checks.
+        let Ok(i) = self.segments.binary_search(&pos.segment_base) else {
+            return Err(WalError::InvalidPosition);
+        };
+        if pos.offset < HEADER_SIZE || pos.offset > self.segment_size || pos.offset % 8 != 0 {
+            return Err(WalError::InvalidPosition);
+        }
+        // The equal cases were taken by rule 2.
+        if next <= pos.segment_base || self.segments.get(i + 1).is_some_and(|&b| next >= b) {
+            return Err(WalError::InvalidPosition);
+        }
+
+        // Rule 4: one bounded read at `offset` (the reader's own scanner).
+        let file = File::open(self.dir.join(segment::filename_for(pos.segment_base)))?;
+        let mut buf = Vec::new();
+        let ok = match segment::read_record_at(
+            &file,
+            pos.offset,
+            self.segment_size,
+            self.max_record_size,
+            &mut buf,
+        )? {
+            ScanOutcome::Record { lsn, .. } => lsn == next,
+            // A genuine end of log: the active segment, past everything durable.
+            // On a non-poisoned handle the file holds exactly the records
+            // `≤ durable_lsn` (staged records are not in it).
+            ScanOutcome::CleanEnd => i + 1 == self.segments.len() && next > self.durable_lsn,
+            ScanOutcome::Invalid => false,
+        };
+        if !ok {
+            return Err(WalError::InvalidPosition);
+        }
+        Ok(Reader::new_at(
+            &self.dir,
+            &self.segments,
+            i,
+            file,
+            pos,
+            next,
+            self.segment_size,
+            self.max_record_size,
+            self.durable_lsn,
+            buf,
         ))
     }
 
@@ -674,12 +845,170 @@ fn containing_segment_idx(bases: &[Lsn], from: Lsn) -> usize {
     bases.partition_point(|&b| b <= from).saturating_sub(1)
 }
 
+/// §8.1 step 5 — **`open` never reports a `durable_lsn` that covers anything it
+/// has not made durable** (D1, D3). Called once recovery has accepted every
+/// segment of an existing log, before `open` returns:
+/// 1. `sync_data_fully` on **every retained segment**, sealed and active, in
+///    ascending base order — including an active segment that holds no record;
+/// 2. one `fsync` of the WAL directory, so every retained segment's name is
+///    durable.
+///
+/// Why it is needed: recovery accepts whatever it can *read*, and a read is
+/// served from the page cache. Records written by a process that died before
+/// its `fdatasync` returned, a log copied in by a restore (§15.6), a segment a
+/// crashed `roll` created but never fsynced the directory for, and a segment an
+/// empty-prefix roll sealed all look clean and may be on no stable storage.
+///
+/// Unconditional by design. The sync of the active segment is also the **only**
+/// sync of the zeros recovery wrote over its tail (§8.2.1: recovery zeroes
+/// `[X, segment_size)` on every recovering `open` and does not sync it itself),
+/// so it must come after `recover_segment`. A sync changes no byte, so D7
+/// (idempotent recovery) and D12 (sealed-segment immutability) are unaffected.
+///
+/// Errors: a data-sync failure is [`WalError::FsyncFailed`]; failing to reopen a
+/// sealed segment for its sync, or to open or fsync the directory, is
+/// [`WalError::Io`]. No handle exists yet, so nothing is
+/// poisoned and the caller's directory lock is released as `open` returns. After
+/// such a failure the durability of what was being synced is undetermined (§12).
+///
+/// `bases` is non-empty and sorted ascending; `active` is the already-open file
+/// of its last element.
+fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
+    let (_, sealed) = bases.split_last().expect("bases is non-empty");
+    for &base in sealed {
+        // Opened the way recovery opened it a moment ago (read + write), so this
+        // adds no new way to fail and `F_FULLFSYNC` gets a writable descriptor.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(segment::filename_for(Lsn(base))))?;
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+    }
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    fsync_dir(dir)
+}
+
+/// The name an incomplete create is set aside under (§8.4): the segment's own
+/// file name plus `.discarded`. Not a `{20 digits}.wal` name, so
+/// [`segment::parse_base_lsn`] rejects it and nothing in this crate reads,
+/// writes or deletes it again.
+fn discarded_name(segment_file_name: &str) -> String {
+    format!("{segment_file_name}.discarded")
+}
+
 /// `fsync` a directory so a newly-created filename within it is durable (§7.4).
+/// Strict: every error is returned (roll, checkpoint, discard, cold start,
+/// recovery and the creation walk all go through here).
 fn fsync_dir(dir: &Path) -> Result<()> {
     let dir_file = File::open(dir)?;
-    rustix::fs::fsync(&dir_file).map_err(io::Error::from)?;
+    fsync_dir_file(&dir_file)
+}
+
+/// The fsync half of [`fsync_dir`], on an already-open directory. Split out so
+/// the parent fsync of `open` (§8.4.1) can tell "the parent cannot be opened"
+/// apart from "the fsync failed" while issuing the very same call.
+///
+/// On macOS this is `fcntl(F_FULLFSYNC)` — the call [`segment::sync_data_fully`]
+/// uses — because a plain `fsync` does not flush the drive cache there (§8.3,
+/// audit F8). Everywhere else it is `fsync`, unchanged.
+#[cfg(not(target_os = "macos"))]
+fn fsync_dir_file(dir_file: &File) -> Result<()> {
+    rustix::fs::fsync(dir_file).map_err(io::Error::from)?;
     Ok(())
 }
+
+/// See the non-macOS variant above.
+#[cfg(target_os = "macos")]
+fn fsync_dir_file(dir_file: &File) -> Result<()> {
+    rustix::fs::fcntl_fullfsync(dir_file).map_err(io::Error::from)?;
+    Ok(())
+}
+
+/// The directory that holds `path`'s own entry (§8.4.1 rule 4), or `None` for
+/// the filesystem root, which has no parent. Lexical: the parent of a bare
+/// relative name is `.`; a path with no final name (`.`, `a/..`, the empty
+/// path) is held by `<path>/..`.
+pub(crate) fn parent_dir_of(path: &Path) -> Option<PathBuf> {
+    match path.parent() {
+        Some(p) if path.file_name().is_some() => Some(if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }),
+        // `/` (or a bare prefix): nothing above it.
+        None if path.has_root() => None,
+        // `.`, `..`, `a/..`, ``: no final name component to take a parent of.
+        _ => Some(path.join("..")),
+    }
+}
+
+/// §8.4.1 rule 1: the durable replacement for `create_dir_all`. Creates each
+/// missing level of `dir` top-down and fsyncs **that level's parent** before
+/// creating the next, so the new name is durable before anything is put inside
+/// it. Returns `true` iff this call created `dir` itself. Any failure —
+/// including a parent that cannot be opened for the fsync — is an error: no
+/// tolerance applies to a level this call created.
+fn create_dir_durable(dir: &Path) -> Result<bool> {
+    if dir.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // A missing ancestor: create it (durably) first, then this level.
+            match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => {
+                    create_dir_durable(p)?;
+                }
+                _ => return Err(WalError::Io(e)),
+            }
+            match std::fs::create_dir(dir) {
+                Ok(()) => {}
+                // Lost a race with another creator: not a level this call made.
+                Err(_) if dir.is_dir() => return Ok(false),
+                Err(e) => return Err(WalError::Io(e)),
+            }
+        }
+        // Already there (the steady state): nothing created, nothing to fsync.
+        Err(_) if dir.is_dir() => return Ok(false),
+        Err(e) => return Err(WalError::Io(e)),
+    }
+    if let Some(parent) = parent_dir_of(dir) {
+        fsync_dir(&parent)?;
+    }
+    Ok(true)
+}
+
+/// §8.4.1 rules 2 and 3: fsync the parent of `dir`, the last sync of every
+/// successful `open` (cold start or recovery). Two failures are tolerated, and
+/// only here:
+///
+/// - `dir` already existed when this `open` started (`dir_existed`) and its
+///   parent cannot be **opened** (`PermissionDenied`): a pre-provisioned
+///   directory under a parent the process cannot read is the deployment's
+///   responsibility. A recovered directory always pre-existed.
+/// - the `fsync` of the opened parent returns exactly `EINVAL`: the parent's
+///   file system has no directory fsync (squashfs, erofs, procfs, sysfs), so
+///   nothing more can be done. The skip is silent.
+///
+/// Every other failure is returned as [`WalError::Io`].
+fn fsync_parent_of(dir: &Path, dir_existed: bool) -> Result<()> {
+    let Some(parent) = parent_dir_of(dir) else {
+        return Ok(());
+    };
+    let parent_file = match File::open(&parent) {
+        Ok(f) => f,
+        Err(e) if dir_existed && e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(e) => return Err(WalError::Io(e)),
+    };
+    match fsync_dir_file(&parent_file) {
+        Err(WalError::Io(e)) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+        other => other,
+    }
+}
+
+/// `EINVAL` as [`io::Error::raw_os_error`] reports it.
+const EINVAL: i32 = rustix::io::Errno::INVAL.raw_os_error();
 
 #[cfg(test)]
 mod tests {
@@ -1095,12 +1424,20 @@ mod tests {
         // header — the torn-create signature.
         segment::create(dir.path(), Lsn(3), cfg().segment_size).unwrap();
         clobber_header(dir.path(), Lsn(3));
+        let original = std::fs::read(dir.path().join(segment::filename_for(Lsn(3)))).unwrap();
         let (wal, report) = Wal::open(dir.path(), cfg()).unwrap();
         assert_eq!(report.durable_lsn, Lsn(2));
         assert_eq!(wal.segments, vec![Lsn(1)]);
         assert!(
             !dir.path().join(segment::filename_for(Lsn(3))).exists(),
             "the incomplete highest-base file must be unlinked"
+        );
+        // Audit F10: gone under its segment name because it was renamed aside,
+        // not unlinked — the bytes are still there.
+        assert_eq!(
+            std::fs::read(discarded_path(dir.path(), Lsn(3))).unwrap(),
+            original,
+            "the incomplete create must be kept as <name>.wal.discarded with its bytes"
         );
     }
 
@@ -1773,16 +2110,24 @@ mod tests {
         let d2 = tmp();
         segment::create(d2.path(), Lsn(n), cfg().segment_size).unwrap();
         clobber_header(d2.path(), Lsn(n));
+        let original = std::fs::read(d2.path().join(segment::filename_for(Lsn(n)))).unwrap();
         let (_, r) = Wal::options().seed(Lsn(9)).open(d2.path(), cfg()).unwrap();
         assert_eq!((r.oldest_lsn, r.durable_lsn), (Lsn(9), Lsn(8)));
         assert_eq!(wal_files(d2.path()), vec![format!("{:020}.wal", 9)]);
+        // Audit F10: the torn create was renamed aside, not unlinked.
+        assert_eq!(
+            std::fs::read(discarded_path(d2.path(), Lsn(n))).unwrap(),
+            original
+        );
     }
 
     #[test]
     fn v7_crash_before_dir_fsync_recovers() {
         // Crash after the header is synced but before the dir-fsync: either the
         // dirent survived (a valid empty segment at N ⇒ adopted as the empty
-        // active segment, durable = N − 1, and authoritative over any seed) or
+        // active segment — the adoption is now followed by a sync of the segment
+        // and a directory fsync, §8.1 step 5, so its name is durable before
+        // anything is committed into it — durable = N − 1, and authoritative over any seed) or
         // it was lost (empty dir ⇒ cold start at the seed). Both are valid D9
         // outcomes; neither holds a durable record.
         let n = 64u64;
@@ -1817,6 +2162,316 @@ mod tests {
         assert_eq!(
             replay(&wal, Lsn(0)),
             vec![(900, b"a".to_vec()), (901, b"b".to_vec())]
+        );
+    }
+
+    // ----- audit F10: the incomplete highest segment is checked whole and set
+    // aside, never unlinked (§8.4) -----
+
+    /// Where §8.4 sets an incomplete create aside.
+    fn discarded_path(dir: &Path, base: Lsn) -> PathBuf {
+        dir.join(format!("{}.discarded", segment::filename_for(base)))
+    }
+
+    /// `segment::first_nonzero` reads 64 KiB chunks, so a body that one chunk
+    /// covers cannot tell a whole-body check from a first-chunk one. Four
+    /// chunks: `[64, 65600)`, `[65600, 131136)`, `[131136, 196672)`,
+    /// `[196672, 262144)`.
+    fn big_cfg() -> WalConfig {
+        WalConfig {
+            segment_size: 4 * 64 * 1024,
+            max_record_size: 4096,
+        }
+    }
+
+    /// A log for the F10 tests under `big_cfg()`: segment 1 holding records
+    /// 1–2, and a highest-base file at 3 with a valid-size, all-zero body and a
+    /// header whose magic is clobbered. Returns the path of the base-3 file.
+    fn f10_log(dir: &Path) -> PathBuf {
+        let size = big_cfg().segment_size;
+        let f = segment::create(dir, Lsn(1), size).unwrap();
+        let mut buf = Vec::new();
+        let mut offset = HEADER_SIZE;
+        for (i, p) in [b"a", b"b"].iter().enumerate() {
+            buf.clear();
+            let framed = record::encode_into(&mut buf, Lsn(1 + i as u64), *p);
+            f.write_all_at(&buf, offset).unwrap();
+            offset += framed as u64;
+        }
+        f.sync_data().unwrap();
+        segment::create(dir, Lsn(3), size).unwrap();
+        clobber_header(dir, Lsn(3));
+        dir.join(segment::filename_for(Lsn(3)))
+    }
+
+    fn write_at(path: &Path, bytes: &[u8], offset: u64) {
+        let f = OpenOptions::new().write(true).open(path).unwrap();
+        f.write_all_at(bytes, offset).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    /// Every name in `dir`, sorted (segments, `LOCK`, set-aside files).
+    fn all_files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `open` must fail with `BadSegmentHeader` and leave the base-3 file
+    /// exactly as it was: same name, same bytes, nothing set aside.
+    fn assert_f10_fatal_and_untouched(dir: &Path, seg3: &Path, what: &str) {
+        let before = std::fs::read(seg3).unwrap();
+        let names = all_files(dir);
+        let r = Wal::open(dir, big_cfg());
+        assert!(
+            matches!(r, Err(WalError::BadSegmentHeader)),
+            "{what}: a highest-base file with a bad header and a non-zero byte after it \
+             may be a populated segment — open must fail with BadSegmentHeader, got {:?}",
+            r.as_ref().map(|(_, rep)| rep.durable_lsn)
+        );
+        drop(r);
+        assert!(
+            seg3.exists(),
+            "{what}: the file must keep its name (not unlinked, not renamed)"
+        );
+        assert!(
+            !discarded_path(dir, Lsn(3)).exists(),
+            "{what}: a file that may hold data must not be set aside"
+        );
+        assert!(
+            std::fs::read(seg3).unwrap() == before,
+            "{what}: the file's bytes must be untouched"
+        );
+        // Only `LOCK` may have appeared.
+        let mut after = all_files(dir);
+        after.retain(|n| n != "LOCK");
+        let mut names = names;
+        names.retain(|n| n != "LOCK");
+        assert_eq!(after, names, "{what}: directory contents");
+    }
+
+    #[test]
+    fn o3a_bad_header_with_a_valid_record_at_a_later_offset_is_fatal() {
+        // Header invalid, first record slot zero, a CRC-valid record further
+        // in (third 64 KiB chunk). Before F10 only the first slot was examined
+        // and this file was unlinked.
+        let dir = tmp();
+        let seg3 = f10_log(dir.path());
+        let mut rec = Vec::new();
+        record::encode_into(&mut rec, Lsn(3), b"a record that must not be deleted");
+        let at = HEADER_SIZE + 2 * 64 * 1024 + 4096;
+        write_at(&seg3, &rec, at);
+        // Anti-vacuity: the first slot is empty and the planted record decodes.
+        let mut buf = Vec::new();
+        let f = File::open(&seg3).unwrap();
+        assert!(matches!(
+            segment::read_record_at(&f, HEADER_SIZE, big_cfg().segment_size, 4096, &mut buf)
+                .unwrap(),
+            ScanOutcome::CleanEnd
+        ));
+        assert!(matches!(
+            segment::read_record_at(&f, at, big_cfg().segment_size, 4096, &mut buf).unwrap(),
+            ScanOutcome::Record { lsn: Lsn(3), .. }
+        ));
+        drop(f);
+        assert_f10_fatal_and_untouched(dir.path(), &seg3, "O3a");
+    }
+
+    #[test]
+    fn o3b_bad_header_with_a_nonzero_last_byte_is_fatal() {
+        // The last byte of the segment (fourth chunk of the verify read).
+        let dir = tmp();
+        let seg3 = f10_log(dir.path());
+        write_at(&seg3, &[0x01], big_cfg().segment_size - 1);
+        assert_f10_fatal_and_untouched(dir.path(), &seg3, "O3b (last byte)");
+    }
+
+    #[test]
+    fn o3b_bad_header_with_a_nonzero_byte_in_a_middle_chunk_is_fatal() {
+        // A byte in a middle chunk (the third).
+        let dir = tmp();
+        let seg3 = f10_log(dir.path());
+        write_at(&seg3, &[0x80], HEADER_SIZE + 2 * 64 * 1024 + 5);
+        assert_f10_fatal_and_untouched(dir.path(), &seg3, "O3b (middle chunk)");
+    }
+
+    #[test]
+    fn o3c_bad_header_with_a_zero_body_is_set_aside_not_unlinked() {
+        let dir = tmp();
+        let seg3 = f10_log(dir.path());
+        let original = std::fs::read(&seg3).unwrap();
+        assert_eq!(original.len() as u64, big_cfg().segment_size);
+        assert!(original[HEADER_SIZE as usize..].iter().all(|&b| b == 0));
+
+        let (wal, report) = Wal::open(dir.path(), big_cfg()).unwrap();
+        assert_eq!(report.durable_lsn, Lsn(2));
+        assert_eq!(report.oldest_lsn, Lsn(1));
+        assert_eq!(wal.segments, vec![Lsn(1)]);
+        assert_eq!(
+            replay(&wal, Lsn(0)),
+            vec![(1, b"a".to_vec()), (2, b"b".to_vec())]
+        );
+        drop(wal);
+        assert!(!seg3.exists(), "no longer a segment name");
+        let aside = discarded_path(dir.path(), Lsn(3));
+        assert!(
+            aside.exists(),
+            "O3c: the incomplete create must be renamed to <name>.wal.discarded, not unlinked"
+        );
+        assert!(
+            std::fs::read(&aside).unwrap() == original,
+            "O3c: the set-aside file holds the original bytes"
+        );
+        assert_eq!(
+            all_files(dir.path()),
+            vec![
+                "00000000000000000001.wal".to_string(),
+                "00000000000000000003.wal.discarded".to_string(),
+                "LOCK".to_string(),
+            ]
+        );
+
+        // A second open is clean and does not touch the set-aside file.
+        let meta = std::fs::metadata(&aside).unwrap();
+        let (wal, report) = Wal::open(dir.path(), big_cfg()).unwrap();
+        assert_eq!(report.durable_lsn, Lsn(2));
+        assert_eq!(report.tail_state, TailState::Clean);
+        assert_eq!(report.segments_scanned, 1);
+        drop(wal);
+        let meta2 = std::fs::metadata(&aside).unwrap();
+        assert!(std::fs::read(&aside).unwrap() == original);
+        assert_eq!(meta.modified().unwrap(), meta2.modified().unwrap());
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta.ino(), meta2.ino(), "the same file, not a new one");
+            assert_eq!(meta.ctime_nsec(), meta2.ctime_nsec());
+            assert_eq!(meta.ctime(), meta2.ctime());
+        }
+    }
+
+    #[test]
+    fn o3d_zero_length_highest_file_is_renamed_not_unlinked() {
+        let dir = tmp();
+        fab_segment(dir.path(), Lsn(1), &[b"a", b"b"]);
+        File::create(dir.path().join(segment::filename_for(Lsn(3)))).unwrap();
+        let (wal, report) = Wal::open(dir.path(), cfg()).unwrap();
+        assert_eq!(report.durable_lsn, Lsn(2));
+        assert_eq!(wal.segments, vec![Lsn(1)]);
+        drop(wal);
+        assert!(!dir.path().join(segment::filename_for(Lsn(3))).exists());
+        let aside = discarded_path(dir.path(), Lsn(3));
+        assert!(
+            aside.exists(),
+            "O3d: a size-0 highest file is renamed to <name>.wal.discarded, not unlinked"
+        );
+        assert_eq!(std::fs::metadata(&aside).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn o3e_an_older_discarded_file_of_the_same_name_is_replaced() {
+        let dir = tmp();
+        let seg3 = f10_log(dir.path());
+        let aside = discarded_path(dir.path(), Lsn(3));
+        std::fs::write(&aside, b"an older set-aside file").unwrap();
+        let original = std::fs::read(&seg3).unwrap();
+        let (_, report) = Wal::open(dir.path(), big_cfg()).unwrap();
+        assert_eq!(report.durable_lsn, Lsn(2));
+        assert!(!seg3.exists());
+        assert!(
+            std::fs::read(&aside).unwrap() == original,
+            "O3e: the older .discarded file is replaced by the newly set-aside one"
+        );
+    }
+
+    #[test]
+    fn o3e_a_directory_in_the_way_fails_open_with_io() {
+        // The stated limit: `<name>.wal.discarded` exists as a directory ⇒ the
+        // rename fails ⇒ `Io`; nothing is deleted.
+        let dir = tmp();
+        let seg3 = f10_log(dir.path());
+        std::fs::create_dir(discarded_path(dir.path(), Lsn(3))).unwrap();
+        let original = std::fs::read(&seg3).unwrap();
+        let r = Wal::open(dir.path(), big_cfg());
+        assert!(
+            matches!(r, Err(WalError::Io(_))),
+            "expected Io, got {:?}",
+            r.as_ref().map(|(_, rep)| rep.durable_lsn)
+        );
+        assert!(std::fs::read(&seg3).unwrap() == original);
+    }
+
+    #[test]
+    fn o3f_roll_to_the_same_base_and_checkpoint_leave_the_discarded_file_alone() {
+        // tiny_cfg: two 200-byte records (224 framed) fill a segment's 448
+        // usable bytes, so record 3 forces a roll to base 3 — the very name the
+        // set-aside file had.
+        let dir = tmp();
+        let p = |b: u8| vec![b; 200];
+        {
+            let (mut wal, _) = Wal::open(dir.path(), tiny_cfg()).unwrap();
+            wal.append(&p(1)).unwrap();
+            wal.append(&p(2)).unwrap();
+            assert_eq!(wal.commit().unwrap(), Lsn(2));
+            assert_eq!(wal.segments, vec![Lsn(1)]);
+        }
+        // A crashed roll: a full-size, all-zero file at base 3 with a torn
+        // header (non-zero bytes in the header only).
+        let seg3 = dir.path().join(segment::filename_for(Lsn(3)));
+        let mut torn = vec![0u8; tiny_cfg().segment_size as usize];
+        torn[..8].copy_from_slice(b"WAL\0SEG1");
+        std::fs::write(&seg3, &torn).unwrap();
+
+        let aside = discarded_path(dir.path(), Lsn(3));
+        let (mut wal, report) = Wal::open(dir.path(), tiny_cfg()).unwrap();
+        assert_eq!(report.durable_lsn, Lsn(2));
+        assert!(std::fs::read(&aside).unwrap() == torn);
+        assert!(!seg3.exists());
+
+        // The roll recreates `…0003.wal` (`create_new` must not collide).
+        assert_eq!(wal.append(&p(3)).unwrap(), Lsn(3));
+        assert_eq!(wal.commit().unwrap(), Lsn(3));
+        assert_eq!(wal.segments, vec![Lsn(1), Lsn(3)]);
+        assert!(seg3.exists(), "the roll created a real segment at base 3");
+        assert!(
+            std::fs::read(&aside).unwrap() == torn,
+            "O3f: the roll must not touch the set-aside file"
+        );
+
+        // Checkpoint deletes segment 1 and nothing else.
+        wal.checkpoint(Lsn(2)).unwrap();
+        assert_eq!(wal.segments, vec![Lsn(3)]);
+        assert_eq!(
+            all_files(dir.path()),
+            vec![
+                "00000000000000000003.wal".to_string(),
+                "00000000000000000003.wal.discarded".to_string(),
+                "LOCK".to_string(),
+            ],
+            "O3f: checkpoint removes whole segments only"
+        );
+        assert!(std::fs::read(&aside).unwrap() == torn);
+        drop(wal);
+
+        // A reopen ignores the set-aside file: it is not a segment.
+        let (wal, report) = Wal::open(dir.path(), tiny_cfg()).unwrap();
+        assert_eq!((report.oldest_lsn, report.durable_lsn), (Lsn(3), Lsn(3)));
+        assert_eq!(report.segments_scanned, 1);
+        assert_eq!(replay(&wal, Lsn(0)), vec![(3, p(3))]);
+        assert!(std::fs::read(&aside).unwrap() == torn);
+    }
+
+    #[test]
+    fn o3_discarded_names_are_not_segment_names() {
+        assert_eq!(
+            segment::parse_base_lsn("00000000000000000003.wal.discarded"),
+            None
+        );
+        assert_eq!(
+            discarded_name(&segment::filename_for(Lsn(3))),
+            "00000000000000000003.wal.discarded"
         );
     }
 

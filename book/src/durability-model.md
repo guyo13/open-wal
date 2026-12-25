@@ -106,7 +106,10 @@ permanent gap.
 
 So there is exactly one policy. On any `write`/`fdatasync` failure:
 
-- The failing `commit` returns an error (`FsyncFailed` or `Io`).
+- The failing `commit` returns an error (`FsyncFailed` or `Io`). `FsyncFailed`
+  carries the operating system's error (`WalError::FsyncFailed(e)`; it is also
+  the error's `source()`), so you can log the errno. Whatever the errno says,
+  the handle is not usable again.
 - `durable_lsn` keeps whatever earlier segments in the batch achieved — it is
   monotonic and never lies.
 - The handle is **poisoned**: every subsequent `append`/`commit`/`checkpoint`
@@ -116,6 +119,13 @@ The only way forward is to drop the handle and `Wal::open` afresh — recovery
 truncates any torn tail and hands you an honest durable state to rebuild from.
 Treat a poisoned handle as "this process's writer is done", not as an error to
 swallow.
+
+`Wal::open` syncs too — it makes a recovered log durable before it reports
+`durable_lsn` (see [Recovery](recovery.md#what-open-does)) — and that sync can
+fail the same way. There is no handle to poison then: `open` just returns
+`FsyncFailed` (or `Io`), and the same caution applies. A later `open` that
+succeeds does not prove the earlier data reached the disk; treat the storage as
+suspect rather than retrying until it works.
 
 ## What this buys you
 

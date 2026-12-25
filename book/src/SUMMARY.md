@@ -9,5 +9,6 @@
 - [Checkpointing and retention](checkpointing.md)
 - [Single-writer by construction](single-writer.md)
 - [External readers, backup, and replication](external-access.md)
+- [Replication: operating a primary and its replicas](replication.md)
 - [The on-disk format](on-disk-format.md)
 - [FAQ and gotchas](faq.md)

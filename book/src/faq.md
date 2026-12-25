@@ -58,6 +58,17 @@ error cases are different: `TornMidLog` / `Corruption` mean acknowledged data
 is damaged mid-log, and recovery deliberately refuses to continue. See
 [Recovery](recovery.md#torn-tail-vs-mid-log-corruption--the-crucial-distinction).
 
+### Recovery says `StaleBytesCleared { .. }` — did I lose data?
+
+Not necessarily, and the WAL cannot tell you. It means non-zero bytes followed
+the end of the records in the active segment and were erased; nothing at or
+below the reported `durable_lsn` was removed. Usually those bytes were the
+remains of a batch that was never acknowledged, or of an interrupted earlier
+recovery. But a block of zeros in the middle of acknowledged records looks the
+same on disk. Compare `durable_lsn` with the last LSN you were acknowledged:
+if it is not lower, carry on. See
+[Recovery](recovery.md#stalebytescleared--what-it-means-for-an-operator).
+
 ### Can I put JSON / protobuf / bincode in records? What about compression?
 
 Yes — payloads are opaque bytes and the WAL never interprets them. The only

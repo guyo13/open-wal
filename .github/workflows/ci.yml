@@ -179,6 +179,59 @@ jobs:
       - name: dir-fsync presence (correct issues it per roll; inject does not)
         run: scripts/m8/dirfsync-presence.sh
 
+  parent-dirfsync-presence:
+    # §8.4.1 F2 (PRIMARY): the deterministic, FS-independent regression guard for
+    # the parent-directory fsyncs `open` issues: for each level it creates, after a
+    # cold start, and after recovering an existing log. Straces five cases (missing
+    # nested path / pre-existing empty directory / reopen / EINVAL cold start /
+    # EINVAL reopen) and checks the order and target of every mkdir and fsync:
+    # each created level's parent is fsynced before the next level and before the
+    # first segment exists; every cold start and every reopen fsyncs dir's parent
+    # exactly once, after dir; an EINVAL from that fsync (a /proc/self/fd parent)
+    # is tolerated. Syscall presence, not a power-loss proof (a
+    # behavioural test would very likely be masked by journaling, as §14.4d's
+    # was). Needs only strace + python3; a missing strace FAILS the script.
+    name: §8.4.1 parent dir-fsync presence (strace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install strace
+        run: sudo apt-get update -y && sudo apt-get install -y strace
+      - name: parent dir-fsync presence (created levels, cold start, exactly one on reopen, EINVAL tolerated)
+        run: scripts/m8/parent-dirfsync-presence.sh
+
+  open-sync-presence:
+    # §8.1 step 5 / §14.4i K2 (PRIMARY for the syscalls): when `open` recovers an
+    # existing log it must sync every retained segment and fsync the WAL directory
+    # before it reports `durable_lsn` (D1, D3). Straces an `open` that recovers and
+    # does nothing else, over a three-segment log and over a log whose active
+    # segment is empty: exactly one fdatasync on each `.wal`, exactly one fsync of
+    # the directory, no pwrite64 on any SEALED `.wal`; over a torn-tail log (the
+    # sync is unconditional), the §8.4 discard path and a log whose sealed segments
+    # have slack; plus a cold-start control whose syncs and writes must be what
+    # they were before the rule. §8.2.1 / §14.4j N4 (D10): in every reopen case the
+    # ACTIVE segment is zeroed from the end of records to segment_size, also when
+    # that tail is already zero, and its one fdatasync follows the last pwrite64. Every reopen case also asserts
+    # §8.4.1 rule 3: exactly one fsync of dir's PARENT, as the last sync of `open`
+    # (after every `.wal` sync and after the last fsync of dir). The data half also has a
+    # behavioural power-loss test (K1, in the LazyFS gate); the directory fsync is
+    # guarded here only (LazyFS does not model metadata loss). Needs only strace +
+    # python3; a missing strace FAILS the script.
+    name: §8.1 open-sync presence (strace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install strace
+        run: sudo apt-get update -y && sudo apt-get install -y strace
+      - name: open-sync presence (active tail zeroed to EOF, then one sync per recovered segment + one dir fsync, then one parent fsync last; cold start unchanged)
+        run: scripts/m8/open-sync-presence.sh
+
   book:
     # User-facing documentation (book/). `mdbook build` catches broken SUMMARY
     # entries and malformed chapters; the *code* in the book is verified
@@ -195,3 +248,130 @@ jobs:
           mdbook-version: "0.5.3"
       - name: mdbook build
         run: mdbook build book
+
+  # ---------------------------------------------------------------------------
+  # open-wal-replica (crates/open-wal-replica) — NEW jobs; the open-wal jobs above
+  # are unchanged and still build/test only the root package (the workspace's
+  # default member). Formatting of this member is already covered by the `lint`
+  # job's `cargo fmt --all -- --check`.
+  # ---------------------------------------------------------------------------
+  replica:
+    name: replica — test + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy -p open-wal-replica --all-targets -- -D warnings
+      - name: test
+        run: cargo test -p open-wal-replica
+
+  replica-msrv:
+    name: replica — MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85.0
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: cargo check -p open-wal-replica --all-targets --locked
+
+  replica-harness:
+    # RM7a (replica spec §15.5, §15.8; kickoff I): the multi-process harness.
+    # Real `repl_primary` / `repl_replica` processes behind a loopback fault
+    # proxy, an end-of-run validator on the stopped directories. Per-PR and
+    # BLOCKING: the bounce matrix (target x fault x phase, every phase
+    # observed), the SIGKILL matrices, wire corruption, partition, mid-frame
+    # cut, the archive under a lag policy, and the negative controls N1, N3,
+    # N4, N5. N2 is its own build (a receiver that ACKs before commit) and its
+    # own step. No root, no tc, no iptables, no FUSE. INCONCLUSIVE is never
+    # PASS: a cell whose phase was not observed fails the job.
+    # NOT covered here (RM7b): power loss (LazyFS), the EIO split-batch
+    # failure, replica poison, a driven re-seed.
+    name: replica — multi-process harness (§15.8, RM7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy -p open-wal-replica-harness --all-targets -- -D warnings
+      - name: clippy (N2 build)
+        run: cargo clippy -p open-wal-replica-harness --all-targets --features inject_ack_before_commit -- -D warnings
+      - name: test (runs A–E, N1, N3, N4, N5)
+        run: cargo test -p open-wal-replica-harness -- --nocapture
+      - name: N2 — ACK before commit must FAIL rule 3
+        run: cargo test -p open-wal-replica-harness --features inject_ack_before_commit --test n2 -- --nocapture
+      - name: Upload evidence (and the directories of any failed run)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-harness-evidence
+          path: target/tmp/rm7a
+          if-no-files-found: warn
+          retention-days: 14
+
+  replica-harness-msrv:
+    name: replica — harness MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85.0
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: cargo check -p open-wal-replica-harness --all-targets --locked
+
+  replica-loom:
+    # RM2 GATE (§15.7): loom model-checks the shipper ring — L1 visibility,
+    # L2 never-ahead, L3 slot reuse, L4 eviction, L5 no lost wakeup, L6 SPMC —
+    # and, since RM3, the late re-attach (L7 / L7b) and the §9.3 request slot
+    # (L8 / L8b), driving the crate's production `ring` and `slot` compiled
+    # against loom's primitives (the `cfg(loom)` swap in src/sync.rs). Per-PR and BLOCKING: a loom failure
+    # is a real concurrency bug. `--release` only for speed (the models are
+    # identical); a separate target dir keeps the `--cfg loom` build from
+    # invalidating the normal one. Each §15.7.5 mutation was shown to fail its
+    # model (recorded in crates/open-wal-replica/CLAUDE.md).
+    name: replica — loom ring gate (§15.7 L1–L8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: loom
+      - name: loom L1–L8
+        env:
+          RUSTFLAGS: --cfg loom
+          CARGO_TARGET_DIR: target/loom
+        run: cargo test -p open-wal-replica --test loom_ring --release
+
+  replica-reseed-dirops:
+    # RM4 E9 (replica spec §10.1): `Receiver::open_seeded`'s directory
+    # operations are durable and ordered. Straces a set-aside run and a
+    # missing-directory run and checks, from the trace: the WAL's LOCK
+    # descriptor is closed before the rename; the parent directory is fsynced
+    # after the rename and after each mkdir, before the first segment file is
+    # created. Per-PR and BLOCKING; the script exits 77 (red) if strace is
+    # missing — a skip is not a pass.
+    name: replica — §10.1 directory ops (strace, E9)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install strace
+        run: sudo apt-get update -y && sudo apt-get install -y strace
+      - name: E9 directory-operation order
+        run: scripts/replica/reseed-dirops.sh

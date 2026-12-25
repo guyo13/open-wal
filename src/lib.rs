@@ -24,6 +24,9 @@
 //! open-time [`OpenOptions`] builder ([`Wal::options`] — a cold-start `seed` and
 //! an `observer`), the live [`Wal::oldest_lsn`] retention floor, and a
 //! [`Wal::reader_from`] that seeks straight to the segment containing `from`.
+//! **Spec v7.2** adds a resumable reader position: [`Reader::position`] reports
+//! where a reader is as an opaque [`ReaderPos`], and [`Wal::reader_at`] starts a
+//! later reader exactly there without rescanning the segment prefix.
 
 // This is an embeddable library; every public item must be documented. With
 // CI's `clippy -D warnings`, an undocumented public item fails the build.
@@ -35,6 +38,10 @@ mod error;
 mod lsn;
 mod observer;
 mod options;
+#[cfg(test)]
+mod parent_dir_tests;
+#[cfg(test)]
+mod position_tests;
 mod reader;
 mod record;
 mod recovery;
@@ -47,7 +54,7 @@ pub use error::{Result, WalError};
 pub use lsn::Lsn;
 pub use observer::{DurabilityObserver, NullObserver};
 pub use options::OpenOptions;
-pub use reader::Reader;
+pub use reader::{Reader, ReaderPos};
 pub use wal::{RecoveryReport, TailState, Wal};
 
 /// Internal hooks exposed **only** under the `fuzzing` feature for the M9
@@ -191,12 +198,31 @@ pub mod fuzzing {
         reader.open_segment_base()
     }
 
+    /// §14.2 P10 (v7.2 §8.7): build a [`ReaderPos`](crate::ReaderPos) from
+    /// arbitrary fields. The public API has no such constructor — a real
+    /// position only comes from [`Reader::position`](crate::Reader::position) —
+    /// so this is how the property test hands `reader_at` forged positions.
+    #[must_use]
+    pub fn reader_pos(segment_base: u64, offset: u64, next_lsn: u64) -> crate::ReaderPos {
+        crate::ReaderPos::from_parts(Lsn(segment_base), offset, Lsn(next_lsn))
+    }
+
+    /// §14.2 P10 (v7.2): the `(segment_base, offset, next_lsn)` fields of a
+    /// position, so the property test can perturb a real one. An input to the
+    /// test's *generator* only — never its oracle.
+    #[must_use]
+    pub fn reader_pos_parts(pos: &crate::ReaderPos) -> (u64, u64, u64) {
+        let (base, offset, next) = pos.parts();
+        (base.0, offset, next.0)
+    }
+
     /// Run the **real** production `recover_segment` (§8.2) over one open segment
     /// `file` and return its classification. Used only by the §14.9 differential
     /// tester to compare production against an independent reference parser.
     ///
-    /// NOTE: on a torn tail this performs the production durable zeroing of
-    /// `[offset, EOF)` (§8.2.1) as a side effect — so the differential must pass
+    /// NOTE: on a torn tail, and on every clean end of an active segment, this
+    /// performs the production zeroing of `[offset, EOF)` (§8.2.1) as a side
+    /// effect (not synced: no caller here can observe durability) — so the differential must pass
     /// production its **own** copy of the segment file and read the classification
     /// from this return value, never re-derive it from the mutated file.
     #[must_use]
@@ -213,7 +239,9 @@ pub mod fuzzing {
         match crate::recovery::recover_segment(file, base, is_active, segment_size, max_record_size)
         {
             Ok(rec) => match rec.tail_state {
-                TailState::Clean => SegClass::Clean {
+                // A clean end is a clean end for the classifier, whether or not
+                // stale bytes followed it (kickoff N).
+                TailState::Clean | TailState::StaleBytesCleared { .. } => SegClass::Clean {
                     max_lsn: rec.max_lsn.0,
                 },
                 TailState::TruncatedAt { offset, .. } => SegClass::Truncated {
