@@ -4,7 +4,7 @@ name: Fuzz (M9)
 # per-PR (the per-PR lane runs a short smoke in ci.yml). This is the same honest
 # stopgap as the LazyFS / dm-flakey gates: the §14.13 release gate is "≥ 24
 # CPU-hours PER TARGET accumulated since that target's last parser/format change
-# (per target: F1 recovery 48b6c61, F3 structure d844d5f, F2 decode and F4 model
+# (per target: F1 recovery f190a8a, F3 structure d844d5f, F2 decode and F4 model
 # 2b198e7 — see fuzz/README.md), zero outstanding
 # crashes, bounded-scan counter never exceeded", which a hosted runner's short
 # nightly slice does NOT meet — so a green run here is CONTINGENT, not the gate.
@@ -65,7 +65,7 @@ jobs:
           MAX_TOTAL_TIME: ${{ github.event.inputs.max_total_time || '300' }}
         run: |
           echo "::notice::Fuzzing '${{ matrix.target }}' for ${MAX_TOTAL_TIME}s."
-          echo "::warning::Time-boxed CONTINGENT run, NOT the §14.13 release gate (>= 24 CPU-hours PER TARGET since that target's last format change: F1 recovery 48b6c61, F3 structure d844d5f, F2 decode and F4 model 2b198e7). Green here does not satisfy the gate; a crash is a real bug."
+          echo "::warning::Time-boxed CONTINGENT run, NOT the §14.13 release gate (>= 24 CPU-hours PER TARGET since that target's last format change: F1 recovery f190a8a, F3 structure d844d5f, F2 decode and F4 model 2b198e7). Green here does not satisfy the gate; a crash is a real bug."
           cargo +nightly fuzz run "${{ matrix.target }}" --target x86_64-unknown-linux-gnu -- -max_total_time="${MAX_TOTAL_TIME}" -rss_limit_mb=4096
       - name: Upload corpus + crash artifacts
         if: always()
