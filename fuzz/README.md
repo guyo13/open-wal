@@ -28,7 +28,7 @@ cargo +nightly fuzz run recovery -- -runs=100000
 # Long run (the §14.13 release gate: >= 24 CPU-hours PER TARGET, zero crashes,
 # bounded-scan counter never exceeded, accumulated SINCE the last parser/format
 # change THAT TARGET can reach. The clock is per target — currently recovery
-# 48b6c61 (and it resets again at the merge commit of the audit-F10 change),
+# f190a8a (the audit-F10 change, PR #73),
 # structure d844d5f, decode and model 2b198e7 — see the regrow log below).
 cargo +nightly fuzz run recovery
 ```
@@ -94,6 +94,11 @@ so the next format change has a precedent:
   target's own baseline (a `baselines` object, and `baseline` in every target row).
   **The baselines say where each clock starts; they do not shorten the gate run**,
   which still runs all four targets for the full hours.
+- **Audit-F10 fix (kickoff O, PR #73: §8.4, which highest-base files `open` accepts)** —
+  no corpus regrow (no format or decoder change). A recovery-classification change
+  that F1 reaches, so the **F1 `recovery` clock resets to its merge commit,
+  `f190a8a`**, and `baseline_recovery` defaults to it. F2 `decode` and F4 `model`
+  stay at `2b198e7`, F3 `structure` at `d844d5f`.
 - **Audit-F10 fix (kickoff O: an invalid highest header with a non-zero byte after it
   is fatal; an all-zero body is renamed aside)** — no corpus regrow (no format,
   classifier or decoder change). Rule (designer decision): it changes which files

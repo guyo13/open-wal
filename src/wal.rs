@@ -333,6 +333,11 @@ impl<O: DurabilityObserver> Wal<O> {
         let name = segment::filename_for(base);
         let path = dir.join(&name);
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        // §8.1 step 1a (audit F1): release the cached pages before the first
+        // read, so the header and the verify read below see the device. After
+        // a failed sync inside `segment::create` the cache can hold a valid
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
 
         let mut header = [0u8; HEADER_SIZE as usize];
         match file.read_exact_at(&mut header, 0) {
@@ -406,6 +411,12 @@ impl<O: DurabilityObserver> Wal<O> {
                 .read(true)
                 .write(true)
                 .open(dir.join(segment::filename_for(base)))?;
+            // §8.1 step 1a (audit F1): release this segment's cached pages
+            // before the first read or write on it, sealed and active alike,
+            // so recovery reads what the device holds. (The highest file was
+            // advised once already, by `discard_incomplete_highest`.) No sync
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
 
             // Validate the header and confirm it matches its filename. A bad
             // header is fatal (§8.1 step 2): the header is written and synced at
