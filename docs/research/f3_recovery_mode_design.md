@@ -1,7 +1,13 @@
 # F3: an opt-in recovery mode for a torn, unacknowledged batch (design proposal)
 
 Date: 2026-12-25. Written by a research agent for the designer. `src/` read at `origin/main`
-`f190a8a`. Nothing in the repository was changed except this file. Nothing here is decided.
+`f190a8a`. Nothing in the repository was changed except this file.
+
+**Revised 2026-12-25 by an independent critic** (section 11 lists what was found, run and left
+open; text changed by the critique is marked "(critique)"). The designer has accepted the
+three-part shape and split it into two build contracts: `docs/kickoff_q1_wal_acknowledged_floor.md`
+(Part A) and `docs/kickoff_q2_wal_batch_index_and_salvage.md` (Parts B and C, merged only after
+the owner confirms the format extension). Where this file and a kickoff differ, the kickoff wins.
 
 Status words:
 - **run**: executed in this session, in a scratch worktree (prototype, section 6).
@@ -463,8 +469,14 @@ is not a prefix.
 **Binding the mode to one failure.** The strict `open` returns `TornMidLog { segment, offset
 }`. The salvage request names those coordinates and applies only if recovery reaches
 `TornMidLog` at exactly that position. In any other state the request has no effect and
-`open` behaves strictly. This gives option (b)'s property: a request left in code or
-configuration does nothing at the next, different incident.
+`open` behaves strictly. This gives most of option (b)'s property: a request left in code or
+configuration does nothing at a later incident **at another position**.
+
+(critique, run as C4 in section 11) It is not a binding to one incident. After a salvage at X
+the new timeline's first record starts at X, so later damage to that one record gives the same
+`(segment, offset)`, and a request left in place then applies again, with its old floor. In the
+run, 7 records were acknowledged and the stale request cut back to 4. The request must be built
+from the error just returned and from a floor read at that moment, never stored.
 
 **Preserving what is erased.** Copy `[X, segment_size)` to a file in the WAL directory,
 sync it, give it its final name, fsync the directory, and only then write zeros. The
@@ -549,30 +561,59 @@ BelowAcknowledgedFloor {
 }
 ```
 
-Rules:
-1. Recovery runs its read phase in full: discovery, every header, every sealed segment, the
-   scan and classification of the active segment. Any error it finds is returned as today.
+Rules (critique: made exact against `src/wal.rs` and `src/recovery.rs` at `f190a8a`, and
+prototyped; section 11, A1 to A8):
+0. `Lsn(0)` is "no floor". If a floor is set, `seed - 1 < floor`, and `dir` does not exist,
+   `open` returns `BelowAcknowledgedFloor` before it creates any directory.
+1. `open` then runs a **read phase**: lock, discovery, the §8.4 examination of the highest file
+   (decision only), every header, every sealed segment, the scan and classification of the
+   active segment including the §8.2 step 1 verify read. Any error it finds is returned as
+   today, and takes precedence over the floor (a `TornMidLog` log with a floor returns
+   `TornMidLog`).
 2. If the `durable_lsn` it would report is below the floor, `open` returns
-   `BelowAcknowledgedFloor` **before the first write to any segment**: no zeroing, no evidence
-   file, no sync.
-3. On a cold start (no log found) with `seed - 1 < floor`, `open` returns the same error and
-   creates no segment. (This also catches an empty or wrong directory where a log was
-   expected.)
-4. Otherwise `open` proceeds exactly as without the option.
+   `BelowAcknowledgedFloor`. On a cold start the value compared is `seed - 1`.
+3. Only then the **write phase**, in today's order: the §8.4 rename of an incomplete highest
+   file and its directory fsync; (cold start) segment creation; (recovery) the zero write over
+   the active segment's tail; §8.1 step 5; §8.4.1.
+4. Without a floor the result, the bytes and the order of the write-class system calls are the
+   same as today.
 
-Needed in `src/`: recovery decides first and writes second. Today `classify`, `clean_end` and
-`at_capacity_invalid` zero as they decide. Classification itself does not change.
+**What a failed floor check may have done.** Created `LOCK` in an existing directory, and
+(after kickoff P) advised the kernel to drop cached pages. Nothing else: no directory, no
+segment, no rename, no zero write (so the F2 zeroing has **not** happened), no sync.
+
+**What must move in `src/`.**
+- `recovery.rs`: the three `zero_to_eof` calls (`clean_end`, `classify`, `at_capacity_invalid`)
+  leave the decision functions. In all three the zeroing starts at the returned `write_offset`,
+  so the caller can issue it. A read-only `recover_segment_plan` plus the old `recover_segment`
+  as "plan, then zero" keeps every unit test and the `fuzzing` accessor unedited.
+- `wal.rs`: `discard_incomplete_highest` returns its decision and no longer renames;
+  `recover_all` and the cold-start arm check the floor, then rename, then zero, then sync.
+- A side effect that is a behaviour change: an `open` that fails in the read phase (for
+  example `Corruption` in a sealed segment) no longer renames an incomplete highest file first.
+
+On `main` every error a recovering `open` can return after its first write is an I/O or sync
+error, because the active segment is recovered last. So the restructuring only has to move
+those writes behind one comparison; it does not reorder any decision.
 
 `acknowledged_floor(Lsn(u64::MAX))` is a dry run: it returns what recovery would report and
-changes nothing (unless the log really ends at `u64::MAX`).
+changes nothing (unless the log really ends at `u64::MAX`). The `tail_state` in the error is
+the one `open` would have reported; `StaleBytesCleared` there means "would be cleared".
+
+**Limits to document.** The floor is compared with `durable_lsn` only (a floor below
+`oldest_lsn` passes). A floor taken from `append`'s return value is wrong (not acknowledged).
+A deliberate restore of an older backup needs the floor lowered or removed. The comparison
+reads through the page cache like the rest of recovery (kickoff P narrows that).
 
 ### 7.2 Part B: the batch index
 
 **Format (§5.3).** The two bytes at record offset 18 become `batch_index`, little-endian
 `u16`:
 - `0`: not recorded (every record written before this change).
-- `n` in `1..=65534`: this record is the n-th record appended since the last successful
-  `commit` of the writing handle.
+- `n` in `1..=65534`: this record is the n-th record appended to the staging buffer since it
+  was last empty, that is since `open` or since the last `commit` that returned `Ok` with
+  records. (critique: a failed commit poisons the handle, so there is no third case; an empty
+  `commit` and a failed `append` change nothing.)
 - `65535`: the 65535th or later.
 
 `rflags` stays reserved and zero. `format_version` stays 1 (section 5.3, compatibility). The
@@ -593,6 +634,16 @@ segment whose batch began in the previous one, `batch_first` is below the segmen
 therefore `<= e` for any `e` in the segment, which is the right answer (same write).
 
 **No behaviour change in this part.** The default `open` does not read the field.
+
+(critique, run: section 11, E1) With the index written by every `append`, the root suite, the
+differential test, the replica suite and the harness suite pass unedited, except the tests that
+compare segment bytes with their own encoder: `tests/torn_fabricated.rs` (5 of 5 fail) and
+`tests/stale_tail.rs` (`n3h_…`), both through `tests/torn_common`, and the LazyFS
+`tests/lazyfs_torn.rs`. `tests/stale_tail.rs` was missing from section 6's list.
+
+**Limit (critique, run as C7).** In a batch of more than 65,534 records, the saturated records
+decide only when `lsn - 65534 <= e`. A torn 70,000-record last batch damaged at its 10th record
+is refused with `NoBatchInformation`.
 
 ### 7.3 Part C: the salvage
 
@@ -663,24 +714,41 @@ The effective floor is the larger of `Salvage::acknowledged_floor` and
       the first non-zero byte starts at most 16 bytes before it.) A zero header ends nothing:
       it proves nothing about what follows.
    2. Window: decode at `y, y + 8, ...` up to `y + max_record_size + 28`. The first valid
-      record with `lsn >= e` is a hit. **The bound `e` is never raised by what the scan has
-      found.**
-   3. No hit: one damaged extent. More than 8 in total: `TooDamaged`. Continue at the end of
-      the window, step 3.1.
+      record that is **plausible at its offset** is a hit. **The bound `e` is never raised by
+      what the scan has found.**
+      (critique) Plausible at offset `p` means `e + ceil((p - X) / F) <= lsn <= e + (p - X) / 24`
+      with `F` the largest framed size (`20 + max_record_size`, rounded up to 8) and 24 the
+      smallest, in saturating arithmetic. Every real record of this log satisfies it, because
+      the record at X is `e` and LSNs are dense, so the test can only reject bytes that are not
+      a record of this log: a frame embedded in a payload, or a foreign record. Without it a
+      torn, unacknowledged last batch whose damaged record carries such a frame was refused as
+      `AcknowledgedDataFollows` (run as C2, section 11). A valid record that is not plausible
+      is treated as bytes: not a hit, not walked, not counted.
+   3. A window whose hit is not at its first offset, or that has no hit, costs one unit of a
+      budget of 8; the ninth is `TooDamaged`. (critique: the first version charged only
+      windows without a hit, which bounds nothing: hits separated by garbage could repeat a
+      full window `segment_size / 24` times. The prototype already charged both.) After a
+      window without a hit, continue at its end, step 3.1.
    4. Hit: walk forward while each next record is valid and has the next LSN. For each record
       Q walked: index 0 gives `NoBatchInformation`; `batch_first(Q) > e` gives
       `AcknowledgedDataFollows`; a saturated index decides only if `lsn(Q) - 65534 <= e`,
       otherwise `NoBatchInformation`. Count Q into `valid_dropped` and
       `last_valid_dropped`. When the walk stops (a zero header, an invalid record, a valid
-      record with another LSN, or a `u64::MAX` record), continue at that offset itself, step
-      3.1.
+      record with another LSN or one that is not plausible, or after a `u64::MAX` record has
+      been judged), continue at that offset itself, step 3.1. With no record counted,
+      `last_valid_dropped` is `e - 1`.
 4. Floor: if `k < floor`, return `BelowAcknowledgedFloor { recovered: k, tail_state:
-   Salvaged { .. } }`.
-5. Evidence. In the WAL directory: write `[X, segment_size)` to
+   Salvaged { .. } }`, with `evidence_seq` the number step 5 would have used. (critique) The
+   request's floor applies to every outcome of that `open`, also when the request had no
+   effect and on a cold start.
+5. Evidence. In the WAL directory: write `[X, segment_size)` (up to the file's physical end if
+   it is shorter) to
    `<base, 20 digits>.wal.salvaging` (created or truncated), data-sync it, rename it to
    `<base, 20 digits>.wal.salvaged.<X, 20 digits>.<n>` with `n` the smallest number for which
-   no such file exists, fsync the directory. Any failure returns `Io`; the active segment has
-   not been written. These names do not match segment discovery, and recovery, `checkpoint`
+   no such file exists, fsync the directory (the data sync and the directory fsync are the calls
+   §8.1 step 5 uses, so `F_FULLFSYNC` on macOS). Any failure returns `Io`; the active segment
+   has not been written. A second attempt after a crash writes a new file `n + 1` holding the
+   tail **as that attempt found it**, which may already be zero in part (critique, run as C5). These names do not match segment discovery, and recovery, `checkpoint`
    and rolls never touch them (as `.discarded`, §8.4).
 6. Cut: `pwrite` zeros over `[X, segment_size)`, not synced here.
 7. §8.1 step 5 as today: one data sync per segment, the directory, its parent.
@@ -708,8 +776,9 @@ match Wal::open(dir, cfg) {
 - **G1.** Without `salvage` and without `acknowledged_floor`, `open` returns the same result
   and leaves the same bytes as before this change, for every directory content.
 - **G2.** With a floor `f`, `open` never returns `Ok` with `durable_lsn < f`. When it returns
-  `BelowAcknowledgedFloor`, no byte of any file that existed before the call has changed and
-  no file has been created in the WAL directory.
+  `BelowAcknowledgedFloor`, no byte of any file that existed before the call has changed, no
+  file has been renamed, and nothing has been created except `LOCK` in an existing directory
+  (critique: `LOCK` is created before discovery, and the F10 rename had to be deferred).
 - **G3.** A salvage request changes the outcome only when recovery reaches `TornMidLog` in
   the active segment at exactly the requested `(segment, offset)`.
 - **G4.** A salvage succeeds only if the coverage scan found no record with `batch_first > e`
@@ -728,14 +797,20 @@ match Wal::open(dir, cfg) {
 - **G9.** The next `open`, with no options, reports `Clean` and the same `durable_lsn` (D7).
 - **G10.** After a crash at any point inside a salvaging `open`, a strict `open` returns
   either the same `TornMidLog` or `Ok` with `durable_lsn = e - 1`; every file with a
-  `.salvaged.` name is complete.
-- **G11.** A salvage never applies to a sealed segment and never to bytes after a `u64::MAX`
-  record.
-- **G12 (the bound on loss).** Every record a salvage removes was written by the last write
-  call that wrote records to the active segment. Conditions: section 7.5, last two items.
-- **G13.** The coverage scan performs at most 9 windows that end without a hit; every other
-  step makes forward progress of at least one record or skips zeros. It allocates one bounded
-  buffer (D11, §8.5).
+  `.salvaged.` name is complete, the lowest-numbered one for these coordinates equals the
+  pre-salvage `[X, segment_size)`, and every later one equals it except where it is zero.
+  (critique: "every evidence file equals the pre-salvage bytes" was false, C5.)
+- **G11.** A salvage never applies to a sealed segment, and never when recovery has accepted a
+  `u64::MAX` record before the damage (that state is `Corruption`, not `TornMidLog`).
+- **G12 (the bound on loss).** Every intact record a salvage removes belongs to the commit
+  batch that contains LSN `e`, and no intact record of a later batch exists in
+  `[X, segment_size)`. (critique: the first wording, "written by the last write", is false
+  when every later batch has been destroyed completely: run as C1, 20 acknowledged, damage in
+  batch 2 and batches 3 and 4 zeroed, accepted with `durable_lsn = 6`. No scan can see that;
+  only the floor refuses it.) Conditions: section 7.5, last two items.
+- **G13.** The coverage scan performs at most 9 windows that do not hit at their first offset;
+  every other step makes forward progress of at least one record or skips zeros. It allocates
+  one bounded buffer (D11, §8.5).
 
 ### 7.5 What it deliberately does not do
 
@@ -770,7 +845,9 @@ manifest.
    is the first of the batch; a hole longer than the scan bound inside the last write.
 4. **Crash inside the salvage (LazyFS)**: tear the zero write of step 6 (`torn-seq` on the
    zeroing requests, as `seq-f2b-torn-zeroing` does), remount, strict `open`, then salvage
-   again if it fails. Assert G10 and that every evidence file equals the pre-salvage bytes.
+   again if it fails. Assert G10 as reworded: the first evidence file equals the pre-salvage
+   bytes; a later one equals them except where it is zero. (critique: the first wording fails
+   on a correct build whenever the retry happens, and passes only when it does not.)
 5. **Syscall order** (a `strace` script beside `scripts/m8/open-sync-presence.sh`): write and
    `fdatasync` of the `.salvaging` file, `rename`, `fsync` of the directory, and only then the
    first `pwrite64` on the active segment; one `fdatasync` on it after the last `pwrite64`.
@@ -784,15 +861,22 @@ manifest.
    split batches, reopens and failed commits, every record's index equals its position in its
    commit batch (the test's own model); saturation at 65535; `tests/zero_alloc.rs` unchanged.
 9. **Verdict property test**: a random multi-commit log; a random damaged range. The test's
-   model knows the batch boundaries and which batch is last. Assert: damage that touches only
-   the last batch is accepted and the result is the model's prefix; damage after which a
-   record of a later batch survives is refused with `AcknowledgedDataFollows`.
+   model knows the batch boundaries and which batch is last. Assert, **only for cases in which
+   the strict `open` returned `TornMidLog`** (the default truncates or clears many damaged
+   ranges by itself, section 2.3, and the request then has no effect): damage that touches
+   only the last batch is accepted and the result is the model's prefix; damage after which a
+   whole record of a later batch survives is refused with `AcknowledgedDataFollows`. The test
+   counts the cases that reached each arm and fails below a minimum. (critique: unconditional,
+   the property is false; without the count it can pass without ever salvaging.)
 10. **Embedded frames** (M8, M11): a payload that contains valid frames with a high LSN, with
     `u64::MAX`, with an index that claims the same batch.
 11. **Long holes** (M9, M10), with a pinned small `max_record_size` so that the hole exceeds
     the scan bound.
 12. **Floor on every path**: `Clean`, `TruncatedAt`, `StaleBytesCleared`, `Salvaged`, cold
-    start; floor equal to, one below and one above the would-be `durable_lsn`.
+    start; floor equal to, one below and one above the would-be `durable_lsn`. (critique) On
+    the `Clean` path "nothing was written" cannot be seen in the bytes (zeros over zeros) and a
+    premature sync cannot be seen in any path: a `strace` case asserts no `pwrite64`, no
+    `fdatasync`, no `fsync`, no rename and no `mkdir` in a floor-refused `open`.
 13. **`u64::MAX`** (S5).
 14. **Differential test and fuzz**: the reference parser in `tests/differential.rs` gains an
     independent implementation of the verdict; the F3 `structure` target writes indexes, gains
@@ -822,15 +906,18 @@ Each is a patch; the named test must fail.
 | 10 | scan's LSN bound raised to the last LSN found | test 10 (M8) |
 | 11 | scan stops at a zero header | test 11 (M9) |
 | 12 | scan stops at a window without a hit | test 11 (M9 variant with a torn fragment at the hole's edge) |
-| 13 | scan resumes 8 bytes after a break instead of at it | a case with a valid later-batch record exactly at the break |
+| 13 | scan resumes 8 bytes after a break instead of at it | a case with a valid later-batch record exactly at the break **that is the last record in the segment** (critique: otherwise the window finds the next record of that batch and the row cannot fail) |
 | 14 | `batch_first > e` changed to `>= e` | test 3 (torn record is the first of its batch) |
-| 15 | `batch_first > e` changed to `> e + 1` | a case with damage in the last record of the previous, acknowledged batch |
+| 15 | `batch_first > e` changed to `> e + 1` | a case with damage in the last record of the previous, acknowledged batch **and exactly one later batch** (critique: a second later batch still refuses) |
 | 16 | index 0 treated as "same batch" | M6 |
 | 17 | saturated index treated as exact | a batch of 70,000 small records with a late witness |
-| 18 | scan stops at a `u64::MAX` record | M11 variant with index 1 |
-| 19 | extent budget removed | a D11 test with a segment of non-zero garbage (bounded time) |
+| 18 | walk stops at a `u64::MAX` record without judging it | (critique) a log seeded near the end: batch 1 ends at `MAX - 1`, batch 2 is the single record `MAX`, damage in `MAX - 1`. The embedded-frame M11 no longer reaches this code: the frame is not plausible |
+| 19 | extent budget removed | (critique: a time bound cannot fail reliably) a state with 9 unparseable extents separated by same-batch records: the result must be `TooDamaged`, and is `Ok` without the budget |
 | 20 | batch counter not reset by `commit` | test 8 |
-| 21 | batch counter reset at a roll | test 8 (split batch) and test 9 |
+| 21 | index restarts in the part of a batch that lands in the next segment | test 8 (split batch) and test 9 |
+| 26 | (critique) plausibility test removed | C2: a torn last batch whose damaged record embeds a frame with a far LSN is accepted, and refused without the test |
+| 27 | (critique) plausibility upper bound uses a divisor above 24, or the lower bound a divisor below `F` | a real witness at the smallest and at the largest record size must still refuse (M2 with 0-byte and with `max_record_size` payloads) |
+| 28 | (critique) hit windows not charged to the budget | row 19's state with a valid same-batch record after each extent |
 | 22 | salvage reported as `TruncatedAt` | test 1 |
 | 23 | zeroing after the cut limited to a window | test 1 with a long stale tail (pinned configuration) |
 | 24 | active segment not synced after the cut | test 4 and the K2 script |
@@ -934,7 +1021,8 @@ written). Stated as a non-goal in 7.5. The evidence file still holds everything.
   unacknowledged tail: D3 allows the WAL to lose such records and does not require it to. An
   integrator that resubmits unacknowledged input after a crash already has to cope with both
   outcomes.
-- **The request left in place.** It names one position. At another incident it does nothing.
+- **The request left in place.** It names one position. At an incident at another position it
+  does nothing. At a later incident at the same position it applies again (section 5.7, C4).
 - **The page cache.** The salvage decides from what `read` returns, like all of recovery. If
   the F1 cache-drop (kickoff P) lands, the salvage must run after it.
 - **`reader_at` positions** taken before the restart are gone with the process.
@@ -1014,3 +1102,120 @@ written). Stated as a non-goal in 7.5. The evidence file still holds everything.
   `3d85999`; the wiki page describing the modes may lag the code.
 - The claim that no decoder checks the reserved bytes was checked by search in `src/`,
   `tests/differential.rs`, `fuzz/fuzz_targets/` and the replica crates, not by a test.
+
+## 11. Independent critique (2026-12-25)
+
+By a second agent, working in a scratch worktree of `f190a8a` with the prototype diff applied
+and extended. Its additions to the prototype are saved as
+`/tmp/claude-0/-home-user-open-wal/712b65fa-d710-52aa-839d-3d6d7041988e/scratchpad/qcrit_critique_prototype.diff`
+(the scratch directory is not durable). Status words as at the top of this file.
+
+### 11.1 Findings
+
+Blockers (the design as written would have been built wrong, or its contract would have
+stopped the implementing agent):
+
+1. **G2 was not achievable as written** (read, then prototyped). `open` creates the directory
+   and `LOCK`, and performs the F10 rename, before recovery reads anything. Fixed in 7.1: a
+   pre-check for a missing directory, the rename deferred behind the floor check, `LOCK`
+   named as the one permitted side effect.
+2. **Byte-exact tests missed** (run, E1). The proposal listed `tests/torn_common` and
+   `tests/lazyfs_torn.rs`. With the index on, `tests/torn_fabricated.rs` fails 5 of 5 and
+   `tests/stale_tail.rs` fails 1 of 9 as well. `tests/fsync_fault_gate.rs` compares with the
+   same encoder in two places (read; it runs only under the EIO shim and was not run). A
+   contract that did not authorize those edits would have stopped its agent, or invited a
+   weakened comparison.
+3. **Test 4 asserted something false** (run, C5): after a crash that persisted part of the
+   zeros and left the same `TornMidLog`, the second salvage's evidence file is not the
+   pre-salvage tail. G10 and test 4 reworded.
+
+Majors:
+
+4. **A false `AcknowledgedDataFollows` for a genuinely unacknowledged torn batch** (run, C2).
+   A frame embedded in the damaged record's payload, with a far LSN and index 1, read as a
+   later batch. Section 8.1 had fixed the dangerous direction only. Fixed by the plausibility
+   test of 7.3 step 3.2 (prototyped: C2 is then accepted, M1 to M11 are unchanged).
+5. **The same embedded frame makes today's default fail** (run, C3, no index involved): a torn
+   **last** record with an aligned valid frame in its payload gives `TornMidLog` on `main`
+   although nothing follows it. Not F3 and not changed here; with Part C such a state can be
+   salvaged, because the coverage scan does not count the frame.
+6. **G12 was false** for complete loss of every later batch (run, C1). Reworded; the floor is
+   the only defence and the document now says so at G12.
+7. **The binding to one failure is weaker than claimed** (run, C4). Sections 5.7 and 8.4
+   corrected. No code remedy adopted; see 11.4.
+8. **The scan budget did not bound the scan** as written in 7.3 (read against the prototype,
+   which was stricter than the text). Text fixed; row 28 added.
+9. **Mutation rows 13, 15, 18, 19 and test 9 could not fail** as specified. Each respecified
+   in place. Tests 6 and 12 could not see a premature zero write on a clean tail or a
+   premature sync anywhere; a `strace` case was added.
+10. **Undefined results:** `evidence_seq` in a floor refusal, `last_valid_dropped` with nothing
+    counted, a physically short active segment, and whether the request's floor applies when
+    the request has no effect. Defined in 7.3.
+
+Checked and found sound:
+
+- "0 = not recorded, old binaries ignore it": no decoder, reader, recovery path, reference
+  parser, fuzz generator, replica path or harness validator reads bytes 18 and 19 (run, E1:
+  only the byte-exact comparisons above fail).
+- A batch split across segments, many appends before one commit, a reopen, a batch that
+  persisted whole before a restart, the F1 state, leftovers of an interrupted zeroing: no
+  history was found or built in which the index proves "same batch" for a record of a later
+  batch, or "later batch" for a record of the last write of this log. The two ways to a wrong
+  answer are complete loss of the later batches (finding 6) and bytes that are not records of
+  this log (finding 4).
+- A hot copy with zeros in the first 8 bytes of an acknowledged batch's first header is
+  refused with a witness (run, C6). Safe; the copy cannot be opened without restoring again.
+- Crash windows of the salvage converge to `durable_lsn = e - 1` (S6, S7 by the author; C5).
+  D12: the sealed check precedes everything. D10: the cut ends in the ordinary zero write to
+  the end of the segment under §8.1 step 5's one sync.
+- Part A: a floor above `durable_lsn` after the loss of an unacknowledged tail cannot occur
+  with a floor that is a lower bound on acknowledged LSNs; a floor below `oldest_lsn`, a
+  seeded cold start, and the replica crate's `open_seeded` (which passes no floor) behave as
+  7.1 says (run, A1, A6; replica suite unedited).
+
+### 11.2 What was run
+
+| Id | What | Result |
+|---|---|---|
+| base | the author's `f3_proto` and `f3_marker` tests | pass as reported |
+| E1 | index written by every `append`; `cargo test --features fuzzing`; `-p open-wal-replica -p open-wal-replica-harness` | root: only `torn_fabricated` (5) and `stale_tail::n3h` fail; replica and harness: all pass |
+| C1 | 20 acknowledged; flip in record 7; batches 3 and 4 zeroed to the end | verdict "last write only", `durable_lsn = 6` |
+| C2 | torn last batch, damaged record embeds a frame with LSN 900 | index 1: `LaterUnitFollows`; index 0: "unmarked"; with the plausibility test: accepted, `durable_lsn = 1` |
+| C3 | default `open` (classifier of `main`): torn last record with an embedded aligned frame | `TornMidLog` |
+| C4 | salvage, 3 new acknowledged records, flip in the record at X, the old request still set | strict: the same `TornMidLog { 1, 3256 }`; with the request: `durable_lsn = 4` of 7 |
+| C5 | evidence `.0` present, zeros persisted from offset 9400 on | strict: same `TornMidLog`; second salvage writes `.1`, which differs from the pre-salvage tail |
+| C6 | hot-copy shape | `LaterUnitFollows`, refused |
+| C7 | torn last batch of 70,000 empty records | "saturated marker", refused; the scan of 1.7 MB took 63 ms (debug build) |
+| A1 to A8 | Part A prototype (plan / write split, deferred rename, pre-check): cold start with and without a seed, clean, torn tail, stale bytes, incomplete highest file, checkpointed prefix, dry run, `TornMidLog` precedence | as the rules of 7.1 say; bytes and listing unchanged on every refusal |
+| suite | the same Part A prototype with the index off: `cargo test --features fuzzing`, the three `strace` scripts, `-p open-wal-replica` | 238 root tests pass unedited (the only failures were the prototype's own env-var tests); the three scripts pass, including the discard case; replica 168 pass |
+
+### 11.3 Not verified
+
+- Nothing on LazyFS, on macOS, under the EIO shim, or with a fuzz target. The LazyFS torn
+  harness was not re-run with the index or the salvage.
+- Part A was prototyped before kickoff P exists on `main`; the combination was read, not run.
+- The plausibility test was run on the cases above only; no property test, no fuzzing.
+- The combined Part B + Part C design (verdict bound to the request, `Salvaged`, the evidence
+  step after the verdict) still does not exist as code.
+- Costs: the index on `append` (the prototype recomputes the CRC, so its cost says nothing),
+  the coverage scan on a 128 MiB segment.
+- The swallowing frame of 8.3 was not built.
+- clippy, fmt, MSRV on any prototype.
+
+### 11.4 Still open (designer or owner)
+
+1. The plausibility test (finding 4) is the critic's addition to the accepted design. It is in
+   kickoff Q2; the designer can strike it, at the price of C2.
+2. A stale request at the same coordinates (finding 7). Options not adopted: refuse when an
+   evidence file for the coordinates exists that the current tail does not match; carry the
+   damaged header's bytes in the request. Both need more API.
+3. Whether the default should use the plausibility test too (finding 5). It would turn some
+   false `TornMidLog` results into `TruncatedAt`. Decision 8 keeps the default scan unchanged,
+   so it is in neither kickoff.
+4. Saturation at 65,534 (C7). Decision 10 (16 bits) stands; 24 bits with `rflags` would move
+   the limit to 16 million records per commit.
+5. The budget of 8 also counts every hole that is followed by a record which does not start at
+   the back-off offset, so a torn write with more than about 8 lost blocks is `TooDamaged`.
+   The constant is decision 11.
+6. Deferring the F10 rename changes what a failed `open` leaves behind (7.1). The alternative
+   is to keep the rename where it is and exclude it from G2.
