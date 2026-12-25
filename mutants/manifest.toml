@@ -3618,8 +3618,11 @@ id = "pr65-acked-plus-1"
 origin = "pr65"
 description = "The shipper records `acked + 1`. (Also `rm6 N`, `rm7a M12`, `m_rm7a.py shipper_acked_plus_1`.)"
 package = "open-wal-replica"
-command = "cargo test -p open-wal-replica --test model_oracle d09_bounded_checkpoint_with_converged_replicas"
-expect = "§11 bound: with both replicas converged the bound must rise to"
+command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+expect = [
+    "model_corpus_covers_every_mechanism",
+    "(> durable − margin)",
+]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
 [[mutant.edit]]
