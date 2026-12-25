@@ -1,0 +1,727 @@
+diff --git a/src/recovery.rs b/src/recovery.rs
+index 9723719..9b4e6c4 100644
+--- a/src/recovery.rs
++++ b/src/recovery.rs
+@@ -253,6 +253,25 @@ fn classify(
+     }
+ 
+     if forward_scan_finds_valid(file, ctx, x, expected, buf)? {
++        // PROTOTYPE (sync-unit marker): decide from the markers of what follows.
++        if std::env::var_os("OPEN_WAL_PROTO_MARKER_CLASSIFY").is_some() {
++            let v = proto_unit_verdict(file, ctx, x, expected, buf);
++            eprintln!("PROTO-MARKER x={x} expected={} verdict={v:?}", expected.0);
++            if let UnitVerdict::FinalUnit { .. } = v {
++                if let Err(e) = segment::zero_to_eof(file, x, ctx.segment_size) {
++                    return Err(e.into());
++                }
++                return Ok(SegmentRecovery {
++                    max_lsn: last_valid,
++                    write_offset: x,
++                    tail_state: TailState::TruncatedAt { segment_base: ctx.base_lsn, offset: x },
++                });
++            }
++        }
++        // PROTOTYPE (f3 design research): opt-in salvage, driven by env vars.
++        if let Some(r) = proto_salvage(file, ctx, x, expected, last_valid, buf) {
++            return r;
++        }
+         // A genuine, acknowledged record exists after the gap: truncating would
+         // silently drop it (D5). Fatal and loud, never silent truncation.
+         return Err(WalError::TornMidLog {
+@@ -275,6 +294,228 @@ fn classify(
+     })
+ }
+ 
++/// PROTOTYPE verdict of the sync-unit analysis.
++#[derive(Debug)]
++#[allow(dead_code)]
++enum UnitVerdict {
++    /// Every valid record found from the damage to the end of the segment was
++    /// written by the same write as the damaged record: the last sync unit.
++    FinalUnit { valid_after: u64, last: u64, extents: u32 },
++    /// A record written by a LATER write follows: the damaged record was synced
++    /// before it was written. Acknowledged data is damaged.
++    LaterUnitFollows { witness_lsn: u64, witness_unit_first: u64, at: u64 },
++    /// No decision: unmarked record, saturated marker, or too many damaged extents.
++    Unknown(&'static str),
++}
++
++/// PROTOTYPE: resynchronising scan from the damage at `x` to the END OF THE SEGMENT.
++///
++/// Coverage rule: every byte of `[x, segment_size)` ends up inside a valid chained record,
++/// inside an examined window, or is zero. A window that finds nothing does not end the scan:
++/// zeros are skipped (one sequential read) and the scan resumes at the next non-zero byte;
++/// a window that fails inside non-zero bytes costs one unit of the extent budget.
++fn proto_unit_verdict(file: &File, ctx: &RecoverCtx, x: u64, expected: Lsn, buf: &mut Vec<u8>) -> UnitVerdict {
++    const MAX_EXTENTS: u32 = 8;
++    let bound = scan_bound(ctx.max_record_size);
++    // The LSN floor of a candidate is `expected` throughout. It is NOT raised by what the
++    // scan finds: a CRC-valid frame embedded in a damaged record's payload could carry a high
++    // LSN and would then hide every real record after it (found by test M8).
++    let floor_lsn = expected;
++    let mut y = x + 8;
++    let (mut valid_after, mut last, mut extents) = (0u64, 0u64, 0u32);
++    loop {
++        // Skip zeros: a zero header, or a hole, proves nothing about what follows it.
++        match segment::first_nonzero(file, y, ctx.segment_size) {
++            Ok(Some(nz)) => {
++                // PROTOTYPE negative control: the first version stopped at a zero header.
++                if std::env::var_os("OPEN_WAL_PROTO_NO_ZERO_SKIP").is_some() && nz >= y + 20 && valid_after > 0 {
++                    return UnitVerdict::FinalUnit { valid_after, last, extents };
++                }
++                // A record's byte 16 (rec_type = 1) is never zero, so a record that owns the
++                // first non-zero byte starts at most 16 bytes before it.
++                y = y.max(nz.saturating_sub(16) & !7);
++            }
++            Ok(None) => return UnitVerdict::FinalUnit { valid_after, last, extents },
++            Err(_) => return UnitVerdict::Unknown("read error"),
++        }
++        // bounded window: first valid record with lsn >= floor_lsn
++        let mut p = y;
++        let mut hit = None;
++        while p <= y + bound && p < ctx.segment_size {
++            if let Ok(ScanOutcome::Record { lsn, .. }) =
++                segment::read_record_at(file, p, ctx.segment_size, ctx.max_record_size, buf)
++            {
++                if lsn >= floor_lsn {
++                    hit = Some(p);
++                    break;
++                }
++            }
++            p += 8;
++        }
++        let Some(mut off) = hit else {
++            // Nothing parseable in a non-zero stretch: one damaged extent of the budget.
++            extents += 1;
++            if extents > MAX_EXTENTS {
++                return UnitVerdict::Unknown("more damaged extents than the budget");
++            }
++            y = p;
++            continue;
++        };
++        if off > y {
++            extents += 1; // bytes [y, off) were not parseable
++            if extents > MAX_EXTENTS {
++                return UnitVerdict::Unknown("more damaged extents than the budget");
++            }
++        }
++        // walk the dense chain from the hit
++        let mut want: Option<Lsn> = None;
++        loop {
++            match segment::read_record_at(file, off, ctx.segment_size, ctx.max_record_size, buf) {
++                Ok(ScanOutcome::Record { lsn, framed_len, .. }) if want.is_none() || want == Some(lsn) => {
++                    let m = u16::from_le_bytes([buf[18], buf[19]]) as u64;
++                    if m == 0 {
++                        return UnitVerdict::Unknown("unmarked record");
++                    }
++                    let unit_first_upper = lsn.0.saturating_sub(m - 1); // true first <= this when saturated
++                    if unit_first_upper > expected.0 {
++                        if m == 65535 {
++                            return UnitVerdict::Unknown("saturated marker");
++                        }
++                        return UnitVerdict::LaterUnitFollows { witness_lsn: lsn.0, witness_unit_first: unit_first_upper, at: off };
++                    }
++                    valid_after += 1;
++                    last = lsn.0;
++                    off += framed_len as u64;
++                    match lsn.checked_next() {
++                        Some(n) => want = Some(n),
++                        // After u64::MAX nothing can continue the chain; keep scanning.
++                        None => { y = off; break; }
++                    }
++                }
++                // A clean end, an invalid record, or a valid one that does not continue the
++                // chain: re-examine from the break itself.
++                _ => { y = off; break; }
++            }
++        }
++        if y >= ctx.segment_size {
++            return UnitVerdict::FinalUnit { valid_after, last, extents };
++        }
++    }
++}
++
++/// PROTOTYPE: salvage a `TornMidLog` state in the active segment.
++/// `OPEN_WAL_PROTO_SALVAGE=<floor>` enables it; `OPEN_WAL_PROTO_SALVAGE_AT=<base>:<offset>`
++/// (optional) binds it to one diagnosed failure. Order: floor check (nothing
++/// modified on refusal), survey of what follows the cut, evidence copy made
++/// durable, then the ordinary torn-tail zeroing.
++fn proto_salvage(
++    file: &File,
++    ctx: &RecoverCtx,
++    x: u64,
++    expected: Lsn,
++    last_valid: Lsn,
++    buf: &mut Vec<u8>,
++) -> Option<Result<SegmentRecovery>> {
++    use std::os::unix::fs::FileExt;
++    use std::os::unix::io::AsRawFd;
++    let floor: u64 = std::env::var("OPEN_WAL_PROTO_SALVAGE").ok()?.parse().ok()?;
++    if let Ok(at) = std::env::var("OPEN_WAL_PROTO_SALVAGE_AT") {
++        if at != format!("{}:{}", ctx.base_lsn.0, x) {
++            eprintln!("PROTO-SALVAGE not-applicable: named {at}, found {}:{x}", ctx.base_lsn.0);
++            return None;
++        }
++    }
++    if last_valid.0 < floor {
++        eprintln!(
++            "PROTO-SALVAGE refused: durable after cut would be {} < acknowledged floor {floor}",
++            last_valid.0
++        );
++        return None;
++    }
++    // Survey (read-only): first valid record after the cut and the dense chain from it.
++    let bound = scan_bound(ctx.max_record_size);
++    let mut p = x + 8;
++    let mut first: Option<(u64, Lsn)> = None;
++    while p <= x + 8 + bound {
++        if let Ok(ScanOutcome::Record { lsn, .. }) =
++            segment::read_record_at(file, p, ctx.segment_size, ctx.max_record_size, buf)
++        {
++            if lsn >= expected {
++                first = Some((p, lsn));
++                break;
++            }
++        }
++        p += 8;
++    }
++    let (first_off, first_lsn) = first?;
++    let (mut off, mut want, mut last, mut count) = (first_off, Some(first_lsn), first_lsn, 0u64);
++    let mut ended_clean = false;
++    loop {
++        match segment::read_record_at(file, off, ctx.segment_size, ctx.max_record_size, buf) {
++            Ok(ScanOutcome::Record { lsn, framed_len, .. }) if Some(lsn) == want => {
++                last = lsn;
++                count += 1;
++                off += framed_len as u64;
++                want = lsn.checked_next();
++            }
++            Ok(ScanOutcome::CleanEnd) => {
++                ended_clean = true;
++                break;
++            }
++            _ => break,
++        }
++    }
++    // Evidence: copy [x, segment_size) aside, sync it and the directory, BEFORE any zero write.
++    let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
++    let dir = path.parent()?.to_path_buf();
++    let name = path.file_name()?.to_str()?.to_string();
++    let mut n = 0u32;
++    let ev = loop {
++        let cand = dir.join(format!("{name}.salvaged.{x:020}.{n}"));
++        if !cand.exists() {
++            break cand;
++        }
++        n += 1;
++    };
++    let tmp = dir.join(format!("{name}.salvaging"));
++    let res = (|| -> std::io::Result<()> {
++        let out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
++        let mut chunk = vec![0u8; 64 * 1024];
++        let mut o = x;
++        while o < ctx.segment_size {
++            let want = std::cmp::min(chunk.len() as u64, ctx.segment_size - o) as usize;
++            let got = file.read_at(&mut chunk[..want], o)?;
++            if got == 0 {
++                break;
++            }
++            out.write_all_at(&chunk[..got], o - x)?;
++            o += got as u64;
++        }
++        out.sync_all()?;
++        std::fs::rename(&tmp, &ev)?;
++        std::fs::File::open(&dir)?.sync_all()?;
++        Ok(())
++    })();
++    if let Err(e) = res {
++        return Some(Err(WalError::Io(e)));
++    }
++    eprintln!(
++        "PROTO-SALVAGE cut segment={} offset={x} durable_after={} expected={} first_valid_after=lsn {} @ {first_off} chain_last={} chain_count={count} chain_ended_clean={ended_clean} evidence={}",
++        ctx.base_lsn.0, last_valid.0, expected.0, first_lsn.0, last.0, ev.display()
++    );
++    if let Err(e) = segment::zero_to_eof(file, x, ctx.segment_size) {
++        return Some(Err(e.into()));
++    }
++    Some(Ok(SegmentRecovery {
++        max_lsn: last_valid,
++        write_offset: x,
++        tail_state: TailState::TruncatedAt {
++            segment_base: ctx.base_lsn,
++            offset: x,
++        },
++    }))
++}
++
+ /// Bounded forward scan (§8.2 step 5): from `x + 8`, step forward in 8-byte
+ /// increments at most `max_record_size + 28` bytes (record header + max
+ /// padding), looking for a structurally valid record that **continues the log**.
+diff --git a/src/wal.rs b/src/wal.rs
+index e51cad3..9622c71 100644
+--- a/src/wal.rs
++++ b/src/wal.rs
+@@ -109,6 +109,8 @@ pub struct Wal<O: DurabilityObserver = NullObserver> {
+     /// Set after a durability failure; all subsequent ops return `Poisoned`
+     /// (§12).
+     poisoned: bool,
++    /// PROTOTYPE: records appended since the last successful commit.
++    proto_unit_count: u32,
+     /// Makes `Wal` `!Sync` (single-writer enforcement, §6.2).
+     _not_sync: PhantomData<Cell<()>>,
+ }
+@@ -270,6 +272,7 @@ impl<O: DurabilityObserver> Wal<O> {
+             staging: Vec::new(),
+             observer,
+             poisoned: false,
++            proto_unit_count: 0,
+             _not_sync: PhantomData,
+         };
+         Ok((wal, report))
+@@ -493,7 +496,17 @@ impl<O: DurabilityObserver> Wal<O> {
+         // is full — `LsnExhausted`, which is NOT a poison condition (§12): no
+         // state is touched, prior appends still commit, reads still work.
+         let lsn = self.last_lsn.checked_next().ok_or(WalError::LsnExhausted)?;
++        let start = self.staging.len();
+         crate::record::encode_into(&mut self.staging, lsn, payload);
++        // PROTOTYPE (sync-unit marker): reserved[18..20] = index in the commit batch + 1,
++        // saturating; 0 = no information. Patched in place, CRC recomputed.
++        if std::env::var_os("OPEN_WAL_PROTO_MARKER").is_some() {
++            let m = (self.proto_unit_count.min(65534) + 1) as u16;
++            self.staging[start + 18..start + 20].copy_from_slice(&m.to_le_bytes());
++            let crc = crate::crc::crc32c(&self.staging[start + 4..]);
++            self.staging[start..start + 4].copy_from_slice(&crc.to_le_bytes());
++            self.proto_unit_count = self.proto_unit_count.saturating_add(1);
++        }
+         self.last_lsn = lsn;
+         Ok(lsn)
+     }
+@@ -571,6 +584,7 @@ impl<O: DurabilityObserver> Wal<O> {
+         }
+ 
+         self.staging.clear();
++        self.proto_unit_count = 0;
+         Ok(self.durable_lsn)
+     }
+ 
+diff --git a/tests/f3_default_limits.rs b/tests/f3_default_limits.rs
+new file mode 100644
+index 0000000..4bc22f2
+--- /dev/null
++++ b/tests/f3_default_limits.rs
+@@ -0,0 +1,30 @@
++//! PROTOTYPE: what the DEFAULT (strict) open does today with zeroed blocks inside acknowledged data.
++use open_wal::{Wal, WalConfig};
++use std::os::unix::fs::FileExt;
++fn framed(len: usize) -> u64 { ((20 + len as u64) + 7) & !7 }
++#[test]
++fn limits() {
++    let small = WalConfig { segment_size: 64 * 1024, max_record_size: 512 }; // scan bound 540
++    let mk = |d: &std::path::Path| { let (mut w, _) = Wal::open(d, small).unwrap();
++        for c in 0..8u8 { for i in 0..5u8 { w.append(&[c * 5 + i + 1; 500]).unwrap(); } assert!(w.commit().is_ok()); }
++        assert_eq!(w.durable_lsn().0, 40); };
++    let seg = |d: &std::path::Path| std::fs::OpenOptions::new().read(true).write(true).open(d.join(format!("{:020}.wal", 1))).unwrap();
++    // (a) records 6..=12 zeroed exactly (hole starts on a record boundary): 40 acknowledged.
++    let d = tempfile::tempdir().unwrap(); mk(d.path());
++    seg(d.path()).write_all_at(&vec![0u8; 7 * framed(500) as usize], 64 + 5 * framed(500)).unwrap();
++    let r = Wal::open(d.path(), small).map(|(_, r)| r).map_err(|e| format!("{e:?}"));
++    eprintln!("(a) aligned hole of 7 records in acked data: {r:?}");
++    // (b) a 4096-byte block zeroed (hole starts inside a record, longer than the scan bound).
++    let d = tempfile::tempdir().unwrap(); mk(d.path());
++    seg(d.path()).write_all_at(&[0u8; 4096], 4096).unwrap();
++    let r = Wal::open(d.path(), small).map(|(_, r)| r).map_err(|e| format!("{e:?}"));
++    eprintln!("(b) one lost 4096-byte block in acked data, max_record_size 512: {r:?}");
++    // (c) the same block with max_record_size 8192 (hole shorter than the bound).
++    let big = WalConfig { segment_size: 64 * 1024, max_record_size: 8192 };
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), big).unwrap();
++      for c in 0..8u8 { for i in 0..5u8 { w.append(&[c * 5 + i + 1; 500]).unwrap(); } w.commit().unwrap(); } }
++    seg(d.path()).write_all_at(&[0u8; 4096], 4096).unwrap();
++    let r = Wal::open(d.path(), big).map(|(_, r)| r).map_err(|e| format!("{e:?}"));
++    eprintln!("(c) the same block, max_record_size 8192: {r:?}");
++}
+diff --git a/tests/f3_lz_image.rs b/tests/f3_lz_image.rs
+new file mode 100644
+index 0000000..15a76c6
+--- /dev/null
++++ b/tests/f3_lz_image.rs
+@@ -0,0 +1,16 @@
++//! PROTOTYPE: open a LazyFS-produced F3 image (written with markers) with the marker classifier.
++use open_wal::{Wal, WalConfig};
++#[test]
++fn image() {
++    let Ok(src) = std::env::var("F3_IMAGE_DIR") else { return };
++    let d = tempfile::tempdir().unwrap();
++    for e in std::fs::read_dir(&src).unwrap() { let e = e.unwrap(); std::fs::copy(e.path(), d.path().join(e.file_name())).unwrap(); }
++    let bytes = std::fs::read(d.path().join(format!("{:020}.wal", 1))).unwrap();
++    let nz: Vec<(usize, usize)> = { let mut v = vec![]; let mut i = 0; while i < bytes.len() { if bytes[i..(i + 4096).min(bytes.len())].iter().any(|&b| b != 0) { v.push((i, i + 4096)); } i += 4096; } v };
++    eprintln!("non-zero 4096-blocks: {nz:?}");
++    let cfg = WalConfig { segment_size: bytes.len() as u64, max_record_size: 8192 };
++    unsafe { std::env::remove_var("OPEN_WAL_PROTO_MARKER_CLASSIFY") };
++    eprintln!("strict: {:?}", Wal::open(d.path(), cfg).map(|(_, r)| r).map_err(|e| format!("{e:?}")));
++    unsafe { std::env::set_var("OPEN_WAL_PROTO_MARKER_CLASSIFY", "1") };
++    eprintln!("marker: {:?}", Wal::open(d.path(), cfg).map(|(_, r)| r).map_err(|e| format!("{e:?}")));
++}
+diff --git a/tests/f3_marker.rs b/tests/f3_marker.rs
+new file mode 100644
+index 0000000..7171c66
+--- /dev/null
++++ b/tests/f3_marker.rs
+@@ -0,0 +1,136 @@
++//! PROTOTYPE checks of the sync-unit marker (option c2) for the F3 design doc. Scratch only.
++use open_wal::{Lsn, Wal, WalConfig, WalError};
++use std::os::unix::fs::FileExt;
++use std::path::Path;
++
++const SEG: u64 = 64 * 1024;
++fn cfg() -> WalConfig { WalConfig { segment_size: SEG, max_record_size: 8192 } }
++fn framed(len: usize) -> u64 { ((20 + len as u64) + 7) & !7 }
++fn seg(dir: &Path) -> std::fs::File {
++    std::fs::OpenOptions::new().read(true).write(true).open(dir.join(format!("{:020}.wal", 1))).unwrap()
++}
++fn set(k: &str, on: bool) { unsafe { if on { std::env::set_var(k, "1") } else { std::env::remove_var(k) } } }
++fn flip(d: &Path, off: u64) { let f = seg(d); let mut b = [0u8; 1]; f.read_exact_at(&mut b, off).unwrap(); b[0] ^= 0x40; f.write_all_at(&b, off).unwrap(); }
++fn open(d: &Path) -> String {
++    match Wal::open(d, cfg()) { Ok((_, r)) => format!("Ok durable={} tail={:?}", r.durable_lsn.0, r.tail_state), Err(e) => format!("Err {e:?}") }
++}
++fn frame(lsn: u64, marker: u16, payload: &[u8]) -> Vec<u8> {
++    let mut v = vec![0u8; 4];
++    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
++    v.extend_from_slice(&lsn.to_le_bytes());
++    v.push(1); v.push(0); v.extend_from_slice(&marker.to_le_bytes());
++    v.extend_from_slice(payload);
++    while v.len() % 8 != 0 { v.push(0); }
++    let c = crc32c::crc32c(&v[4..]);
++    v[..4].copy_from_slice(&c.to_le_bytes());
++    v
++}
++
++#[test]
++fn all() {
++    set("OPEN_WAL_PROTO_MARKER", true);
++    set("OPEN_WAL_PROTO_MARKER_CLASSIFY", true);
++
++    // M1: the audit's E2 state (1 acked; unacked batch 2..=11; block [4096,8192) lost).
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      w.append(&[1u8; 100]).unwrap(); w.commit().unwrap();
++      for i in 0..10u8 { w.append(&[i + 2; 1000]).unwrap(); } w.commit().unwrap(); }
++    seg(d.path()).write_all_at(&[0u8; 4096], 4096).unwrap();
++    let r = open(d.path()); eprintln!("M1 F3 state (E2): {r}"); assert!(r.starts_with("Ok durable=4"));
++
++    // M2: acknowledged data damaged, later units follow. 4 commits of 5 records, flip in record 5.
++    let mk = |d: &Path, commits: u8| { let (mut w, _) = Wal::open(d, cfg()).unwrap();
++        for c in 0..commits { for i in 0..5u8 { w.append(&[c * 5 + i + 1; 500]).unwrap(); } w.commit().unwrap(); } };
++    let d = tempfile::tempdir().unwrap(); mk(d.path(), 4);
++    flip(d.path(), 64 + 4 * framed(500) + 100);
++    let r = open(d.path()); eprintln!("M2 damage in unit 1 of 4 (all acked): {r}"); assert!(r.contains("TornMidLog"));
++
++    // M3: damage inside the LAST unit, which WAS acknowledged (record 17 of 16..=20).
++    let d = tempfile::tempdir().unwrap(); mk(d.path(), 4);
++    flip(d.path(), 64 + 16 * framed(500) + 100);
++    let r = open(d.path()); eprintln!("M3 damage in the last unit, acknowledged (20 acked): {r}");
++    assert!(r.starts_with("Ok durable=16"), "the residual ambiguity: the marker cannot protect the last unit");
++
++    // M4: one lost block covers the tail of acked unit 2 and the head of unit 3.
++    let d = tempfile::tempdir().unwrap(); mk(d.path(), 3);
++    // records are 520 bytes framed; unit 2 = records 6..=10 at 64+5*520=2664 .. 5264; unit 3 from 5264.
++    seg(d.path()).write_all_at(&[0u8; 2048], 4096).unwrap(); // damages records 8..=12
++    let r = open(d.path()); eprintln!("M4 hole across a unit boundary: {r}"); assert!(r.contains("TornMidLog"));
++
++    // M5: two holes inside the last, unacknowledged unit.
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      w.append(&[1u8; 100]).unwrap(); w.commit().unwrap();
++      for i in 0..30u8 { w.append(&[i + 2; 1000]).unwrap(); } w.commit().unwrap(); }
++    seg(d.path()).write_all_at(&[0u8; 4096], 4096).unwrap();
++    seg(d.path()).write_all_at(&[0u8; 4096], 16384).unwrap();
++    let r = open(d.path()); eprintln!("M5 two holes in the last unit: {r}"); assert!(r.starts_with("Ok durable=4"));
++
++    // M7: an unacknowledged unit that persisted whole is accepted by open; a later unit then
++    // witnesses it. Damage in it afterwards is proven corruption.
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      for i in 0..10u8 { w.append(&[i + 1; 500]).unwrap(); } w.commit().unwrap(); }
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      for i in 0..3u8 { w.append(&[i + 50; 500]).unwrap(); } w.commit().unwrap(); }
++    flip(d.path(), 64 + 4 * framed(500) + 100);
++    let r = open(d.path()); eprintln!("M7 damage in an older unit after a reopen: {r}"); assert!(r.contains("TornMidLog"));
++
++    // M8: the damaged record's payload embeds a CRC-valid frame that claims the same unit.
++    // Real records of a later unit follow. The resynchronising scan must still find them.
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      w.append(&[9u8; 100]).unwrap(); w.commit().unwrap();               // lsn 1
++      let mut p = vec![0u8; 4]; p.extend_from_slice(&frame(5, 4, &[7u8; 64])); p.extend_from_slice(&[3u8; 40]);
++      w.append(&p).unwrap(); w.commit().unwrap();                        // lsn 2, embeds "lsn 5, marker 4"
++      for i in 0..3u8 { w.append(&[i + 60; 200]).unwrap(); } w.commit().unwrap(); } // lsn 3..=5, a later unit
++    flip(d.path(), 64 + framed(100) + 2); // damage record 2's CRC field
++    let r = open(d.path()); eprintln!("M8 embedded frame claims the same unit, a real later unit follows: {r}");
++    assert!(r.contains("TornMidLog"));
++
++    // M9: damage in acked unit 1; all of acked unit 2 and the head of acked unit 3 are zeroed,
++    // a hole far longer than the scan bound; the rest of unit 3 survives beyond it.
++    let small = WalConfig { segment_size: SEG, max_record_size: 512 }; // scan bound 540
++    let open_s = |d: &Path| match Wal::open(d, small) { Ok((_, r)) => format!("Ok durable={} tail={:?}", r.durable_lsn.0, r.tail_state), Err(e) => format!("Err {e:?}") };
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), small).unwrap();
++      for i in 0..5u8 { w.append(&[i + 1; 500]).unwrap(); } w.commit().unwrap();   // unit 1: 1..=5
++      for i in 0..5u8 { w.append(&[i + 6; 500]).unwrap(); } w.commit().unwrap();   // unit 2: 6..=10
++      for i in 0..30u8 { w.append(&[i + 11; 500]).unwrap(); } w.commit().unwrap(); } // unit 3: 11..=40
++    flip(d.path(), 64 + 2 * framed(500) + 100);                                      // record 3
++    seg(d.path()).write_all_at(&vec![0u8; 7 * framed(500) as usize], 64 + 5 * framed(500)).unwrap(); // records 6..=12
++    let r = open_s(d.path()); eprintln!("M9 acked damage + a hole longer than the bound hiding the later units: {r}");
++    assert!(r.contains("TornMidLog"), "a later unit beyond a long hole must still be found");
++
++    // M10: the last, unacknowledged unit with a hole longer than the bound after the first damage.
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), small).unwrap();
++      for i in 0..5u8 { w.append(&[i + 1; 500]).unwrap(); } w.commit().unwrap();
++      for i in 0..40u8 { w.append(&[i + 6; 500]).unwrap(); } w.commit().unwrap(); }  // unit 2: 6..=45, "unacked"
++    flip(d.path(), 64 + 6 * framed(500) + 100);                                       // record 7
++    seg(d.path()).write_all_at(&vec![0u8; 8192], 8192).unwrap();
++    let r = open_s(d.path()); eprintln!("M10 last unit: damage, then a hole longer than the bound, then more of the unit: {r}");
++    assert!(r.starts_with("Ok durable=6"));
++
++    // M11: an embedded frame with lsn u64::MAX in the damaged record; a real later unit follows.
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      w.append(&[9u8; 100]).unwrap(); w.commit().unwrap();
++      let mut p = vec![0u8; 4]; p.extend_from_slice(&frame(u64::MAX, 65535, &[7u8; 64])); p.extend_from_slice(&[3u8; 40]);
++      w.append(&p).unwrap(); w.commit().unwrap();
++      for i in 0..3u8 { w.append(&[i + 60; 200]).unwrap(); } w.commit().unwrap(); }
++    flip(d.path(), 64 + framed(100) + 2);
++    let r = open(d.path()); eprintln!("M11 embedded u64::MAX frame, a real later unit follows: {r}");
++    assert!(r.contains("TornMidLog"));
++
++    // M6: a log written WITHOUT markers (an older writer): no information ⇒ strict.
++    set("OPEN_WAL_PROTO_MARKER", false);
++    let d = tempfile::tempdir().unwrap();
++    { let (mut w, _) = Wal::open(d.path(), cfg()).unwrap();
++      w.append(&[1u8; 100]).unwrap(); w.commit().unwrap();
++      for i in 0..10u8 { w.append(&[i + 2; 1000]).unwrap(); } w.commit().unwrap(); }
++    seg(d.path()).write_all_at(&[0u8; 4096], 4096).unwrap();
++    let r = open(d.path()); eprintln!("M6 unmarked log, F3 state: {r}"); assert!(r.contains("TornMidLog"));
++    let _ = (Lsn(0), WalError::Poisoned);
++}
+diff --git a/tests/f3_proto.rs b/tests/f3_proto.rs
+new file mode 100644
+index 0000000..f21ecda
+--- /dev/null
++++ b/tests/f3_proto.rs
+@@ -0,0 +1,177 @@
++//! PROTOTYPE checks for docs/research/f3_recovery_mode_design.md (scratch only).
++use open_wal::{Lsn, TailState, Wal, WalConfig, WalError};
++use std::os::unix::fs::FileExt;
++use std::path::Path;
++
++const SEG: u64 = 64 * 1024;
++fn cfg() -> WalConfig { WalConfig { segment_size: SEG, max_record_size: 8192 } }
++fn framed(len: usize) -> u64 { ((20 + len as u64) + 7) & !7 }
++fn segp(dir: &Path, base: u64) -> std::path::PathBuf { dir.join(format!("{base:020}.wal")) }
++fn seg(dir: &Path, base: u64) -> std::fs::File {
++    std::fs::OpenOptions::new().read(true).write(true).open(segp(dir, base)).unwrap()
++}
++fn replay(wal: &Wal) -> Vec<(u64, Vec<u8>)> {
++    let mut r = wal.reader_from(Lsn(0)).unwrap();
++    let mut v = vec![];
++    while let Some(x) = r.next() { let (l, p) = x.unwrap(); v.push((l.0, p.to_vec())); }
++    v
++}
++fn set(k: &str, v: Option<&str>) { unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } } }
++fn mode(floor: Option<u64>, at: Option<&str>) {
++    set("OPEN_WAL_PROTO_SALVAGE", floor.map(|f| f.to_string()).as_deref());
++    set("OPEN_WAL_PROTO_SALVAGE_AT", at);
++}
++fn evidence(dir: &Path) -> Vec<String> {
++    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains("salvag")).collect();
++    v.sort(); v
++}
++fn copy_dir(a: &Path, b: &Path) { for e in std::fs::read_dir(a).unwrap() { let e = e.unwrap(); std::fs::copy(e.path(), b.join(e.file_name())).unwrap(); } }
++
++/// The audit's E2 state: 1 acked; unacked batch 2..=11; block [4096, 8192) lost.
++fn e2_state(d: &Path) -> u64 {
++    let (mut w, _) = Wal::open(d, cfg()).unwrap();
++    w.append(&[1u8; 100]).unwrap();
++    assert_eq!(w.commit().unwrap(), Lsn(1));
++    for i in 0..10u8 { w.append(&[i + 2; 1000]).unwrap(); }
++    w.commit().unwrap();
++    drop(w);
++    seg(d, 1).write_all_at(&[0u8; 4096], 4096).unwrap();
++    64 + framed(100)
++}
++
++#[test]
++fn all() {
++    // S1: salvage on the fabricated F3 state.
++    mode(None, None);
++    let d = tempfile::tempdir().unwrap();
++    e2_state(d.path());
++    let before = std::fs::read(segp(d.path(), 1)).unwrap();
++    let (s, x) = match Wal::open(d.path(), cfg()) { Err(WalError::TornMidLog { segment, offset }) => (segment, offset), o => panic!("S1 strict: {:?}", o.map(|(_, r)| r)) };
++    eprintln!("S1 strict: TornMidLog segment={s:?} offset={x}");
++    assert_eq!(std::fs::read(segp(d.path(), 1)).unwrap(), before, "strict open must not modify the segment");
++    // wrong name ⇒ still fatal, nothing modified (S3)
++    mode(Some(1), Some("1:999"));
++    assert!(matches!(Wal::open(d.path(), cfg()), Err(WalError::TornMidLog { .. })));
++    assert_eq!(std::fs::read(segp(d.path(), 1)).unwrap(), before);
++    assert!(evidence(d.path()).is_empty());
++    // floor above the cut ⇒ refused, nothing modified
++    mode(Some(5), Some(&format!("{}:{}", s.0, x)));
++    assert!(matches!(Wal::open(d.path(), cfg()), Err(WalError::TornMidLog { .. })));
++    assert_eq!(std::fs::read(segp(d.path(), 1)).unwrap(), before);
++    assert!(evidence(d.path()).is_empty());
++    // S6 prep: keep a copy of the pre-salvage directory
++    let d6 = tempfile::tempdir().unwrap();
++    copy_dir(d.path(), d6.path());
++    // salvage
++    mode(Some(1), Some(&format!("{}:{}", s.0, x)));
++    let (mut w, rep) = Wal::open(d.path(), cfg()).unwrap();
++    eprintln!("S1 salvage: durable={:?} tail={:?}", rep.durable_lsn, rep.tail_state);
++    assert_eq!(rep.durable_lsn, Lsn(4));
++    let ev = evidence(d.path());
++    assert_eq!(ev.len(), 1, "{ev:?}");
++    let evb = std::fs::read(d.path().join(&ev[0])).unwrap();
++    assert_eq!(evb, &before[x as usize..], "evidence must be byte-identical to the cut region");
++    let after = std::fs::read(segp(d.path(), 1)).unwrap();
++    assert_eq!(&after[..x as usize], &before[..x as usize], "acknowledged prefix untouched");
++    assert!(after[x as usize..].iter().all(|&b| b == 0), "cut region zero to EOF");
++    // D10: the new timeline writes records of the same sizes; nothing old may come back.
++    mode(None, None);
++    for i in 0..3u8 { w.append(&[0xE0 + i; 1000]).unwrap(); }
++    assert_eq!(w.commit().unwrap(), Lsn(7));
++    drop(w);
++    let (w, rep) = Wal::open(d.path(), cfg()).unwrap();
++    assert_eq!((rep.durable_lsn, rep.tail_state), (Lsn(7), TailState::Clean));
++    let r = replay(&w);
++    assert_eq!(r.len(), 7);
++    assert!(r[4..].iter().all(|(_, p)| p[0] >= 0xE0), "no stale payload");
++    drop(w);
++    eprintln!("S1 ok: reopen strict Clean durable=7, 7 records, no stale payloads; evidence {} ({} bytes)", ev[0], evb.len());
++
++    // S6: crash after the evidence was made durable, before any zero reached the disk:
++    // the segment is as before, an evidence file exists. Strict still fails; salvage again works.
++    std::fs::copy(d.path().join(&ev[0]), d6.path().join(&ev[0])).unwrap();
++    assert!(matches!(Wal::open(d6.path(), cfg()), Err(WalError::TornMidLog { .. })));
++    mode(Some(1), Some(&format!("{}:{}", s.0, x)));
++    let (_w, rep) = Wal::open(d6.path(), cfg()).unwrap();
++    assert_eq!(rep.durable_lsn, Lsn(4));
++    eprintln!("S6 ok: second salvage after a simulated crash; evidence files {:?}", evidence(d6.path()));
++    assert_eq!(evidence(d6.path()).len(), 2);
++    drop(_w);
++
++    // S7: crash inside the zeroing with only a prefix of the zeros persisted: default open handles it.
++    let d7 = tempfile::tempdir().unwrap();
++    mode(None, None);
++    e2_state(d7.path());
++    seg(d7.path(), 1).write_all_at(&vec![0u8; 512], x).unwrap();
++    let (_w, rep) = Wal::open(d7.path(), cfg()).unwrap();
++    eprintln!("S7: prefix of zeroing persisted ⇒ strict open: durable={:?} tail={:?}", rep.durable_lsn, rep.tail_state);
++    assert_eq!(rep.durable_lsn, Lsn(4));
++    drop(_w);
++
++    // S2: corruption of ACKNOWLEDGED data early in the active segment.
++    let d2 = tempfile::tempdir().unwrap();
++    {
++        let (mut w, _) = Wal::open(d2.path(), cfg()).unwrap();
++        for c in 0..4 { for i in 0..5u8 { w.append(&[c * 5 + i + 1; 500]).unwrap(); } w.commit().unwrap(); }
++        assert_eq!(w.durable_lsn(), Lsn(20));
++    }
++    let off5 = 64 + 4 * framed(500);
++    let f = seg(d2.path(), 1);
++    let mut b = [0u8; 1]; f.read_exact_at(&mut b, off5 + 100).unwrap(); b[0] ^= 0x40; f.write_all_at(&b, off5 + 100).unwrap(); drop(f);
++    let before2 = std::fs::read(segp(d2.path(), 1)).unwrap();
++    let (s2, x2) = match Wal::open(d2.path(), cfg()) { Err(WalError::TornMidLog { segment, offset }) => (segment, offset), o => panic!("S2 strict: {:?}", o.map(|(_, r)| r)) };
++    mode(Some(20), Some(&format!("{}:{}", s2.0, x2)));
++    assert!(matches!(Wal::open(d2.path(), cfg()), Err(WalError::TornMidLog { .. })), "floor 20 must refuse");
++    assert_eq!(std::fs::read(segp(d2.path(), 1)).unwrap(), before2);
++    assert!(evidence(d2.path()).is_empty());
++    mode(Some(0), Some(&format!("{}:{}", s2.0, x2)));
++    let (_w, rep) = Wal::open(d2.path(), cfg()).unwrap();
++    eprintln!("S2: floor 0 on acked corruption ⇒ durable={:?} (20 were acknowledged): 16 acknowledged records dropped, only the report says so", rep.durable_lsn);
++    assert_eq!(rep.durable_lsn, Lsn(4));
++    drop(_w);
++
++    // S4: damage in a SEALED segment is never salvaged.
++    let d4 = tempfile::tempdir().unwrap();
++    let small = WalConfig { segment_size: 4096, max_record_size: 1024 };
++    {
++        let (mut w, _) = Wal::open(d4.path(), small).unwrap();
++        for i in 0..30u8 { w.append(&[i; 500]).unwrap(); w.commit().unwrap(); }
++    }
++    let f = seg(d4.path(), 1);
++    f.read_exact_at(&mut b, 64 + 100).unwrap(); b[0] ^= 1; f.write_all_at(&b, 64 + 100).unwrap(); drop(f);
++    mode(Some(0), None);
++    let r = Wal::open(d4.path(), small);
++    eprintln!("S4: sealed damage with salvage enabled ⇒ {:?}", r.as_ref().map(|(_, r)| *r).map_err(|e| format!("{e:?}")));
++    assert!(matches!(r, Err(WalError::Corruption { .. })));
++    assert!(evidence(d4.path()).is_empty());
++
++    // S5: near u64::MAX.
++    let d5 = tempfile::tempdir().unwrap();
++    mode(None, None);
++    {
++        let (mut w, _) = Wal::options().seed(Lsn(u64::MAX - 3)).open(d5.path(), cfg()).unwrap();
++        for i in 0..4u8 { w.append(&[i + 1; 300]).unwrap(); }
++        assert_eq!(w.commit().unwrap(), Lsn(u64::MAX));
++    }
++    let base5 = u64::MAX - 3;
++    let f = seg(d5.path(), base5);
++    let o = 64 + 2 * framed(300); // record MAX-1
++    f.read_exact_at(&mut b, o + 50).unwrap(); b[0] ^= 1; f.write_all_at(&b, o + 50).unwrap(); drop(f);
++    let r = Wal::open(d5.path(), cfg());
++    eprintln!("S5 strict (damage in MAX-1, MAX valid after): {:?}", r.as_ref().map(|(_, r)| *r).map_err(|e| format!("{e:?}")));
++    assert!(matches!(r, Err(WalError::TornMidLog { .. })));
++    mode(Some(0), None);
++    let (mut w, rep) = Wal::open(d5.path(), cfg()).unwrap();
++    assert_eq!(rep.durable_lsn, Lsn(u64::MAX - 2));
++    mode(None, None);
++    assert_eq!(w.append(b"a").unwrap(), Lsn(u64::MAX - 1));
++    assert_eq!(w.append(b"b").unwrap(), Lsn(u64::MAX));
++    assert!(matches!(w.append(b"c"), Err(WalError::LsnExhausted)));
++    assert_eq!(w.commit().unwrap(), Lsn(u64::MAX));
++    drop(w);
++    let (w, rep) = Wal::open(d5.path(), cfg()).unwrap();
++    assert_eq!(rep.durable_lsn, Lsn(u64::MAX));
++    let r = replay(&w);
++    assert_eq!(r.len(), 4); assert_eq!(r[3].1, b"b");
++    eprintln!("S5 ok: salvage below u64::MAX reopens the LSN space; the old MAX record is not resurrected");
++}
+diff --git a/tests/f3_sidefile_cost.rs b/tests/f3_sidefile_cost.rs
+new file mode 100644
+index 0000000..b133865
+--- /dev/null
++++ b/tests/f3_sidefile_cost.rs
+@@ -0,0 +1,32 @@
++//! PROTOTYPE: cost of a side watermark file synced after every commit (option c1).
++use open_wal::{Wal, WalConfig};
++use std::os::unix::fs::FileExt;
++use std::time::Instant;
++fn pct(v: &mut Vec<u128>, p: f64) -> u128 { v.sort(); v[((v.len() as f64 - 1.0) * p) as usize] }
++#[test]
++fn cost() {
++    let base = std::env::var("F3_COST_DIR").unwrap_or_else(|_| ".".into());
++    let n = 400;
++    for round in 0..2 {
++        for side in [false, true] {
++            let d = tempfile::tempdir_in(&base).unwrap();
++            let (mut w, _) = Wal::open(d.path(), WalConfig { segment_size: 8 << 20, max_record_size: 4096 }).unwrap();
++            let wm = std::fs::OpenOptions::new().create(true).write(true).open(d.path().join("WATERMARK")).unwrap();
++            wm.write_all_at(&[0u8; 32], 0).unwrap(); wm.sync_all().unwrap();
++            let mut t = Vec::with_capacity(n);
++            for i in 0..n {
++                w.append(&[7u8; 256]).unwrap();
++                let s = Instant::now();
++                let l = w.commit().unwrap();
++                if side {
++                    // two alternating 16-byte slots: lsn + crc (crc omitted here; cost is the sync)
++                    wm.write_all_at(&l.0.to_le_bytes(), ((i % 2) * 16) as u64).unwrap();
++                    wm.sync_data().unwrap();
++                }
++                t.push(s.elapsed().as_micros());
++            }
++            let (p50, p99) = (pct(&mut t, 0.5), pct(&mut t, 0.99));
++            eprintln!("round {round} side_file={side}: commit p50={p50} us p99={p99} us mean={} us", t.iter().sum::<u128>() / n as u128);
++        }
++    }
++}
