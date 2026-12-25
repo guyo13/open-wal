@@ -118,6 +118,13 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-25, autonomous run): #73 MERGED to `main` as `f190a8a` (squash, rewritten message). The owner authorized merging at the designer's discretion and asked for a decision log: https://claude.ai/artifact/8KGjgB3VWBMw9gttQWmpfS.**
+  - **F8 verified on the owner's Mac (macOS 15.7.5), not with `dtruss`** (`sudo` needs a password): a DYLD interposer on `fcntl` / `fsync` (`docs/research/macos/fcntl_log.c`). At `48b6c61`: 4 plain `fsync` calls, all on directories. At `83a0c9c`: none; `F_FULLFSYNC` on each `.wal`, the WAL directory and its parent, all returning 0 (cold start with rolls, and a reopen). `tests/macos_fullfsync.rs`: 3 passed, the `dtruss` test ignored.
+  - **Fuzz clock:** F1 `recovery` resets to `f190a8a`.
+  - **Rule from now on:** implementing agents do not edit this ledger; the designer does.
+  - **Dispatched:** issue #58 mutation-row CI harness and the fuzz-baseline move (agent `session_0179ehu8hhmknkTBXZyRuEnW`).
+  - **In preparation (background agents):** kickoff P (F1 cache-drop at open), kickoff J refresh (RM7b), the F3 recovery-mode design.
+  - **Order:** F1, then F3 (same files); RM7b in parallel; then RM8, the release-gate runs, 0.3.0.
 - **LATEST (2026-12-11, kickoff O review): #73 (WAL small findings: F11, F5, F10, F8, docs, repairs) APPROVED at `c2bfd9b` — ready for the owner to merge. Item 4 (F8, macOS) is not verified until the owner runs the `dtruss` proof.**
   - **Run by the reviewer:** root 231 (234 with `fuzzing`), clippy (both), fmt, replica 168, T8b script, `fsync-fault.sh` (7), `open-sync-presence.sh`; LazyFS on a local mount: gate 7 + 4 + 4, torn cases 12 of 12. CI all green incl. macOS `H4 Half A` (the directory `F_FULLFSYNC` call succeeds on the hosted runner).
   - **18 reviewer mutations** (`docs/mutation-rows/seed/m73.py`): 18 caught. "Directory fsync before the rename" and "copy + unlink instead of rename" fail the strace script only.
