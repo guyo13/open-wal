@@ -273,19 +273,38 @@ fn sample_r4(p: &Prim, id: usize, r: &Proxied) {
 /// replica is then served the gap from the log in several chunks and cut over
 /// to the ring — all inside ONE session — while the writer keeps appending and
 /// committing.
+///
+/// **Timeouts.** While the proxy is paused nothing reaches the receiver, not
+/// even a heartbeat: to the receiver the primary is silent, and closing the
+/// session after `idle_timeout` is what it is specified to do
+/// (`ReceiverConfig::idle_timeout`, dead-primary detection). That would be a
+/// second session caused by the test's own fault, not by the overflow, so
+/// every timer the pause can trip is set to [`T1_PAUSE_BUDGET`] — the
+/// receiver's `idle_timeout` and the shipper's `io_timeout` (its blocked
+/// write and its ACK reader) — and the test fails by name if the pause
+/// outlasts it. The receiver's default `idle_timeout` is covered where a
+/// silent primary is the subject: `tests/receiver.rs`
+/// (`default_idle_timeout_detects_a_dead_primary` and the test after it) and
+/// T15 here.
 #[test]
 fn t1_overflow_falls_back_in_session_and_cuts_over() {
     const LEN: usize = 240;
+    /// Longer than the proxy pause can last on any runner this suite is
+    /// expected to pass on (about 1.2 s unloaded; 5–6.5 s measured with eight
+    /// copies of this binary running at once on four cores).
+    const T1_PAUSE_BUDGET: Duration = Duration::from_secs(60);
     let wcfg = WalConfig {
         segment_size: 1024 * 1024,
         max_record_size: 256,
     };
     let rdir = tempfile::tempdir().unwrap();
-    let r = Proxied::start(rdir.path(), rx_cfg(wcfg));
+    let mut rcfg = rx_cfg(wcfg);
+    rcfg.idle_timeout = Some(T1_PAUSE_BUDGET);
+    let r = Proxied::start(rdir.path(), rcfg);
     let mut p = Prim::open(wcfg);
     let mut cfg = ship_cfg(vec![r.addr()]);
     cfg.ring_bytes = 4096 * 256;
-    cfg.io_timeout = Duration::from_secs(60);
+    cfg.io_timeout = T1_PAUSE_BUDGET;
     cfg.catchup_chunk_records = 2000;
     p.start(cfg);
 
@@ -303,6 +322,7 @@ fn t1_overflow_falls_back_in_session_and_cuts_over() {
     // socket buffers hold — so the network thread blocks in write() and the
     // ring overflows past its cursor.
     r.proxy.pause();
+    let paused_at = Instant::now();
     let before_pause = r.proxy.last().last_record.unwrap();
     for i in 0..150_000u64 {
         p.append(LEN);
@@ -313,6 +333,15 @@ fn t1_overflow_falls_back_in_session_and_cuts_over() {
     }
     p.commit();
     r.proxy.resume();
+    // Not an assertion about the library: past the budget, the receiver's
+    // idle timeout or the shipper's I/O timeout may have ended the session
+    // legitimately, and every "one session" check below would be wrong.
+    let paused = paused_at.elapsed();
+    assert!(
+        paused < T1_PAUSE_BUDGET / 2,
+        "test rig too slow: the proxy pause lasted {paused:?}, too close to the \
+         {T1_PAUSE_BUDGET:?} the session's timeouts allow a silent link"
+    );
 
     // The network thread drains what it had, sees NeedsCatchUp and posts a
     // chunk request. Everything before the chunk's first LSN is on its socket
