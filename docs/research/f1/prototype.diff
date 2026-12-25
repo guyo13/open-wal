@@ -1,0 +1,42 @@
+diff --git a/src/segment.rs b/src/segment.rs
+index 85a6785..682963c 100644
+--- a/src/segment.rs
++++ b/src/segment.rs
+@@ -137,6 +137,17 @@ pub(crate) fn sync_data_fully(file: &File) -> io::Result<()> {
+ /// back to an explicit zero-fill to the same effect: a fully allocated,
+ /// zero-initialized segment. The single `sync_data_fully` below covers both the
+ /// zero-fill and the header.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub(crate) fn drop_cached_pages(file: &File) -> io::Result<()> {
++    if std::env::var_os("WAL_PROTO_NO_DROP").is_some() { return Ok(()); }
++    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed) {
++        Ok(()) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
++        Err(e) => Err(io::Error::from(e)),
++    }
++}
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++pub(crate) fn drop_cached_pages(_file: &File) -> io::Result<()> { Ok(()) }
++
+ pub(crate) fn create(dir: &Path, base_lsn: Lsn, segment_size: u64) -> Result<File> {
+     let path = dir.join(filename_for(base_lsn));
+     let file = OpenOptions::new()
+diff --git a/src/wal.rs b/src/wal.rs
+index e51cad3..3e17b05 100644
+--- a/src/wal.rs
++++ b/src/wal.rs
+@@ -333,6 +333,7 @@ impl<O: DurabilityObserver> Wal<O> {
+         let name = segment::filename_for(base);
+         let path = dir.join(&name);
+         let file = OpenOptions::new().read(true).write(true).open(&path)?;
++        if std::env::var_os("WAL_PROTO_NO_DROP_DISCARD").is_none() { segment::drop_cached_pages(&file)?; }
+ 
+         let mut header = [0u8; HEADER_SIZE as usize];
+         match file.read_exact_at(&mut header, 0) {
+@@ -406,6 +407,7 @@ impl<O: DurabilityObserver> Wal<O> {
+                 .read(true)
+                 .write(true)
+                 .open(dir.join(segment::filename_for(base)))?;
++            if is_active || std::env::var_os("WAL_PROTO_ACTIVE_ONLY").is_none() { segment::drop_cached_pages(&file)?; }
+ 
+             // Validate the header and confirm it matches its filename. A bad
+             // header is fatal (§8.1 step 2): the header is written and synced at
