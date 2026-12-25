@@ -11,9 +11,13 @@ lives here. It runs inside every `Wal::open`, before the handle is returned.
    order — recovery must be deterministic.)
 2. **Validate headers.** Each segment starts with a checksummed header written
    and synced at creation. A corrupt header on a sealed segment is fatal. One
-   special case is forgiven: a highest-base file with an incomplete header is
-   the residue of a crash *during* segment creation — it provably contains no
-   durable records, so it is discarded.
+   special case is forgiven: a highest-base file with a bad header and
+   **nothing but zeros after it** is the residue of a crash *during* segment
+   creation. It holds no record, so recovery sets it aside: the file is renamed
+   to `<name>.wal.discarded` and the previous segment becomes the active one.
+   It is never deleted. If a single byte after the header is non-zero, the file
+   may hold records, and `open` fails with `BadSegmentHeader` and leaves the
+   file exactly as it is. See [Set-aside files](#set-aside-files) below.
 3. **Scan records.** Each segment's records are walked in order, checking
    length bounds, CRC-32C, and LSN continuity, until the end-of-records
    sentinel (an all-zero header in the pre-allocated zero region).
@@ -178,3 +182,21 @@ teardown — which can complete slightly *after* the process is otherwise gone.
 A supervisor that restarts the writer immediately may see a brief, spurious
 `WalError::Locked` on the first `open`. Retry with a short backoff (up to
 about a second) before treating `Locked` as a genuine concurrent writer.
+
+## Set-aside files
+
+A crash while a segment is being created (at a cold start, or when a commit
+rolls to a new segment) can leave a file with the segment's name and no valid
+header. The next `open` renames it to `<name>.wal.discarded`, for example
+`00000000000000000042.wal.discarded`, and carries on with the previous segment.
+
+- The WAL never reads, writes or deletes a `.discarded` file again, and a new
+  segment with the same number does not collide with it. **It is yours to
+  delete.** Each one is as large as a segment (or empty), and one is left per
+  crashed create, so remove them as part of routine cleanup.
+- `open` sets a file aside only when everything after its 64-byte header is
+  zero. Otherwise it returns `BadSegmentHeader` and touches nothing: a segment
+  that may contain records is never removed or hidden behind your back. Look at
+  the file before you decide what to do with it.
+- If something that is not a file already has the `.discarded` name (a
+  directory), `open` fails with an I/O error.

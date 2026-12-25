@@ -70,6 +70,13 @@ that no longer exist fails with an error rather than silently starting at the
 oldest available record. A reader silently jumping from LSN 100 to LSN 100000
 is the footgun this rule forbids.
 
+**A reader never goes past `durable_lsn`.** It yields records up to the
+`durable_lsn` the `Wal` had when you created the reader, and nothing above it.
+On a healthy handle that is simply the end of the log. It matters after a
+failed `commit`: the records that commit wrote and could not sync are still in
+the files, and a reader on that poisoned handle does not hand them to you. Its
+stream ends before them, and its `position()` is `None`.
+
 The reader holds a shared borrow of the `Wal`, so the borrow checker prevents
 appending while a `Reader` is alive — read, drop the reader, then write. (For
 readers that run *concurrently* with the writer — tailing from another thread
@@ -116,8 +123,10 @@ outlives the reader and any `append`/`commit`/`checkpoint` in between.
 
 - **`position()` is `Some` at a clean end of log.** Resuming there later yields
   whatever was committed since. It is `None` only when the reader cannot be
-  resumed: after an error, after the stream ended on an invalid record, or after
-  the very last possible LSN (`u64::MAX`) was yielded.
+  resumed: after an error, after the stream ended on an invalid record, after
+  it stopped short of records above `durable_lsn` (only on a handle whose last
+  `commit` failed), or after the very last possible LSN (`u64::MAX`) was
+  yielded.
 - **Right after `reader_from(from)`, before the first `next()`, the position is
   the start of the containing segment** — the skip to `from` happens inside the
   first `next()`. A position does not remember `from`.

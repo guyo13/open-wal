@@ -2,8 +2,12 @@
 //! by fsyncing the parent directory: for each level it creates, after a cold
 //! start, and after recovering an existing log.
 //!
-//! - **F1 (functional):** a missing nested path, a pre-existing empty directory
-//!   and a bare relative name all open, append, commit and reopen.
+//! - **F1 (functional):** a missing nested path and a pre-existing empty
+//!   directory open, append, commit and reopen. The bare-relative-name case
+//!   re-executes the test binary in a child process, so it lives in its own
+//!   binary, `tests/parent_dir_fsync_child.rs` (issue #70: a forked child holds
+//!   a copy of every open `LOCK` descriptor of its parent until it execs, and a
+//!   test here that reopened in that window saw `Locked`).
 //! - **F3 (the one tolerated failure):** a *pre-existing* empty directory whose
 //!   parent cannot be opened still opens; a directory this call *creates* under
 //!   such a parent is an error. Needs a non-root process (root bypasses
@@ -17,11 +21,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
 use open_wal::{Lsn, Wal, WalConfig, WalError};
-
-const CHILD_ENV: &str = "OPEN_WAL_PARENT_DIR_CHILD";
 
 fn cfg() -> WalConfig {
     WalConfig {
@@ -83,51 +84,6 @@ fn f1_path_that_is_a_file_is_an_error_not_a_panic() {
         Wal::open(&file.join("below"), cfg()),
         Err(WalError::Io(_))
     ));
-}
-
-/// Child half of the bare-relative-name test: a no-op unless re-executed by
-/// [`f1_bare_relative_directory_name`] with `CHILD_ENV` set and the current
-/// directory pointed at a scratch directory (so the test binary's own cwd is
-/// never changed).
-#[test]
-fn f1_bare_relative_child() {
-    let Ok(name) = std::env::var(CHILD_ENV) else {
-        return;
-    };
-    assert!(Path::new(&name).is_relative());
-    write_reopen_replay(Path::new(&name));
-}
-
-#[test]
-fn f1_bare_relative_directory_name() {
-    let tmp = tempfile::tempdir().unwrap();
-    for name in ["wal", "x/y"] {
-        let exe = std::env::current_exe().expect("current test binary");
-        let out = Command::new(exe)
-            .args(["--exact", "f1_bare_relative_child", "--test-threads=1"])
-            .env(CHILD_ENV, name)
-            .current_dir(tmp.path())
-            .output()
-            .expect("spawn child");
-        assert!(
-            out.status.success(),
-            "child failed for relative dir {name:?}:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // The child ran the real test (not zero tests) and the log landed under
-        // the child's cwd, i.e. the relative name was resolved there.
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-            "child did not run the test for {name:?}"
-        );
-        assert!(
-            tmp.path()
-                .join(name)
-                .join("00000000000000000001.wal")
-                .is_file()
-        );
-    }
 }
 
 /// Restores a directory's mode on drop so the tempdir can be cleaned up even

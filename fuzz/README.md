@@ -27,8 +27,9 @@ cargo +nightly fuzz run recovery -- -runs=100000
 
 # Long run (the §14.13 release gate: >= 24 CPU-hours PER TARGET, zero crashes,
 # bounded-scan counter never exceeded, accumulated SINCE the last parser/format
-# change — currently d844d5f for recovery/structure, v7.1; decode/model carry
-# over from 2b198e7 — see the regrow log below).
+# change THAT TARGET can reach. The clock is per target — currently recovery
+# 48b6c61 (and it resets again at the merge commit of the audit-F10 change),
+# structure d844d5f, decode and model 2b198e7 — see the regrow log below).
 cargo +nightly fuzz run recovery
 ```
 
@@ -79,13 +80,26 @@ so the next format change has a precedent:
   (`DuplicateMaxLsn`). **F2 `decode` and F4 `model` carry over** from `2b198e7`: F2's
   single-record decoder is byte-identical, and F4 has no seed so it cannot construct a
   `u64::MAX` log. The 24-CPU-h gate was met at `2b198e7` for all four; F1 + F3 re-run
-  pending (~48 CPU-h). `fuzz-gate.yml` defaults `format_baseline` to `d844d5f`.
+  pending (~48 CPU-h). `fuzz-gate.yml` defaulted its single `format_baseline` to `d844d5f`
+  at that time (replaced by per-target baselines, below).
 - **Audit-F2 fix (kickoff N: every recovering `open` zeroes the active segment's tail)** —
   no corpus regrow (no format, classifier or decoder change). Rule (designer decision
   2026-12-05): the **F1 `recovery` clock resets to the merge commit of the F2 fix**;
   F2 `decode`, F3 `structure` and F4 `model` carry over from their current baselines.
-  `fuzz-gate.yml` still has one `format_baseline` for all targets; a per-target
-  baseline is a follow-up after that merge.
+  That merge commit is `48b6c61` (PR #72).
+- **Per-target baselines (kickoff O).** `fuzz-gate.yml` takes one baseline per target
+  instead of the single `format_baseline` input: `baseline_recovery` = `48b6c61`,
+  `baseline_structure` = `d844d5f`, `baseline_decode` = `2b198e7`, `baseline_model` =
+  `2b198e7`. The ancestry check runs for each, and the evidence JSON records each
+  target's own baseline (a `baselines` object, and `baseline` in every target row).
+  **The baselines say where each clock starts; they do not shorten the gate run**,
+  which still runs all four targets for the full hours.
+- **Audit-F10 fix (kickoff O: an invalid highest header with a non-zero byte after it
+  is fatal; an all-zero body is renamed aside)** — no corpus regrow (no format,
+  classifier or decoder change). Rule (designer decision): it changes which files
+  `open` accepts, a path F1 `recovery` reaches, so the **F1 `recovery` clock resets
+  again, to the merge commit of that change**; F2, F3 and F4 carry over. The
+  `baseline_recovery` default is updated to that commit once it exists (after merge).
 
 ## Coverage & regression trust model
 

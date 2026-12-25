@@ -38,7 +38,7 @@ Two gates that the build sandbox could not run are now **automated on hosted CI*
 |---|---|---|---|
 | `.github/workflows/ci.yml` (`dirfsync-presence`) | **§14.4d Tier-1** (dir-fsync presence) | `ubuntu-latest` | **per-PR**, deterministic, `strace` only — correct issues the roll-time dir-fsync, inject does not. |
 | `.github/workflows/m8-dmflakey.yml` | **H3-physical (#16)** + **§14.4d Tier-2/3 (#17)** | `ubuntu-latest` | hosted VMs reach `dm-flakey`; H3 ext4 is the hard gate; §14.4d behavioral is CLOSED as a documented negative result (`ext4-writeback` + ext4 both INCONCLUSIVE-by-design, informational). **Best-effort + loud skip** if a runner image lacks dm-flakey (gate stays OPEN, never faked). |
-| `.github/workflows/m8-macos.yml` | **H4 Half A (#19)** | `macos-latest` | `cargo test --test macos_fullfsync` (routing/smoke). **Half B** (the `dtruss` trace, root + SIP) stays owner-run below. |
+| `.github/workflows/m8-macos.yml` | **H4 Half A (#19)** | `macos-latest` | `cargo test --test macos_fullfsync` (routing/smoke, incl. every directory-sync path since audit F8). **Half B** (the `dtruss` trace, root + SIP) stays owner-run below. |
 
 Both emit the §5 evidence ledger as a workflow artifact on **every** run, and post it
 to the gate's issue **only on a manual `workflow_dispatch`** — the human sign-off
@@ -292,26 +292,54 @@ hardware.
 ## H4 — macOS `F_FULLFSYNC` (OWNER-RUN on macOS)
 
 On macOS/APFS a plain `fsync` does not flush the drive cache; durability requires
-`fcntl(fd, F_FULLFSYNC)` (§8.3). The WAL routes every durable sync through
-`segment::sync_data_fully`, which is `fcntl_fullfsync` on macOS.
+`fcntl(fd, F_FULLFSYNC)` (§8.3). The WAL routes every **data** sync through
+`segment::sync_data_fully` and, since audit F8 (kickoff O), every **directory**
+sync through `wal::fsync_dir_file`; both are `fcntl_fullfsync` on macOS.
 
-- Smoke (plain macOS CI): `tests/macos_fullfsync.rs::commit_is_durable_on_macos`.
-- Syscall-trace proof (root): run a commit under `dtruss -t fcntl` and confirm an
-  `F_FULLFSYNC` fcntl appears. **Note:** on a SIP-enabled host dtruss does **not**
-  symbolize the fcntl command — it prints the raw number `0x33` (== 51 ==
-  `F_FULLFSYNC`, per `<sys/fcntl.h>`), so grep for both:
+- Smoke (plain macOS CI, Half A): `tests/macos_fullfsync.rs` —
+  `commit_is_durable_on_macos`; `o4_every_directory_sync_path_succeeds_on_macos`
+  (a fresh nested directory, a commit across a roll, a checkpoint, a reopen, the
+  §8.4 set-aside: every directory-sync path must succeed, i.e. `F_FULLFSYNC` must
+  be accepted on a read-only directory descriptor); and
+  `dtruss_trace_classifier_tells_files_from_directories` (the trace parser only).
+- Syscall-trace proof (root, Half B, **owner-run**): run a cold start + commit
+  under `dtruss` and require an `F_FULLFSYNC` fcntl on the descriptor of a `.wal`
+  file **and, separately,** one on the descriptor of a directory. The test traces
+  all syscalls (no `-t fcntl`): it needs the `open` lines to know what each
+  descriptor is. **Note:** on a SIP-enabled host dtruss does **not** symbolize the
+  fcntl command — it prints the raw number `0x33` (== 51 == `F_FULLFSYNC`, per
+  `<sys/fcntl.h>`); the test accepts both spellings.
 
 ```bash
-# automated (matches symbolic name OR the numeric 0x33 command):
+# 1. Half A (no root), from the repository root:
+cargo test --test macos_fullfsync -- --nocapture
+#    expect: 3 passed, 1 ignored
+
+# 2. Half B (root): build the workload first, then run the ignored test.
+cargo build --bin power_pull_workload
 sudo cargo test --test macos_fullfsync -- --ignored --nocapture
-# or manual:
-sudo dtruss -t fcntl target/debug/power_pull_workload /tmp/h4wal stdout 8 8 64 2>&1 \
-  | grep -E 'F_FULLFSYNC|, 0x33,'
-# expect lines like:  fcntl(0x4, 0x33, 0x0)  = 0 0
+#    expect: durable_path_issues_full_fsync_under_dtruss ... ok
+
+# 3. If step 2 fails, capture the raw trace for the report:
+rm -rf /tmp/h4wal && mkdir /tmp/h4wal
+sudo dtruss target/debug/power_pull_workload /tmp/h4wal stdout 8 8 64 2> /tmp/h4-dtruss.txt
+grep -E 'open|F_FULLFSYNC|, 0x33,' /tmp/h4-dtruss.txt
+#    expect: open("…/00000000000000000001.wal\0", …) = N 0   followed by   fcntl(0xN, 0x33, 0x0) = 0 0
+#    and:    open("/tmp/h4wal\0", …)                 = M 0   followed by   fcntl(0xM, 0x33, 0x0) = 0 0
 ```
 
-**Status: OPEN-pending-macOS** (cannot run on a Linux host; the cfg(macos) test does
-not even compile on Linux — exercise it in macOS dev/CI).
+**If a directory `F_FULLFSYNC` fails** (step 1's `o4_…` test reports an `Io` error
+from `open`, `commit` or `checkpoint`), report the errno. The implementation has
+**no fallback** to plain `fsync` for directories: whether to add one is an owner
+decision, not something to patch around.
+
+**Status:** the data-sync half was verified on owner macOS hardware on 2026-06-25
+(`dtruss -t fcntl`, any `F_FULLFSYNC` line). **That run does not cover the
+directory half or the tightened per-descriptor assertion**, which were written on
+Linux and never executed: **OPEN-pending-owner-run** until steps 1 and 2 are run
+on macOS. Not known: whether a file system without directory sync returns
+`EINVAL` for `F_FULLFSYNC` on a directory as Linux does for `fsync`
+(`fsync_parent_of` tolerates exactly `EINVAL`, on both platforms).
 
 ---
 

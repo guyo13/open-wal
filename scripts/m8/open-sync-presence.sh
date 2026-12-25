@@ -49,11 +49,15 @@
 #        the directory; pwrite64 on the active segment ONLY, from the truncation
 #        point X = 1856 to segment_size.
 #   5. REOPEN, DISCARD — the three-segment log plus a zero-length highest `.wal`
-#        (a crashed segment create, §8.4): the file is unlinked and what was a
-#        sealed segment becomes the active one and is zeroed like any active
+#        (a crashed segment create, §8.4): the file is RENAMED to the same name
+#        plus `.discarded` — exactly one rename, never an unlink (audit F10) —
+#        and that rename comes before the first fsync of the directory. What was
+#        a sealed segment becomes the active one and is zeroed like any active
 #        segment. One fdatasync on each remaining segment, and exactly TWO fsyncs
 #        of the directory (the discard's and step 5's). The parent fsync follows
 #        BOTH.
+#   Every case asserts that no `.wal` is unlinked; every case but 5 asserts
+#   that nothing in the directory is renamed or unlinked at all.
 #   6. REOPEN, SEALED SLACK — cases 2–5 use sealed segments that are exactly
 #        full, where a zeroing of `[X, segment_size)` would be empty and so could
 #        not be seen. Here the payload is 180 bytes (a 200-byte frame; 20 fill a
@@ -103,7 +107,7 @@ run() {
 # $WORK/trace_<tag>.txt.
 trace_run() {
   local tag="$1" dir="$2" total="$3" batch="$4" payload="${5:-$PAYLOAD}"
-  strace -y -f -e trace=openat,fsync,fdatasync,pwrite64,exit_group -o "$WORK/trace_${tag}.txt" \
+  strace -y -f -e trace=openat,fsync,fdatasync,pwrite64,rename,renameat,renameat2,unlink,unlinkat,exit_group -o "$WORK/trace_${tag}.txt" \
     "$BIN" "$dir" stdout "$total" "$batch" "$payload" >/dev/null 2>&1 \
     || die "${tag}: the traced workload exited non-zero (see $WORK/trace_${tag}.txt)"
 }
@@ -126,13 +130,36 @@ FRAMED = 224  # a 200-byte payload
 WALCREATE = re.compile(r'\bopenat\([^"]*"([^"]+\.wal)", [^)]*O_CREAT[^)]*\)\s+= \d+')
 WALOPEN = re.compile(r'\bopenat\([^"]*"([^"]+\.wal)", [^)]*\)\s+= \d+')
 EXIT = re.compile(r'\bexit_group\(')
+# rename("old", "new") / renameat(AT_FDCWD<…>, "old", AT_FDCWD<…>, "new") /
+# renameat2(…, "old", …, "new", flags); unlink("path") / unlinkat(AT_FDCWD<…>, "path", flags).
+RENAME = re.compile(r'\brename(?:at2?)?\(.*\)\s+= (-?\d+)')
+UNLINK = re.compile(r'\bunlink(?:at)?\(.*\)\s+= (-?\d+)')
+QUOTED = re.compile(r'"([^"]*)"')
 
 events = []  # (kind, path, rc) in trace order
 pw = {}      # event index of a pwrite -> (offset, length, returned)
+renamed_to = {}  # event index of a rename -> the new path
 for line in open(trace, encoding="utf-8", errors="replace"):
     line = line.rstrip("\n")
     if EXIT.search(line):
         events.append(("exit", "", 0))
+        continue
+    m = RENAME.search(line)
+    if m:
+        names = QUOTED.findall(line)
+        if len(names) != 2:
+            print(f"FAIL [{case}]: cannot parse the rename line: {line}", file=sys.stderr)
+            sys.exit(1)
+        renamed_to[len(events)] = os.path.normpath(names[1])
+        events.append(("rename", os.path.normpath(names[0]), int(m.group(1))))
+        continue
+    m = UNLINK.search(line)
+    if m:
+        names = QUOTED.findall(line)
+        if len(names) != 1:
+            print(f"FAIL [{case}]: cannot parse the unlink line: {line}", file=sys.stderr)
+            sys.exit(1)
+        events.append(("unlink", os.path.normpath(names[0]), int(m.group(1))))
         continue
     for kind, rx in (("fsync", FSYNC), ("fdatasync", FDATA), ("pwrite", PWRITE),
                      ("walcreate", WALCREATE), ("walopen", WALOPEN)):
@@ -152,6 +179,8 @@ def fail(msg):
         extra = ""
         if i in pw:
             extra = f"  offset={pw[i][0]} length={pw[i][1]} returned={pw[i][2]}"
+        if i in renamed_to:
+            extra = f"  -> {renamed_to[i]}"
         print(f"    {i:3d} {k:9s} {p} = {rc}{extra}", file=sys.stderr)
     sys.exit(1)
 
@@ -185,6 +214,23 @@ parent_fsyncs = sum(1 for k, p, _ in events if k == "fsync" and p == parent)
 wal_pwrites = [p for k, p, _ in events if k == "pwrite" and p.endswith(".wal")]
 if "pwrite64(" in open(trace, encoding="utf-8", errors="replace").read() and not pw:
     fail("pwrite64 lines are in the trace but none parsed — the PWRITE pattern is broken")
+
+# Audit F10 (§8.4): nothing is ever unlinked by `open`, and only the discard of
+# an incomplete highest file renames anything.
+renames = [(i, p, renamed_to[i], rc) for i, (k, p, rc) in enumerate(events)
+           if k == "rename" and (in_dir(p) or in_dir(renamed_to[i]))]
+unlinks = [(i, p, rc) for i, (k, p, rc) in enumerate(events) if k == "unlink" and in_dir(p)]
+wal_unlinks = [os.path.basename(p) for _, p, _ in unlinks if p.endswith(".wal")]
+if wal_unlinks:
+    fail(f"a .wal file was unlinked ({wal_unlinks}): open never unlinks a segment file — "
+         f"an incomplete highest file is renamed to <name>.wal.discarded (§8.4)")
+if case != "reopen-discard":
+    if renames:
+        fail(f"unexpected rename in the WAL directory: "
+             f"{[(os.path.basename(a), os.path.basename(b)) for _, a, b, _ in renames]}")
+    if unlinks:
+        fail(f"unexpected unlink in the WAL directory: "
+             f"{[os.path.basename(p) for _, p, _ in unlinks]}")
 
 def writes_on(seg):
     """[(event index, offset, length, returned)] of the pwrite64 calls on seg."""
@@ -224,11 +270,33 @@ elif case in ("reopen", "reopen-empty-active", "reopen-torn", "reopen-discard",
         fail(f"a .wal file was created ({short(creates)}) — not a pure reopen")
     active = on_disk[-1]
     if case == "reopen-discard":
-        # The zero-length highest file is opened, then unlinked (§8.4).
+        # The zero-length highest file is opened, then renamed aside (§8.4).
         gone = opened - set(on_disk)
         if len(gone) != 1 or not set(on_disk) <= opened:
             fail(f"expected the open to open the three segments plus the one "
                  f"discarded file: opened {short(opened)}, on disk {short(on_disk)}")
+        highest = max(opened)
+        if highest not in gone:
+            fail(f"fixture broken: the file that disappeared ({short(gone)}) is not the "
+                 f"highest-base one ({os.path.basename(highest)})")
+        if unlinks:
+            fail(f"unlink in the WAL directory ({[os.path.basename(p) for _, p, _ in unlinks]}): "
+                 f"the incomplete highest file must be renamed aside, never unlinked (§8.4)")
+        want_rename = (highest, highest + ".discarded")
+        got_renames = [(a, b) for _, a, b, _ in renames]
+        if got_renames != [want_rename]:
+            fail(f"expected exactly one rename, of the highest .wal to the same name plus "
+                 f".discarded ({os.path.basename(want_rename[0])} -> "
+                 f"{os.path.basename(want_rename[1])}), got "
+                 f"{[(os.path.basename(a), os.path.basename(b)) for a, b in got_renames]}")
+        if renames[0][3] != 0:
+            fail(f"the rename returned {renames[0][3]}")
+        if not os.path.isfile(want_rename[1]):
+            fail(f"{os.path.basename(want_rename[1])} is not in the directory after the run")
+        dir_fsync_at = [i for i, (k, p, _) in enumerate(events) if k == "fsync" and p == wal_dir]
+        if not dir_fsync_at or renames[0][0] > dir_fsync_at[0]:
+            fail("the rename of the incomplete highest file must come BEFORE the first fsync "
+                 "of the WAL directory: that fsync is what makes the rename durable (§8.4)")
     elif opened != set(on_disk):
         fail(f"the open did not open exactly the segments on disk: opened "
              f"{short(opened)}, on disk {short(on_disk)}")
@@ -390,4 +458,4 @@ check reopen-sealed-slack "$WORK/trace_reopen_slack.txt" "$SLACK" || fail=1
 
 [ "$fail" -eq 0 ] || die "§8.1 step 5 K2 / §8.2.1 N4 (open zeroes the active tail and syncs the recovered log) FAILED — see the case output above."
 
-log "PASS: a recovering open zeroes the active segment from the end of records to the end of the segment and writes no sealed segment, syncs every retained segment once (the active one after its zeroing) and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — and a cold start's syncs and writes are unchanged."
+log "PASS: a recovering open zeroes the active segment from the end of records to the end of the segment and writes no sealed segment, syncs every retained segment once (the active one after its zeroing) and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — an incomplete highest file is renamed aside (never unlinked) before the first directory fsync, and a cold start's syncs and writes are unchanged."

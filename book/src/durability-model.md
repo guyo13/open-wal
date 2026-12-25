@@ -106,7 +106,10 @@ permanent gap.
 
 So there is exactly one policy. On any `write`/`fdatasync` failure:
 
-- The failing `commit` returns an error (`FsyncFailed` or `Io`).
+- The failing `commit` returns an error (`FsyncFailed` or `Io`). `FsyncFailed`
+  carries the operating system's error (`WalError::FsyncFailed(e)`; it is also
+  the error's `source()`), so you can log the errno. Whatever the errno says,
+  the handle is not usable again.
 - `durable_lsn` keeps whatever earlier segments in the batch achieved — it is
   monotonic and never lies.
 - The handle is **poisoned**: every subsequent `append`/`commit`/`checkpoint`

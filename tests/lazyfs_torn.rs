@@ -619,8 +619,10 @@ impl Mount {
             }
         };
         // One `write(2)` for the command and its newline. LazyFS drops the last
-        // byte of whatever one `read` returns; `writeln!` on a `File` issues
-        // two writes, and a read between them truncates the command.
+        // byte of whatever one `read` returns. `writeln!(f, "{command}")` — the
+        // interpolated form — issues two writes on a `File` (the text, then the
+        // newline), and a read between them truncates the command.
+        // `writeln!` with a literal and no argument issues one write.
         f.write_all(format!("{command}\n").as_bytes())
             .map_err(|e| e.to_string())?;
         drop(f);

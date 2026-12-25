@@ -154,8 +154,8 @@ cmd_run() {
   log "report: ${TORN_WORK}/report.md"
 
   log "================================================================"
-  log "VIOLATION(F2) and UNDECIDED(F3:...) lines above are NOT passes: they"
-  log "pin audit findings F2 (D10/D6) and F3 (D9 vs D5) until Phase 2."
+  log "An UNDECIDED(F3:...) line above is NOT a pass: it pins audit finding"
+  log "F3 (D9 vs D5), an open contract question, until the owner decides it."
   log "================================================================"
   [ "$failures" -eq 0 ] || die "${failures} case(s) did not match the manifest (see above)"
   log "all $(manifest_cases | wc -l) cases match scripts/lazyfs-torn.manifest"

@@ -109,7 +109,10 @@ fn clear_cache() {
             Err(e) => panic!("cannot open LazyFS faults FIFO {fifo} (daemon down?): {e}"),
         }
     };
-    writeln!(f, "lazyfs::clear-cache").unwrap();
+    // One `write(2)` for the command and its newline, spelled out so that it
+    // does not depend on how `writeln!` expands (LazyFS drops the last byte of
+    // whatever one `read` returns).
+    f.write_all(b"lazyfs::clear-cache\n").unwrap();
     f.flush().unwrap();
     drop(f);
 
