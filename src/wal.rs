@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Result, WalError};
 use crate::observer::{DurabilityObserver, NullObserver};
 use crate::reader::{Reader, ReaderPos};
+use crate::record::BATCH_INDEX_SATURATED;
 use crate::recovery;
 use crate::segment::{self, HEADER_SIZE, ScanOutcome};
 use crate::{Lsn, WalConfig};
@@ -109,6 +110,12 @@ pub struct Wal<O: DurabilityObserver = NullObserver> {
     max_record_size: u32,
     /// Reusable encode buffer for the current uncommitted batch (§7.1).
     staging: Vec<u8>,
+    /// Number of records in `staging`: the records appended since `open` or
+    /// since the last `commit` that returned `Ok` (§7.1, v7.3). The next
+    /// record's `batch_index` (§5.3) is this plus one, saturated at 65535.
+    /// Relative to the commit batch, never to a segment: a split (§7.3) does
+    /// not touch it.
+    batch_count: u32,
     observer: O,
     /// Set after a durability failure; all subsequent ops return `Poisoned`
     /// (§12).
@@ -315,6 +322,7 @@ impl<O: DurabilityObserver> Wal<O> {
             segment_size: config.segment_size,
             max_record_size: config.max_record_size,
             staging: Vec::new(),
+            batch_count: 0,
             observer,
             poisoned: false,
             _not_sync: PhantomData,
@@ -588,7 +596,12 @@ impl<O: DurabilityObserver> Wal<O> {
         // is full — `LsnExhausted`, which is NOT a poison condition (§12): no
         // state is touched, prior appends still commit, reads still work.
         let lsn = self.last_lsn.checked_next().ok_or(WalError::LsnExhausted)?;
-        crate::record::encode_into(&mut self.staging, lsn, payload);
+        // §5.3 (v7.3): the record's 1-based position in the staging buffer,
+        // saturated at 65535. Every failing check is above this line, so a
+        // failed `append` changes no index. Encoded with the record: one CRC.
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED) - 1) as u16 + 1;
+        crate::record::encode_indexed_into(&mut self.staging, lsn, batch_index, payload);
+        self.batch_count = self.batch_count.saturating_add(1);
         self.last_lsn = lsn;
         Ok(lsn)
     }
@@ -666,6 +679,10 @@ impl<O: DurabilityObserver> Wal<O> {
         }
 
         self.staging.clear();
+        // The batch is written and synced: the next `append` starts a new one
+        // (§5.3). Reset here and nowhere else — an empty `commit` returned
+        // above, and a failed one poisoned the handle.
+        self.batch_count = 0;
         Ok(self.durable_lsn)
     }
 

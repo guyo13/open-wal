@@ -1208,7 +1208,12 @@ impl Run<'_> {
         let mut want = before.clone();
         let g = &self.case.geom;
         let batch = match stage.data {
-            Data::Batch => encode_run(g.committed + 1, g.committed + g.batch, g.payload_len),
+            Data::Batch => encode_run(
+                g.committed + 1,
+                g.committed + g.batch,
+                g.payload_len,
+                &[g.committed + 1],
+            ),
             Data::Zeros => Vec::new(),
         };
         for &(a, b) in &d.persisted {

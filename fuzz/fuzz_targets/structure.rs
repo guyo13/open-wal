@@ -79,6 +79,26 @@ struct Scenario {
     target_sel: u32,
     byte_sel: u32,
     trailing_zeros: u8,
+    /// The batch layout (§5.3, v7.3): bit `i` set ⇒ record `i` is the first of
+    /// a commit batch (record 0 always is). Each record is built with the
+    /// `batch_index` a writer would have given it under that layout.
+    batch_cuts: u8,
+}
+
+/// The `batch_index` of each of `n` records under the layout `cuts`: the
+/// 1-based position in its batch. Also returns each record's batch number.
+fn batch_layout(n: usize, cuts: u8) -> Vec<(u16, usize)> {
+    let mut out = Vec::with_capacity(n);
+    let (mut pos, mut batch) = (0u16, 0usize);
+    for i in 0..n {
+        if i > 0 && cuts & (1 << (i % 8)) != 0 {
+            pos = 0;
+            batch += 1;
+        }
+        pos += 1;
+        out.push((pos, batch));
+    }
+    out
 }
 
 /// Padding to the next 8-byte boundary for a `payload_len`-byte payload.
@@ -111,6 +131,7 @@ fuzz_target!(|s: Scenario| {
     // (offset, framed, payload_len) per record, and the original (lsn, payload).
     let mut recs: Vec<(usize, usize, usize)> = Vec::new();
     let mut origs: Vec<Vec<u8>> = Vec::new();
+    let layout = batch_layout(6, s.batch_cuts);
     for raw in s.payloads.iter().take(6) {
         let plen = raw.len().min(payload_cap);
         let off = bytes.len();
@@ -118,7 +139,12 @@ fuzz_target!(|s: Scenario| {
             break; // keep the whole segment within segment_size (single segment)
         }
         let lsn = base + recs.len() as u64;
-        let framed = open_wal::fuzzing::encode_record_into(&mut bytes, lsn, &raw[..plen]);
+        let framed = open_wal::fuzzing::encode_record_indexed_into(
+            &mut bytes,
+            lsn,
+            layout[recs.len()].0,
+            &raw[..plen],
+        );
         recs.push((off, framed, plen));
         origs.push(raw[..plen].to_vec());
     }
@@ -304,7 +330,12 @@ fn dup_max_case(s: &Scenario, cfg: WalConfig) {
     let mut origs = Vec::new();
     for (i, &l) in plens.iter().enumerate() {
         let p = payload(i, l);
-        open_wal::fuzzing::encode_record_into(&mut bytes, base + i as u64, &p);
+        open_wal::fuzzing::encode_record_indexed_into(
+            &mut bytes,
+            base + i as u64,
+            batch_layout(6, s.batch_cuts)[i].0,
+            &p,
+        );
         origs.push(p);
     }
     let dup_off = bytes.len();

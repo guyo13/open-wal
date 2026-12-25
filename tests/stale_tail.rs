@@ -134,7 +134,7 @@ fn n3a_stale_record_far_beyond_the_scan_bound_is_reported_and_cleared() {
     assert!(stale_at % CHUNK != 0 && (stale_at - x) % CHUNK != 0);
     assert!(stale_at - x > 2 * CHUNK && stale_at - (x + 8) > scan_bound(MAX_RECORD_SIZE));
     let stale_lsn = 200;
-    let stale = encode(stale_lsn, &payload(0, stale_lsn, PAYLOAD));
+    let stale = encode(stale_lsn, 0, &payload(0, stale_lsn, PAYLOAD));
     poke(dir, 1, stale_at, &stale);
 
     // The state, from the bytes, before recovery runs.
@@ -213,7 +213,7 @@ fn n3d_empty_active_segment_with_stale_bytes_is_reported_and_cleared() {
     drop(wal);
 
     let stale_at = SEG_HEADER + CHUNK + 4096 + 16;
-    let stale = encode(150, &payload(0, 150, PAYLOAD));
+    let stale = encode(150, 0, &payload(0, 150, PAYLOAD));
     poke(dir, 101, stale_at, &stale);
     let first_stale = first_nonzero(&image(dir, 101), SEG_HEADER).unwrap();
 
@@ -244,7 +244,7 @@ fn n3e_torn_tail_with_stale_bytes_beyond_is_truncated_and_cleared() {
 
     // Record 4 cut after 500 bytes (non-zero header, CRC cannot match), and a
     // CRC-valid stale record beyond the scan bound, in a later chunk.
-    let rec4 = encode(4, &payload(0, 4, PAYLOAD));
+    let rec4 = encode(4, 0, &payload(0, 4, PAYLOAD));
     poke(dir, 1, x, &rec4[..500]);
     let stale_at = x + 2 * CHUNK + 4096 + 8;
     let stale_lsn = 200;
@@ -252,7 +252,7 @@ fn n3e_torn_tail_with_stale_bytes_beyond_is_truncated_and_cleared() {
         dir,
         1,
         stale_at,
-        &encode(stale_lsn, &payload(0, stale_lsn, PAYLOAD)),
+        &encode(stale_lsn, 0, &payload(0, stale_lsn, PAYLOAD)),
     );
     poke(dir, 1, SEGMENT_SIZE - 1, &[0x5A]);
 
@@ -343,7 +343,12 @@ fn n3g_clean_end_after_the_last_lsn_with_stale_bytes_is_reported_and_cleared() {
     }
     let x = SEG_HEADER + FRAMED;
     let stale_at = x + 2 * CHUNK + 4096 + 8;
-    poke(dir, max, stale_at, &encode(max, &payload(0, max, PAYLOAD)));
+    poke(
+        dir,
+        max,
+        stale_at,
+        &encode(max, 0, &payload(0, max, PAYLOAD)),
+    );
     let first_stale = first_nonzero(&image(dir, max), x).unwrap();
 
     let (mut wal, rep) = Wal::open(dir, CFG).unwrap();
@@ -388,7 +393,7 @@ fn n3h_restored_copy_with_a_zero_hole_reports_and_ends_before_the_hole() {
     assert!((after_hole..after_hole + 4).contains(&first_stale));
     assert_eq!(
         before[after_hole as usize..end as usize],
-        torn_common::encode_run(7, 10, PAYLOAD)[..]
+        torn_common::encode_run(7, 10, PAYLOAD, &[1])[..]
     );
 
     let (wal, rep) = Wal::open(&dst, CFG).unwrap();

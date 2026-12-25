@@ -36,6 +36,8 @@
 // CI's `clippy -D warnings`, an undocumented public item fails the build.
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod batch_index_tests;
 mod config;
 mod crc;
 mod error;
@@ -161,8 +163,32 @@ pub mod fuzzing {
     /// Generator helper: append one valid framed record for `lsn`/`payload` to
     /// `buf`, returning the framed byte count. Used to build dense, valid segment
     /// bodies for the public-path fuzzer.
+    ///
+    /// The record carries `batch_index = 0` ("not recorded", §5.3): the bytes
+    /// of a record written before the index existed.
     pub fn encode_record_into(buf: &mut Vec<u8>, lsn: u64, payload: &[u8]) -> usize {
         crate::record::encode_into(buf, Lsn(lsn), payload)
+    }
+
+    /// Generator helper: as [`encode_record_into`], with an explicit
+    /// `batch_index` (§5.3; any `u16`, including values no writer would
+    /// produce for this LSN).
+    pub fn encode_record_indexed_into(
+        buf: &mut Vec<u8>,
+        lsn: u64,
+        batch_index: u16,
+        payload: &[u8],
+    ) -> usize {
+        crate::record::encode_indexed_into(buf, Lsn(lsn), batch_index, payload)
+    }
+
+    /// The `batch_index` field (§5.3) of the framed record at the front of
+    /// `frame`. Reads two bytes and validates nothing: pass a frame that is
+    /// known to be a record. `None` if `frame` is shorter than a record header.
+    #[must_use]
+    pub fn record_batch_index(frame: &[u8]) -> Option<u16> {
+        (frame.len() >= crate::record::RECORD_HEADER_SIZE)
+            .then(|| crate::record::batch_index(frame))
     }
 
     /// The production per-segment recovery **classification** (§8.2), flattened to
