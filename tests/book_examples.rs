@@ -185,6 +185,22 @@ fn recovery_report() -> Result<(), open_wal::WalError> {
                  first stale byte at {first_stale}"
             );
         }
+        TailState::Salvaged {
+            segment_base,
+            offset,
+            first_dropped,
+            last_valid_dropped,
+            valid_dropped,
+            evidence_seq,
+        } => {
+            // Only after an `open` with a `Salvage` request: the log was cut
+            // at the damage. The erased bytes are in the evidence file.
+            eprintln!(
+                "salvaged segment {segment_base} at byte {offset}: records from {first_dropped} \
+                 on were removed ({valid_dropped} intact, the last of them {last_valid_dropped}); \
+                 evidence file number {evidence_seq}"
+            );
+        }
     }
     // --- end snippet ---
     assert_eq!(report.tail_state, TailState::Clean);

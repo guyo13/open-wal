@@ -43,6 +43,28 @@ pub struct OpenOptions<O: DurabilityObserver = NullObserver> {
     observer: O,
     /// `Lsn(0)` = no floor.
     floor: Lsn,
+    /// A one-shot salvage request (v7.3); `None` = strict.
+    salvage: Option<Salvage>,
+}
+
+/// A request to repair one diagnosed
+/// [`TornMidLog`](crate::WalError::TornMidLog) (§8.2 step 5a; v7.3). Build it
+/// from the error a strict `open` has **just** returned and from a floor read
+/// at that moment. **Do not store it.**
+///
+/// Pass it to [`OpenOptions::salvage`]. The request changes the outcome of
+/// `open` only when recovery reaches `TornMidLog` in the active segment at
+/// exactly `(segment, offset)`; in every other state `open` behaves as without
+/// it (its floor still applies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Salvage {
+    /// `segment` of the `WalError::TornMidLog`.
+    pub segment: Lsn,
+    /// `offset` of that error.
+    pub offset: u64,
+    /// As [`OpenOptions::acknowledged_floor`]. Mandatory here. `Lsn(0)` states
+    /// that the caller knows of no acknowledged record.
+    pub acknowledged_floor: Lsn,
 }
 
 impl Wal<NullObserver> {
@@ -54,6 +76,7 @@ impl Wal<NullObserver> {
             seed: Lsn::FIRST,
             observer: NullObserver,
             floor: Lsn::NONE,
+            salvage: None,
         }
     }
 }
@@ -84,6 +107,7 @@ impl<O: DurabilityObserver> OpenOptions<O> {
             seed: self.seed,
             observer,
             floor: self.floor,
+            salvage: self.salvage,
         }
     }
 
@@ -152,13 +176,97 @@ impl<O: DurabilityObserver> OpenOptions<O> {
         self
     }
 
+    /// Repair one diagnosed [`TornMidLog`](crate::WalError::TornMidLog): the
+    /// opt-in exception to "mid-log corruption is fatal" (D5; §8.2 step 5a,
+    /// v7.3). Calling it twice keeps the last request.
+    ///
+    /// A strict `open` fails with `TornMidLog { segment, offset }` when it finds
+    /// an invalid record followed by valid ones in the active segment. Two
+    /// histories give those bytes: an **unacknowledged** commit batch that
+    /// persisted with a middle part missing (harmless to cut), and damage to
+    /// an **acknowledged** record (never to be cut). With this request `open`
+    /// reads the rest of the segment and cuts the log at `offset` **only if**
+    /// every intact record after the damage belongs to the commit batch that
+    /// contains the damaged record (each record carries its position in its
+    /// batch, §5.3) and the result stays at or above the request's floor.
+    ///
+    /// What an accepted request does, in this order: copies
+    /// `[offset, segment_size)` of the active segment to
+    /// `<segment>.wal.salvaged.<offset>.<n>` in the WAL directory, syncs that
+    /// file and the directory; zeroes `[offset, segment_size)`; syncs the log
+    /// (§8.1 step 5). It reports [`TailState::Salvaged`](crate::TailState::Salvaged)
+    /// and `durable_lsn` = the last record before the damage.
+    ///
+    /// A refused request returns
+    /// [`SalvageRefused`](crate::WalError::SalvageRefused) (or
+    /// [`BelowAcknowledgedFloor`](crate::WalError::BelowAcknowledgedFloor))
+    /// and has written nothing.
+    ///
+    /// **Limits. Read them before using this.**
+    /// - It can remove acknowledged records in two cases the WAL cannot see:
+    ///   the damaged batch was the last one written and had been acknowledged
+    ///   (or reported by an earlier `open`); or every later batch was destroyed
+    ///   completely. **Only the floor refuses these.** A floor of `Lsn(0)`
+    ///   accepts them.
+    /// - The coordinates do not identify one incident. After a salvage at
+    ///   `offset` the next record starts there, and later damage to that record
+    ///   gives the same coordinates: a stored request would apply again, with
+    ///   its old floor.
+    /// - A batch of more than 65,534 records can be refused
+    ///   (`NoBatchInformation`); so is every log written before the batch
+    ///   index existed. There is no fallback mode.
+    /// - A torn write with more than about 8 lost blocks is refused
+    ///   (`TooDamaged`).
+    /// - A payload built to contain a record frame whose `length` runs over
+    ///   the records that follow it can hide them from the scan. The evidence
+    ///   file still holds everything.
+    /// - With replicas, the floor must be at least the highest durable LSN of
+    ///   any replica, read with the receivers stopped.
+    /// - Evidence files are as large as the tail, are not part of a backup
+    ///   set, and are the operator's to delete.
+    ///
+    /// ```no_run
+    /// # use open_wal::{Lsn, Salvage, Wal, WalConfig, WalError};
+    /// # fn main() -> Result<(), WalError> {
+    /// # let dir = std::path::Path::new("/var/lib/app/wal");
+    /// # let cfg = WalConfig::default();
+    /// # fn highest_lsn_known_acknowledged() -> Lsn { Lsn(0) }
+    /// let (wal, report) = match Wal::open(dir, cfg) {
+    ///     Err(WalError::TornMidLog { segment, offset }) => {
+    ///         // An operator decision, taken now, with the highest LSN known
+    ///         // to be acknowledged (replicas, snapshot, downstream cursors).
+    ///         let request = Salvage {
+    ///             segment,
+    ///             offset,
+    ///             acknowledged_floor: highest_lsn_known_acknowledged(),
+    ///         };
+    ///         Wal::options().salvage(request).open(dir, cfg)?
+    ///     }
+    ///     other => other?,
+    /// };
+    /// # let _ = (wal, report);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn salvage(mut self, request: Salvage) -> Self {
+        self.salvage = Some(request);
+        self
+    }
+
     /// Open or create the WAL in `dir`, running full recovery (§8), exactly as
     /// [`Wal::open_with`] does — plus the [`seed`](OpenOptions::seed) for a cold
     /// start and the [`acknowledged_floor`](OpenOptions::acknowledged_floor)
     /// check. Validates `config` (§5.3) and the seed (`≥ Lsn(1)`), returning
     /// [`InvalidConfig`](crate::WalError::InvalidConfig) otherwise.
     pub fn open(self, dir: &Path, config: WalConfig) -> Result<(Wal<O>, RecoveryReport)> {
-        Wal::open_seeded(dir, config, self.observer, self.seed, self.floor)
+        Wal::open_seeded(
+            dir,
+            config,
+            self.observer,
+            self.seed,
+            self.floor,
+            self.salvage,
+        )
     }
 }
 

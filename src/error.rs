@@ -117,6 +117,73 @@ pub enum WalError {
         /// an `open` without the floor *would* do.
         tail_state: TailState,
     },
+
+    /// `open` was given a [`Salvage`](crate::Salvage) request, recovery reached
+    /// the `TornMidLog` it names, and the coverage scan (§8.2 step 5a) refused
+    /// to cut: what follows the damage is not provably confined to the commit
+    /// batch that contains the damaged record (v7.3).
+    ///
+    /// Returned by `open` only, **before it wrote anything** (as
+    /// [`BelowAcknowledgedFloor`](WalError::BelowAcknowledgedFloor)): no
+    /// evidence file, no zero write, no rename, no sync. No handle exists,
+    /// nothing is poisoned (§12). A strict `open` still returns the same
+    /// `TornMidLog`.
+    SalvageRefused {
+        /// `segment` of the request (the active segment's base).
+        segment: Lsn,
+        /// `offset` of the request (where the damage starts).
+        offset: u64,
+        /// Why the request was refused.
+        reason: SalvageRefusal,
+    },
+}
+
+/// Why a [`Salvage`](crate::Salvage) request was refused
+/// ([`WalError::SalvageRefused`]; §8.2 step 5a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SalvageRefusal {
+    /// An intact record of a later commit batch follows the damage, so the
+    /// damaged record had been synced: acknowledged data is damaged. `lsn` and
+    /// `offset` name that record.
+    AcknowledgedDataFollows {
+        /// LSN of the later batch's record.
+        lsn: Lsn,
+        /// Its offset in the segment.
+        offset: u64,
+    },
+    /// An intact record after the damage has no usable batch index: index 0
+    /// (written before the index existed), or a saturated index that does not
+    /// decide (a batch of more than 65,534 records).
+    NoBatchInformation {
+        /// LSN of that record.
+        lsn: Lsn,
+        /// Its offset in the segment.
+        offset: u64,
+    },
+    /// More unparseable stretches after the cut point than the scan budget (8).
+    TooDamaged,
+}
+
+impl fmt::Display for SalvageRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SalvageRefusal::AcknowledgedDataFollows { lsn, offset } => write!(
+                f,
+                "record {} of a later commit batch follows the damage at offset {offset}: \
+                 acknowledged data is damaged",
+                lsn.0
+            ),
+            SalvageRefusal::NoBatchInformation { lsn, offset } => write!(
+                f,
+                "record {} at offset {offset} after the damage has no usable batch index",
+                lsn.0
+            ),
+            SalvageRefusal::TooDamaged => {
+                write!(f, "too many damaged stretches after the cut point")
+            }
+        }
+    }
 }
 
 impl fmt::Display for WalError {
@@ -151,6 +218,15 @@ impl fmt::Display for WalError {
             WalError::InvalidPosition => {
                 write!(f, "reader position does not name a record of this log")
             }
+            WalError::SalvageRefused {
+                segment,
+                offset,
+                reason,
+            } => write!(
+                f,
+                "salvage of the torn log at segment {}, offset {offset} refused: {reason}",
+                segment.0
+            ),
             WalError::BelowAcknowledgedFloor {
                 floor, recovered, ..
             } => write!(

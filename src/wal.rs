@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Result, WalError};
 use crate::observer::{DurabilityObserver, NullObserver};
+use crate::options::Salvage;
 use crate::reader::{Reader, ReaderPos};
 use crate::record::BATCH_INDEX_SATURATED;
 use crate::recovery;
@@ -79,6 +80,33 @@ pub enum TailState {
         offset: u64,
         /// Offset of the first non-zero byte found.
         first_stale: u64,
+    },
+    /// A diagnosed `TornMidLog` was repaired at the caller's request
+    /// ([`Salvage`](crate::Salvage); §8.2 step 5a, v7.3): the active segment
+    /// was cut at `offset`. `[offset, segment_size)` was first copied to an
+    /// evidence file (`<base>.wal.salvaged.<offset>.<evidence_seq>` in the WAL
+    /// directory, synced and renamed into place before the first zero was
+    /// written), then zeroed.
+    ///
+    /// Every intact record that was removed belonged to the commit batch that
+    /// contains `first_dropped`, and no intact record of a later batch followed
+    /// the damage. **The WAL cannot know whether that batch had been
+    /// acknowledged**; only the request's floor speaks to that.
+    Salvaged {
+        /// `base_lsn` of the active segment that was cut.
+        segment_base: Lsn,
+        /// The cut point `X`. `[offset, segment_size)` was copied aside, then
+        /// zeroed.
+        offset: u64,
+        /// Lowest LSN removed; equals the reported `durable_lsn + 1`.
+        first_dropped: Lsn,
+        /// Highest LSN of an intact record that was removed;
+        /// `first_dropped - 1` if none.
+        last_valid_dropped: Lsn,
+        /// Number of intact records removed. Damaged ones cannot be counted.
+        valid_dropped: u64,
+        /// `n` in the evidence file's name.
+        evidence_seq: u32,
     },
 }
 
@@ -179,7 +207,7 @@ impl<O: DurabilityObserver> Wal<O> {
         config: WalConfig,
         observer: O,
     ) -> Result<(Wal<O>, RecoveryReport)> {
-        Self::open_seeded(dir, config, observer, Lsn::FIRST, Lsn::NONE)
+        Self::open_seeded(dir, config, observer, Lsn::FIRST, Lsn::NONE, None)
     }
 
     /// The shared open path behind [`open`](Wal::open), [`open_with`](Wal::open_with)
@@ -214,7 +242,21 @@ impl<O: DurabilityObserver> Wal<O> {
         observer: O,
         seed: Lsn,
         floor: Lsn,
+        salvage: Option<Salvage>,
     ) -> Result<(Wal<O>, RecoveryReport)> {
+        // v7.3 (§8.2 step 5a): the effective floor of this `open` is the larger
+        // of the option's and the salvage request's. It applies to **every**
+        // outcome below — the pre-check, a cold start, an ordinary recovery and
+        // a cut — also when the request turns out to have no effect.
+        let floor = match salvage {
+            Some(request) => floor.max(request.acknowledged_floor),
+            None => floor,
+        };
+        let salvage_at = salvage.map(|request| recovery::SalvageAt {
+            segment: request.segment,
+            offset: request.offset,
+        });
+
         // §5.3 precondition, additive form (no `segment_size - 91` underflow).
         if u64::from(config.max_record_size) + 91 > config.segment_size {
             return Err(WalError::InvalidConfig);
@@ -288,7 +330,14 @@ impl<O: DurabilityObserver> Wal<O> {
             set_aside(dir, pending_discard.as_deref())?;
             Self::cold_start(dir, config.segment_size, seed)?
         } else {
-            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
+            Self::recover_all(
+                dir,
+                &bases,
+                config,
+                floor,
+                salvage_at,
+                pending_discard.as_deref(),
+            )?
         };
 
         // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
@@ -459,16 +508,48 @@ impl<O: DurabilityObserver> Wal<O> {
         bases: &[u64],
         config: WalConfig,
         floor: Lsn,
+        salvage: Option<recovery::SalvageAt>,
         pending_discard: Option<&str>,
     ) -> Result<Recovered> {
-        // Read phase.
-        let (active, seg) = Self::scan_all(dir, bases, config)?;
+        // Read phase. With a salvage request, the active segment's scan may
+        // return "cut at X" (`TailState::Salvaged`) or `SalvageRefused`
+        // (§8.2 step 5a); it still writes nothing.
+        let (active, mut seg) = Self::scan_all(dir, bases, config, salvage)?;
+
+        // On a cut: the number the evidence file will carry (a directory
+        // listing, still read-only), so that a floor refusal reports it too.
+        let mut evidence = None;
+        if let TailState::Salvaged {
+            segment_base,
+            offset,
+            ref mut evidence_seq,
+            ..
+        } = seg.tail_state
+        {
+            let free = next_evidence_seq(dir, segment_base, offset)?;
+            // `None` (every `u32` taken) fails at step 6b, after the floor.
+            *evidence_seq = free.unwrap_or(u32::MAX);
+            evidence = Some((segment_base, offset, free));
+        }
 
         // Floor check: nothing has been written yet.
         check_floor(floor, seg.max_lsn, seg.tail_state)?;
 
         // Write phase.
         set_aside(dir, pending_discard)?;
+
+        // Step 6b (only on a cut): the bytes about to be erased are copied
+        // aside, synced and renamed into place, and the directory is fsynced,
+        // **before** the first zero is written to the active segment.
+        if let Some((base, x, seq)) = evidence {
+            let seq = seq.ok_or_else(|| {
+                WalError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "no free evidence file number for this salvage",
+                ))
+            })?;
+            write_evidence(dir, &active, base, x, seq, config.segment_size)?;
+        }
 
         // §8.2.1 (D10): zero the active segment from the end of records to the
         // end of the segment — always, clean end and torn tail alike. Not
@@ -506,6 +587,7 @@ impl<O: DurabilityObserver> Wal<O> {
         dir: &Path,
         bases: &[u64],
         config: WalConfig,
+        salvage: Option<recovery::SalvageAt>,
     ) -> Result<(File, recovery::SegmentRecovery)> {
         let last_idx = bases.len() - 1;
 
@@ -564,6 +646,7 @@ impl<O: DurabilityObserver> Wal<O> {
                 is_active,
                 config.segment_size,
                 config.max_record_size,
+                salvage,
             )?;
 
             if is_active {
@@ -1028,6 +1111,94 @@ fn set_aside(dir: &Path, name: Option<&str>) -> Result<()> {
         return Ok(());
     };
     std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
+    fsync_dir(dir)
+}
+
+/// The file an in-progress salvage copies the tail into (§8.4): the segment's
+/// file name plus `.salvaging`. Created or truncated by each attempt; a
+/// leftover one is otherwise ignored. Not a segment name.
+fn salvaging_name(base: Lsn) -> String {
+    format!("{}.salvaging", segment::filename_for(base))
+}
+
+/// The prefix of an evidence file's final name for the cut `(base, x)`
+/// (§8.4): `<base, 20 digits>.wal.salvaged.<x, 20 digits>.`, followed by `n`.
+fn evidence_prefix(base: Lsn, x: u64) -> String {
+    format!("{}.salvaged.{x:020}.", segment::filename_for(base))
+}
+
+/// The smallest `n` for which `<evidence_prefix><n>` does not exist in `dir`,
+/// or `None` if every `u32` is taken. Read-only (one directory listing); the
+/// result does not depend on the listing's order (§8.6). Only a name whose
+/// suffix is exactly the decimal form of a `u32` counts.
+fn next_evidence_seq(dir: &Path, base: Lsn, x: u64) -> Result<Option<u32>> {
+    let prefix = evidence_prefix(base, x);
+    let mut taken: Vec<u32> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        if let Ok(n) = suffix.parse::<u32>() {
+            if n.to_string() == suffix {
+                taken.push(n);
+            }
+        }
+    }
+    taken.sort_unstable();
+    let mut free = Some(0u32);
+    for n in taken {
+        match free {
+            Some(f) if n == f => free = f.checked_add(1),
+            _ => break,
+        }
+    }
+    Ok(free)
+}
+
+/// Step 6b of a salvaging `open` (§8.1.1, §8.2.1): preserve what the cut is
+/// about to erase. Copies `[x, min(file length, segment_size))` of the active
+/// segment into `<base>.wal.salvaging` (created or truncated), syncs its data
+/// with the call §8.1 step 5 uses, renames it to
+/// `<base>.wal.salvaged.<x>.<seq>` and fsyncs the directory. Any failure is
+/// [`WalError::Io`]; the active segment has not been written.
+///
+/// One bounded buffer; nothing proportional to the segment is allocated.
+fn write_evidence(
+    dir: &Path,
+    active: &File,
+    base: Lsn,
+    x: u64,
+    seq: u32,
+    segment_size: u64,
+) -> Result<()> {
+    use std::io::Write;
+    const CHUNK: usize = 64 * 1024;
+
+    let tmp = dir.join(salvaging_name(base));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    let end = active.metadata()?.len().min(segment_size);
+    let mut buf = vec![0u8; CHUNK];
+    let mut off = x;
+    while off < end {
+        let want = std::cmp::min(CHUNK as u64, end - off) as usize;
+        let n = match active.read_at(&mut buf[..want], off) {
+            Ok(0) => break, // the file shrank under us: copy what is there
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WalError::Io(e)),
+        };
+        out.write_all(&buf[..n])?;
+        off += n as u64;
+    }
+    segment::sync_data_fully(&out)?;
+    drop(out);
+    std::fs::rename(&tmp, dir.join(format!("{}{seq}", evidence_prefix(base, x))))?;
     fsync_dir(dir)
 }
 

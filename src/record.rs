@@ -49,7 +49,6 @@ const BATCH_INDEX_OFF: usize = 18;
 
 /// `batch_index` value for "not recorded" (§5.3): every record written before
 /// the index existed, and every record built without one.
-#[cfg(any(test, feature = "fuzzing"))] // Part C (the salvage) reads it in every build.
 pub(crate) const BATCH_INDEX_NONE: u16 = 0;
 
 /// `batch_index` value for "the 65535th record of its batch, or later" (§5.3).
@@ -209,7 +208,6 @@ pub(crate) fn encode_indexed_into(
 /// this field; only the opt-in salvage's coverage scan (§8.2 step 5a) and the
 /// test accessors do, and only on a frame [`decode`] has just validated (the
 /// CRC covers the field).
-#[cfg(any(test, feature = "fuzzing"))] // Part C (the salvage) reads it in every build.
 pub(crate) fn batch_index(frame: &[u8]) -> u16 {
     debug_assert!(frame.len() >= RECORD_HEADER_SIZE);
     u16::from_le_bytes([frame[BATCH_INDEX_OFF], frame[BATCH_INDEX_OFF + 1]])
