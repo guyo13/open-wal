@@ -606,6 +606,40 @@ impl Cluster {
         Ok(())
     }
 
+    /// Spawn replica `i` **without** waiting for its start line and without
+    /// pointing its proxy at it: for a kill during its start (RM7b E3). The
+    /// only things to do with it are [`kill_replica`](Cluster::kill_replica)
+    /// and, after that, a normal [`start_replica`](Cluster::start_replica).
+    pub fn spawn_replica_unwatched(&mut self, i: usize, extra: &[&str]) -> Step<()> {
+        if self.replicas[i].is_some() {
+            return harness(format!("replica {i} is already running"));
+        }
+        let r = self.cfg.replicas[i].clone();
+        self.step(format!("spawn replica {} {extra:?} (not watched)", r.name));
+        let mut args: Vec<String> = [
+            ("--dir", self.replica_dir(i).display().to_string()),
+            (
+                "--status",
+                self.path(&format!("{}.status", r.name))
+                    .display()
+                    .to_string(),
+            ),
+            ("--segment-size", self.cfg.wal.segment_size.to_string()),
+            (
+                "--max-record-size",
+                self.cfg.wal.max_record_size.to_string(),
+            ),
+            ("--replica-id", i.to_string()),
+        ]
+        .into_iter()
+        .flat_map(|(k, v)| [k.to_owned(), v])
+        .collect();
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        let node = self.spawn(&self.bins.replica, &format!("{}.log", r.name), &args, &[])?;
+        self.replicas[i] = Some(node);
+        Ok(())
+    }
+
     fn poll_replica_status(&mut self, i: usize) {
         for l in self.rstatus[i].poll() {
             if let Some(l) = Line::parse(&l) {
