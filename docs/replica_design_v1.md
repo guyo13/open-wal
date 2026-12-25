@@ -274,6 +274,23 @@ HELLO; unknown type ⇒ `ERR(Protocol)`.
 The receiver MUST NOT accept records out of order, MUST NOT append on a CRC failure, and
 MUST NOT ack `last_lsn`.
 
+**Timeouts and signals (NORMATIVE).** The receiver reads its socket under a read timeout
+(`idle_timeout`, or what is left of `batch_interval` while records are pending), and the
+shipper reads a replica's `ACK`s under its ACK timeout. With such a timeout set, a blocking
+socket read fails with `EINTR` for any signal the process handles, whatever `SA_RESTART` says.
+Two rules, both on every socket read of the receiver and of the shipper:
+- **A signal does not end a session.** A read that fails with `EINTR` is retried; it is never
+  returned as an error of the stream.
+- **A signal does not stretch a timeout.** The total wait of one read, across all its retries,
+  MUST NOT exceed the timeout that was set for it: the time already spent is measured from the
+  first attempt, each retry waits only for the rest, and with nothing left the read times out.
+  (A retry that waits the full timeout again lets any signal source faster than the timeout — a
+  profiler, an interval timer — keep a dead primary's session open for ever, keep a silent
+  replica from being dropped, and hold back the `batch_interval` commit.)
+
+As built: `src/timed.rs` (`Timed`), which both sides read through. Tests: its unit tests, and
+`fuzz/tests/signal.rs` (signals delivered to a real receiver's thread).
+
 ### 7.1 Replica-hosted downstream consumers (NORMATIVE where marked)
 
 A replica is a full `open-wal` node, so it MAY host downstream consumers (read models,
@@ -1385,9 +1402,40 @@ available to the implementer or the reviewer): dispatch it once after merge.
 ### 15.6 Definition of done
 Every R1–R9 has a passing test; §15.5 headline + negative control pass; §15.4 oracle
 high-iteration clean; crash matrices green; **§15.7 loom L1–L6 pass and each falsifiability
-mutation is demonstrated to fail**; wire-decoder fuzz N CPU-hours zero crashes
-(contingent, dedicated runner); the §15.8 bounce matrix green with its negative controls;
+mutation is demonstrated to fail**; the fuzz gate below passed (contingent, dedicated
+runner); the §15.8 bounce matrix green with its negative controls;
 soak clean. Nothing self-certified without execution.
+
+**Fuzz targets and the fuzz gate (RM8a; `crates/open-wal-replica/fuzz`, its `README.md`).**
+Three cargo-fuzz targets:
+
+- **R-F1 `wire_decode`** — the raw fuzzer bytes as the input stream, through `decode_frame`
+  and through `FrameReader` with split, timed-out and interrupted reads (every timeout and
+  interruption of the source must come out of `read_frame`, once, with nothing lost). No panic or out-of-bounds; an
+  allocation cap derived from the configured `max_record_size` (a counting global allocator
+  aborts the run); round trip of every accepted frame; every verdict equal to a reference
+  parser written from §6 that shares no code with the decoder.
+- **R-F2 `receiver_peer`** — a hostile primary against a real `Receiver` on a real `Wal`. The
+  oracle is a model written from §6 and §7: the replica's log is exactly the accepted records
+  (R3, R2, R9), every `ACK` follows the commit that covers it (R4, judged at send time by a
+  marker the replica WAL's `DurabilityObserver` writes into the same stream), every session ends
+  with the predicted `ReplError`, a refused frame appends nothing, and records left pending
+  under a short `batch_interval` are committed and ACKed by the timer alone.
+- **R-F3 `model`** — the §15.4 executor driven from fuzzer bytes. Its crash model is §15.4's:
+  the process-crash state machine. It says nothing about SIGKILL, power loss or torn writes.
+
+**The gate is 24 CPU-hours per target with zero crashes**, measured (real user + system time,
+one pinned core per target) on a dedicated runner. Each target's clock starts at the last
+commit that changed the code it is about: `src/wire.rs` for R-F1; `src/wire.rs`,
+`src/receiver.rs` or `src/timed.rs` for R-F2; `src/shipper.rs`, `src/slot.rs`,
+`src/receiver.rs`, `src/ring.rs` or `src/timed.rs` for R-F3. A later change to those files
+restarts that target's clock, and a change to a script format or to those files calls for a
+corpus regrow and `cargo fuzz cmin`. The dispatchable workflow `replica-fuzz-gate.yml` runs the
+gate and records the evidence (baselines read from git history, CPU seconds, executions, crash
+count); a target that reports no executions fails the gate whatever its CPU seconds. The per-PR smoke (`ci.yml`, a fixed run count per target) and the nightly time-boxed
+`replica-fuzz.yml` are not the gate: a green run of either is contingent. Not covered by any of
+the three targets: a failing `commit` on the replica (RM7b), and everything §15.5 and §15.8 are
+for.
 
 ### 15.7 loom — model-checking the ring barrier (RM2 gate; NORMATIVE)
 

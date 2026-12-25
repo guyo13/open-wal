@@ -1,0 +1,7 @@
+# cargo-fuzz build + coverage output (regenerated locally / in CI).
+/target
+/coverage
+/Cargo.lock
+# Crash reproducers are uploaded by CI; a reproducer that documents a fixed
+# defect is committed by hand under seeds/<target>/.
+/artifacts
