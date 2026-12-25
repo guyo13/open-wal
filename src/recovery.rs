@@ -24,9 +24,17 @@
 //!   **unconditionally** ([`TailState::StaleBytesCleared`] if something did,
 //!   [`TailState::Clean`] otherwise). A sealed segment is never written (D12).
 //!
-//! Recovery writes those zeros and does **not** sync them: `open` syncs the
-//! active segment exactly once, after recovery (§8.1 step 5), before it reports
-//! `durable_lsn`.
+//! **Decide first, write second.** [`scan_segment`] is the whole decision and
+//! is **read-only**: it returns the [`SegmentRecovery`] (last valid LSN, the
+//! offset `X` where the records end, the tail state) or the fatal error, and
+//! writes nothing. The one write recovery ever makes — zeros over
+//! `[X, segment_size)` of the **active** segment — is [`zero_tail`], issued by
+//! the caller afterwards. `open` puts its acknowledged-floor check between the
+//! two (§8.1.1 steps 4–6), so an `open` that is refused has not zeroed anything.
+//! [`recover_segment`] is "`scan_segment`, then `zero_tail`" in one call.
+//!
+//! The zeros are **not** synced here: `open` syncs the active segment exactly
+//! once, after recovery (§8.1 step 5), before it reports `durable_lsn`.
 //!
 //! Recovery never materializes payloads (§8.5) — it reads only LSNs and framed
 //! sizes — and is a pure function of the on-disk bytes (§8.6). It is total and
@@ -54,7 +62,8 @@ pub(crate) struct SegmentRecovery {
     /// Offset just past the last valid record — where the next append writes,
     /// and the start of the end-of-records sentinel region.
     pub(crate) write_offset: u64,
-    /// Whether the tail was clean or a torn tail was truncated and zeroed.
+    /// The tail state `open` reports once [`zero_tail`] has run: clean, a torn
+    /// tail at `write_offset`, or stale bytes after a clean end.
     pub(crate) tail_state: TailState,
 }
 
@@ -69,14 +78,49 @@ struct RecoverCtx {
     max_record_size: u32,
 }
 
-/// Recover the record run of one segment (§8.2). `is_active` selects the
-/// active-segment forward-scan/torn-tail path over the sealed-segment
-/// fatal-on-any-invalid path (§8.2 step 5).
+/// Recover the record run of one segment (§8.2): [`scan_segment`] (the
+/// read-only decision), then [`zero_tail`] (the one write, active segment
+/// only). Same result and same bytes as the single-pass form it replaced.
+///
+/// `open` does not call this: it runs the two halves separately, with the
+/// acknowledged-floor check between them (§8.1.1 steps 4–6). It is kept for the
+/// unit tests below and the `fuzzing` accessors in `lib.rs`.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn recover_segment(
+    file: &File,
+    base_lsn: Lsn,
+    is_active: bool,
+    segment_size: u64,
+    max_record_size: u32,
+) -> Result<SegmentRecovery> {
+    let seg = scan_segment(file, base_lsn, is_active, segment_size, max_record_size)?;
+    if is_active {
+        zero_tail(file, &seg, segment_size)?;
+    }
+    Ok(seg)
+}
+
+/// The write half of recovery (§8.2.1): `pwrite` zeros over
+/// `[seg.write_offset, segment_size)`. **Active segment only** — the caller
+/// must never pass a sealed segment (D12). Issued for every tail state, clean
+/// end and torn tail alike (D10); not synced here (§8.1 step 5 does that).
+pub(crate) fn zero_tail(file: &File, seg: &SegmentRecovery, segment_size: u64) -> Result<()> {
+    segment::zero_to_eof(file, seg.write_offset, segment_size)
+}
+
+/// Scan and classify the record run of one segment (§8.2) **without writing**.
+/// `is_active` selects the active-segment forward-scan/torn-tail path over the
+/// sealed-segment fatal-on-any-invalid path (§8.2 step 5).
+///
+/// Returns what recovery of this segment *will* report: for an active segment
+/// the caller owes a [`zero_tail`] before the returned `tail_state` is true of
+/// the file. Reads only: the records' headers and CRCs, the bounded forward
+/// scan, and (active segment, clean end) the §8.2 step 1 verify read.
 ///
 /// The caller must have validated the segment header (§5.2) and confirmed its
 /// `base_lsn` before calling this; `base_lsn` is therefore `>= 1`, so the
 /// empty-segment `base_lsn - 1` below cannot underflow.
-pub(crate) fn recover_segment(
+pub(crate) fn scan_segment(
     file: &File,
     base_lsn: Lsn,
     is_active: bool,
@@ -150,12 +194,14 @@ pub(crate) fn recover_segment(
 ///   `[x + 20, segment_size)`. A batch that lost its first block, an interrupted
 ///   earlier zeroing, or a copy taken under a running writer can leave valid
 ///   stale records there, which later commits would bridge to (D10, D6). So:
-///   1. **verify** — read `[x, segment_size)` and note the first non-zero byte;
-///   2. **zero, always** — `pwrite` zeros over `[x, segment_size)`, whether or
-///      not step 1 found anything. The read is served from the page cache, which
-///      can hold clean zero pages over stale bytes on disk after a failed sync
-///      of an earlier zeroing; an unconditional rewrite is really written and
-///      really synced (by §8.1 step 5, which follows);
+///   1. **verify** (here) — read `[x, segment_size)` and note the first
+///      non-zero byte;
+///   2. **zero, always** ([`zero_tail`], issued by the caller) — `pwrite` zeros
+///      over `[x, segment_size)`, whether or not step 1 found anything. The
+///      read is served from the page cache, which can hold clean zero pages
+///      over stale bytes on disk after a failed sync of an earlier zeroing; an
+///      unconditional rewrite is really written and really synced (by §8.1
+///      step 5, which follows);
 ///   3. **report** — [`TailState::StaleBytesCleared`] if step 1 found a byte,
 ///      [`TailState::Clean`] otherwise. Not an error.
 fn clean_end(file: &File, ctx: &RecoverCtx, x: u64, last_valid: Lsn) -> Result<SegmentRecovery> {
@@ -168,7 +214,6 @@ fn clean_end(file: &File, ctx: &RecoverCtx, x: u64, last_valid: Lsn) -> Result<S
                 first_stale,
             };
         }
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
     }
     Ok(SegmentRecovery {
         max_lsn: last_valid,
@@ -194,8 +239,9 @@ fn after_exhaustion(ctx: &RecoverCtx, offset: u64) -> WalError {
 ///   them are zero: the all-zero sentinel region was cut short by a physical
 ///   truncation (§14.4f) or a partial backup copy (§15.6). Classified exactly as
 ///   truncation is at any other LSN: active ⇒ torn tail at `offset`
-///   (zero-extended, §8.2.1; made durable by §8.1 step 5), sealed ⇒ fatal `Corruption` (a sealed segment is
-///   never truncated). No forward scan.
+///   (zero-extended by the caller's [`zero_tail`], §8.2.1; made durable by
+///   §8.1 step 5), sealed ⇒ fatal `Corruption` (a sealed segment is never
+///   truncated). No forward scan.
 /// - Anything else — non-zero bytes after the last LSN — is fatal `Corruption`.
 ///
 /// Reads at most `RECORD_HEADER_SIZE − 1` bytes (D11).
@@ -217,7 +263,6 @@ fn at_capacity_invalid(
     if tail[..n].iter().any(|&b| b != 0) {
         return Err(after_exhaustion(ctx, offset));
     }
-    segment::zero_to_eof(file, offset, ctx.segment_size)?;
     Ok(SegmentRecovery {
         max_lsn: last_valid,
         write_offset: offset,
@@ -228,9 +273,10 @@ fn at_capacity_invalid(
     })
 }
 
-/// Classify an invalid record at offset `x` (§8.2 step 5). On a torn tail this
-/// also writes the physical invalidation (§8.2.1) before returning; `open`'s
-/// sync of the active segment (§8.1 step 5) makes it durable.
+/// Classify an invalid record at offset `x` (§8.2 step 5). Read-only: on a
+/// torn tail the physical invalidation (§8.2.1) is the caller's [`zero_tail`]
+/// over `[x, segment_size)`; `open`'s sync of the active segment (§8.1 step 5)
+/// makes it durable.
 fn classify(
     file: &File,
     ctx: &RecoverCtx,
@@ -261,10 +307,9 @@ fn classify(
         });
     }
 
-    // Torn tail: invalidate `[x, EOF)` (§8.2.1) so no stale record can be
-    // resurrected (D10), then report the truncation. Not synced here: §8.1
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size)?;
+    // Torn tail at `x`. The caller's `zero_tail` invalidates `[x, EOF)`
+    // (§8.2.1) so no stale record can be resurrected (D10); §8.1 step 5 then
+    // issues the one sync of the active segment.
     Ok(SegmentRecovery {
         max_lsn: last_valid,
         write_offset: x,

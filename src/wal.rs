@@ -44,6 +44,10 @@ pub struct RecoveryReport {
 /// Whatever the variant, a recovering `open` has zeroed the active segment from
 /// the end of records to the end of the segment and synced it before it
 /// returned (§8.2.1, §8.1 step 5).
+///
+/// Inside [`WalError::BelowAcknowledgedFloor`] the same value says what an
+/// `open` without the floor **would** report: nothing was truncated or cleared
+/// (§8.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailState {
     /// The tail ended cleanly (sentinel / end of records) and nothing non-zero
@@ -168,7 +172,7 @@ impl<O: DurabilityObserver> Wal<O> {
         config: WalConfig,
         observer: O,
     ) -> Result<(Wal<O>, RecoveryReport)> {
-        Self::open_seeded(dir, config, observer, Lsn::FIRST)
+        Self::open_seeded(dir, config, observer, Lsn::FIRST, Lsn::NONE)
     }
 
     /// The shared open path behind [`open`](Wal::open), [`open_with`](Wal::open_with)
@@ -177,11 +181,32 @@ impl<O: DurabilityObserver> Wal<O> {
     /// (including one emptied by the §8.4 incomplete-create discard), ignored when
     /// recovering an existing log — the on-disk log is authoritative. `open` /
     /// `open_with` pass `Lsn::FIRST`, preserving the v6 behavior exactly.
+    ///
+    /// `floor` is the acknowledged floor (v7.3; `Lsn::NONE` = none, which is
+    /// what `open` / `open_with` pass). The order of §8.1.1 is **decide first,
+    /// write second**:
+    ///
+    /// 1. config and seed validation;
+    /// 2. the pre-check for a missing directory under an unsatisfiable floor;
+    /// 3. directory creation (§8.4.1), `LOCK`, `flock`;
+    /// 4. the **read phase** — discovery, the §8.4 examination of the highest
+    ///    file (decision only: [`discard_incomplete_highest`](Self::discard_incomplete_highest)),
+    ///    then [`scan_all`](Self::scan_all). Every error found here is returned
+    ///    as without a floor and takes precedence over it;
+    /// 5. the **floor check** ([`check_floor`]);
+    /// 6. the **write phase** — the pending §8.4 rename and its directory
+    ///    fsync ([`set_aside`]); then the cold start, or the zero write over
+    ///    the active segment's tail followed by §8.1 step 5; then §8.4.1's
+    ///    parent fsync.
+    ///
+    /// Nothing before step 6 issues a `mkdir` (bar step 3), rename, unlink,
+    /// `pwrite` or sync.
     pub(crate) fn open_seeded(
         dir: &Path,
         config: WalConfig,
         observer: O,
         seed: Lsn,
+        floor: Lsn,
     ) -> Result<(Wal<O>, RecoveryReport)> {
         // §5.3 precondition, additive form (no `segment_size - 91` underflow).
         if u64::from(config.max_record_size) + 91 > config.segment_size {
@@ -191,6 +216,19 @@ impl<O: DurabilityObserver> Wal<O> {
         // it can never be a segment base (header decode rejects it too).
         if seed.is_none() {
             return Err(WalError::InvalidConfig);
+        }
+
+        // Pre-check (v7.3, §8.1.1 step 2). A missing directory can only become a
+        // cold start, whose `durable_lsn` is `seed − 1`. If that is below the
+        // floor, refuse before the directory (or any missing ancestor) is
+        // created. Only `NotFound` counts: any other `metadata` result goes on
+        // to the ordinary path, which checks the floor again at step 5. (The
+        // empty path names the current directory, as it does for
+        // `create_dir_durable`; it is never "missing".)
+        if !dir.as_os_str().is_empty()
+            && matches!(std::fs::metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
         }
 
         // §8.4.1 rule 1: create every missing level top-down, fsyncing each new
@@ -226,15 +264,24 @@ impl<O: DurabilityObserver> Wal<O> {
         }
         bases.sort_unstable();
 
+        // ---- Read phase (§8.1.1 step 4). Nothing below writes until the
+        // floor check has passed. ----
+
         // §8.4: a highest-base file with an incomplete/absent header (crash mid
-        // segment-create, before any record) is discarded; the prior segment
-        // becomes active. May empty `bases` (a crashed cold start) ⇒ cold start.
-        Self::discard_incomplete_highest(dir, &mut bases, config)?;
+        // segment-create, before any record) is to be set aside; the prior
+        // segment becomes active. May empty `bases` (a crashed cold start) ⇒
+        // cold start. Decision only: the rename is `set_aside`, in the write
+        // phase.
+        let pending_discard = Self::discard_incomplete_highest(dir, &mut bases, config)?;
 
         let rec = if bases.is_empty() {
+            // Floor check (§8.1.1 step 5): a cold start reports `seed − 1`.
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase (§8.1.1 step 6). ----
+            set_aside(dir, pending_discard.as_deref())?;
             Self::cold_start(dir, config.segment_size, seed)?
         } else {
-            Self::recover_all(dir, &bases, config)?
+            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
         };
 
         // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
@@ -312,12 +359,18 @@ impl<O: DurabilityObserver> Wal<O> {
     ///    fatal `BadSegmentHeader`** — the file may hold records, and `open`
     ///    never deletes or hides what may be data.
     ///
-    /// An incomplete create is **never unlinked**. It is renamed to
+    /// **Decision only (read phase).** For an incomplete create this drops the
+    /// base from `bases` (the prior segment becomes active; an emptied `bases`
+    /// ⇒ cold start) and returns the file's name; it renames nothing. The
+    /// caller applies the decision with [`set_aside`] in the write phase, after
+    /// the rest of the read phase and the floor check have passed — so an
+    /// `open` that fails or is refused leaves the file under its own name.
+    ///
+    /// An incomplete create is **never unlinked**. [`set_aside`] renames it to
     /// `<name>.wal.discarded` in the same directory (replacing an older file of
-    /// that name), the directory is fsynced, and the base is dropped from
-    /// `bases` (the prior segment becomes active; an emptied `bases` ⇒ cold
-    /// start). A `.discarded` name is not a segment name: discovery, recovery
-    /// and `checkpoint` never touch it, and it is the operator's to delete.
+    /// that name) and fsyncs the directory. A `.discarded` name is not a
+    /// segment name: discovery, recovery and `checkpoint` never touch it, and
+    /// it is the operator's to delete.
     ///
     /// A bad header on a *non-highest* (sealed) segment is always fatal (§8.1
     /// step 2) and is handled later in [`recover_all`], not here.
@@ -325,9 +378,9 @@ impl<O: DurabilityObserver> Wal<O> {
         dir: &Path,
         bases: &mut Vec<u64>,
         config: WalConfig,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let Some(&highest) = bases.last() else {
-            return Ok(());
+            return Ok(None);
         };
         let base = Lsn(highest);
         let name = segment::filename_for(base);
@@ -348,7 +401,7 @@ impl<O: DurabilityObserver> Wal<O> {
                 // the 1.85 MSRV.)
                 if matches!(segment::decode_header(&header), Ok(parsed) if parsed.base_lsn == base)
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // Rule 3: a full 64-byte header that does not validate. An
                 // incomplete create has nothing but zeros after it; a single
@@ -375,30 +428,80 @@ impl<O: DurabilityObserver> Wal<O> {
             Err(e) => return Err(WalError::Io(e)),
         }
 
-        // Incomplete create: set it aside under a name segment discovery does
-        // not match, make the rename durable (dir-fsync), then drop the base so
-        // the prior segment (if any) is treated as active. `rename` replaces an
-        // older `.discarded` file of the same name; if that name is a
-        // directory it fails and `open` returns `Io`.
-        drop(file);
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
-        fsync_dir(dir)?;
+        // Incomplete create: drop the base so the prior segment (if any) is
+        // treated as active, and hand the name back for `set_aside`.
         bases.pop();
-        Ok(())
+        Ok(Some(name))
     }
 
-    /// Multi-segment recovery (§8.1): validate each header, recover each segment's
-    /// record run (§8.2 — only the highest-base segment is `is_active`, so only it
-    /// may carry a torn tail), and verify cross-segment LSN continuity. `bases` is
+    /// Multi-segment recovery (§8.1.1 steps 4–6) of an existing log. `bases` is
     /// non-empty and sorted ascending; its last element is the active segment.
-    fn recover_all(dir: &Path, bases: &[u64], config: WalConfig) -> Result<Recovered> {
-        let oldest_lsn = Lsn(bases[0]);
+    ///
+    /// 1. **Read phase:** [`scan_all`](Self::scan_all) — every header, the
+    ///    continuity checks and every segment's record scan. Writes nothing.
+    /// 2. **Floor check:** the `durable_lsn` about to be reported against the
+    ///    caller's acknowledged floor ([`check_floor`]).
+    /// 3. **Write phase**, in this order: the pending §8.4 rename and its
+    ///    directory fsync ([`set_aside`]); the zero write over
+    ///    `[write_offset, segment_size)` of the active segment (§8.2.1,
+    ///    [`recovery::zero_tail`] — the active segment only, D12); §8.1 step 5
+    ///    ([`sync_recovered_log`]).
+    fn recover_all(
+        dir: &Path,
+        bases: &[u64],
+        config: WalConfig,
+        floor: Lsn,
+        pending_discard: Option<&str>,
+    ) -> Result<Recovered> {
+        // Read phase.
+        let (active, seg) = Self::scan_all(dir, bases, config)?;
+
+        // Floor check: nothing has been written yet.
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+
+        // Write phase.
+        set_aside(dir, pending_discard)?;
+
+        // §8.2.1 (D10): zero the active segment from the end of records to the
+        // end of the segment — always, clean end and torn tail alike. Not
+        // synced here: step 5 below issues the only sync of the active segment.
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+
+        // §8.1 step 5 (D1, D3, D10): the read phase only *read* the records,
+        // and the zeros just written over the active segment's tail are not
+        // synced (§8.2.1); nothing so far proves any of it, or the segments'
+        // names, reached stable storage. Make them durable before any
+        // `durable_lsn` is reported.
+        sync_recovered_log(dir, bases, &active)?;
+
+        Ok(Recovered {
+            active,
+            write_offset: seg.write_offset,
+            last_lsn: seg.max_lsn,
+            oldest_lsn: Lsn(bases[0]),
+            segments: bases.iter().map(|&b| Lsn(b)).collect(),
+            tail_state: seg.tail_state,
+        })
+    }
+
+    /// The read phase of multi-segment recovery (§8.1.1 step 4): validate each
+    /// header, scan each segment's record run (§8.2 — only the highest-base
+    /// segment is `is_active`, so only it may carry a torn tail), and verify
+    /// cross-segment LSN continuity. **Writes nothing** (the `fadvise` of §8.1
+    /// step 1a is its only side effect).
+    ///
+    /// Returns the active segment's open file and its
+    /// [`SegmentRecovery`](recovery::SegmentRecovery): the last valid LSN (the
+    /// `durable_lsn` to report), the offset where records end, and the tail
+    /// state `open` will report once the write phase has zeroed the tail.
+    fn scan_all(
+        dir: &Path,
+        bases: &[u64],
+        config: WalConfig,
+    ) -> Result<(File, recovery::SegmentRecovery)> {
         let last_idx = bases.len() - 1;
 
-        let mut active: Option<File> = None;
-        let mut write_offset = HEADER_SIZE;
-        let mut last_lsn = Lsn::NONE;
-        let mut tail_state = TailState::Clean;
+        let mut active: Option<(File, recovery::SegmentRecovery)> = None;
         // Max LSN of the previous (lower-base) segment, for the continuity check.
         // `None` until the first non-empty segment is seen.
         let mut prev_max: Option<Lsn> = None;
@@ -424,7 +527,7 @@ impl<O: DurabilityObserver> Wal<O> {
             // physically truncated below 64 bytes (§14.4f) maps to
             // `BadSegmentHeader`, not a raw `UnexpectedEof`, keeping recovery
             // total (D11). (The highest-base incomplete-header case was already
-            // discarded in `discard_incomplete_highest`.)
+            // dropped from `bases` by `discard_incomplete_highest`.)
             let mut header = [0u8; HEADER_SIZE as usize];
             match file.read_exact_at(&mut header, 0) {
                 Ok(()) => {}
@@ -447,7 +550,7 @@ impl<O: DurabilityObserver> Wal<O> {
                 return Err(WalError::ContiguityViolation);
             }
 
-            let seg = recovery::recover_segment(
+            let seg = recovery::scan_segment(
                 &file,
                 base,
                 is_active,
@@ -456,10 +559,7 @@ impl<O: DurabilityObserver> Wal<O> {
             )?;
 
             if is_active {
-                active = Some(file);
-                write_offset = seg.write_offset;
-                last_lsn = seg.max_lsn;
-                tail_state = seg.tail_state;
+                active = Some((file, seg));
             } else {
                 // A sealed segment must contain ≥1 record: a roll only ever
                 // occurs to write records that did not fit, so an empty sealed
@@ -471,23 +571,7 @@ impl<O: DurabilityObserver> Wal<O> {
             }
         }
 
-        let active = active.expect("bases is non-empty ⇒ an active segment was set");
-
-        // §8.1 step 5 (D1, D3, D10): recovery only *read* the records, and it
-        // wrote zeros over the active segment's tail without syncing them
-        // (§8.2.1); nothing so far proves any of it, or the segments' names,
-        // reached stable storage. Make them durable before any `durable_lsn` is
-        // reported.
-        sync_recovered_log(dir, bases, &active)?;
-
-        Ok(Recovered {
-            active,
-            write_offset,
-            last_lsn,
-            oldest_lsn,
-            segments: bases.iter().map(|&b| Lsn(b)).collect(),
-            tail_state,
-        })
+        Ok(active.expect("bases is non-empty ⇒ an active segment was set"))
     }
 
     /// Sequence + buffer a record (§7.1). Pure memory: no syscall, no allocation
@@ -873,7 +957,7 @@ fn containing_segment_idx(bases: &[Lsn], from: Lsn) -> usize {
 /// Unconditional by design. The sync of the active segment is also the **only**
 /// sync of the zeros recovery wrote over its tail (§8.2.1: recovery zeroes
 /// `[X, segment_size)` on every recovering `open` and does not sync it itself),
-/// so it must come after `recover_segment`. A sync changes no byte, so D7
+/// so it must come after `recovery::zero_tail`. A sync changes no byte, so D7
 /// (idempotent recovery) and D12 (sealed-segment immutability) are unaffected.
 ///
 /// Errors: a data-sync failure is [`WalError::FsyncFailed`]; failing to reopen a
@@ -896,6 +980,37 @@ fn sync_recovered_log(dir: &Path, bases: &[u64], active: &File) -> Result<()> {
         segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
     }
     segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+    fsync_dir(dir)
+}
+
+/// The acknowledged-floor check (v7.3, §8.1.1 step 5): `k` is the `durable_lsn`
+/// this `open` is about to report and `tail_state` the tail state it is about
+/// to report. `floor == Lsn(0)` is "no floor" and can never fail (`k ≥ 0`).
+///
+/// Called after the whole read phase and before the first write, so a refusal
+/// leaves the directory as it was.
+fn check_floor(floor: Lsn, k: Lsn, tail_state: TailState) -> Result<()> {
+    if k < floor {
+        return Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered: k,
+            tail_state,
+        });
+    }
+    Ok(())
+}
+
+/// Apply the decision of [`Wal::discard_incomplete_highest`] (§8.4): rename
+/// the incomplete create `name` to `<name>.discarded` — a name segment
+/// discovery does not match — and make the rename durable (dir-fsync). The
+/// first write of the write phase. `rename` replaces an older `.discarded` file
+/// of the same name; if that name is a directory it fails and `open` returns
+/// `Io`. `None` ⇒ nothing to do, no syscall.
+fn set_aside(dir: &Path, name: Option<&str>) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
     fsync_dir(dir)
 }
 

@@ -1,11 +1,25 @@
 # Write-Ahead Log (WAL) Component — Design, Implementation & Test Specification
 
-**Status:** **v7.2** — v6.1 plus three additive replication-support changes (Decision 7), the v7.1 LSN-exhaustion fix, and the v7.2 resumable reader position (Decision 8); all decisions resolved
+**Status:** **v7.3 (first part)** — v6.1 plus three additive replication-support changes (Decision 7), the v7.1 LSN-exhaustion fix, the v7.2 resumable reader position (Decision 8), and the first part of v7.3: the open-time acknowledged floor (§6, §8.1.1). The rest of v7.3 (a batch index in the record header and a salvage of a diagnosed `TornMidLog`) is a later, separate change and is not in this document; all other decisions resolved
 **Target language:** Rust (stable)
 **Intended audience:** A coding agent implementing the component, plus a human reviewer.
 **Context:** Journal/WAL for an LMAX-style single-writer, event-sourced system with complex incremental business logic. Durability-first (acknowledge only after durable).
 
 ---
+
+## Changelog (v7.3, first part — `OpenOptions::acknowledged_floor`; `open` decides first and writes second; audit F3, Part A)
+
+Contract: `docs/kickoff_q1_wal_acknowledged_floor.md`; design: `docs/research/f3_recovery_mode_design.md` (sections 2.3, 5.4, 7.1, 11). **This is the first part of v7.3.** The batch index in the record header and the salvage of a diagnosed `TornMidLog` (Parts B and C of that design) are a later, separate change; nothing of them is in this entry. No on-disk byte changes. No change to `append`, `commit`, roll, `checkpoint`, `record::decode`, the reader, the sentinel rule, the classification of any directory content, §8.1 step 1a's calls and their place, the counts of §8.1 step 5's syncs, or §8.4.1. No version bump, no new dependency. The mutation rows are `docs/mutation-rows/seed/m_q1.py`.
+
+- **Why.** Recovery can end below a record that was acknowledged, and report success: a zeroed block inside acknowledged data that is longer than the scan bound is truncated as a torn tail (`TruncatedAt`), and one that starts on a record boundary is cleared as stale bytes (`StaleBytesCleared`, §8.2.1). The WAL cannot know what was acknowledged. The caller often does (a replica's durable LSN, a durable snapshot's LSN, a downstream cursor). Until now the caller could compare only **after** `open` had zeroed the tail, when the report was the only trace.
+- **The option (§6).** `OpenOptions::acknowledged_floor(lsn)`: the highest LSN the caller knows was acknowledged; `Lsn(0)`, the default, is no floor. `Wal::open` and `Wal::open_with` pass none.
+- **The error (§6, §10, §12).** `WalError::BelowAcknowledgedFloor { floor, recovered, tail_state }`, from `open` only. Not a poison condition: no handle exists and the lock is released.
+- **The order of `open` (§8.1.1, new; NORMATIVE).** Config and seed validation; a pre-check that refuses a missing directory under an unsatisfiable floor before anything is created; directory creation, `LOCK`, `flock`; the **read phase** (discovery, the §8.4 examination of the highest file as a decision only, every header, continuity, every segment's scan including the §8.2 step 1 verify read); the **floor check**; the **write phase**, in the order `open` has always written (the §8.4 rename and its directory fsync; then the cold start, or the §8.2.1 zero write and §8.1 step 5; then §8.4.1's parent fsync).
+- **What a refused `open` has done.** No `mkdir` that creates anything, no rename, no unlink, no `pwrite`, no `fdatasync`, no `fsync`. It may have created `LOCK` in an existing directory and called `posix_fadvise` (§8.1 step 1a). **The §8.2.1 zeroing has not happened.**
+- **The one behaviour change without a floor: the §8.4 rename is deferred.** An `open` that fails in the read phase (for example `Corruption` in a sealed segment) no longer renames an incomplete highest file first; the file keeps its name. It is visible only when `open` returns an error. Every `open` that succeeds issues the same write-class system calls in the same order as before.
+- **Implementation shape.** `recovery::scan_segment` is the read-only decision and `recovery::zero_tail` the one write; `recover_segment` is the two in one call and is kept for the unit tests and the fuzzing accessors. In `wal.rs`, `discard_incomplete_highest` returns its decision, `set_aside` applies it, `scan_all` is the read phase of `recover_all`, and `check_floor` is the comparison.
+- **Tests (§14.4l):** Q1-1 to Q1-6, Q1-8, Q1-10 `tests/acknowledged_floor.rs`; Q1-7 new cases of `scripts/m8/open-sync-presence.sh`; Q1-9 the F1 `recovery` fuzz target passes a fuzzer-chosen floor; Q1-11 `tests/book_examples_q1.rs`; a unit test in `src/options.rs`.
+- **Fuzz clock (designer ruling, to confirm at merge).** Classification and the decoder are unchanged. The place of recovery's writes changes for every `open`, and F1 `recovery` drives `Wal::open`: **F1 resets to this change's merge commit.** F2 `decode`, F3 `structure` and F4 `model` carry over.
 
 ## Changelog (v7.2 durability mitigation — every recovering `open` drops the segment files' cached pages before it reads them; audit F1)
 
@@ -361,14 +375,14 @@ pub enum TailState {
 }
 
 impl Wal<NullObserver> {
-    /// Start an open-time builder from the defaults: seed = Lsn(1), observer = NullObserver.
-    /// (v7) `Wal::open(d, c)` ≡ `Wal::options().open(d, c)`.
+    /// Start an open-time builder from the defaults: seed = Lsn(1), observer = NullObserver,
+    /// no acknowledged floor. (v7) `Wal::open(d, c)` ≡ `Wal::options().open(d, c)`.
     pub fn options() -> OpenOptions<NullObserver>;
 }
 
 /// (v7) Open-time options that are not steady-state configuration. `WalConfig` is
 /// unchanged; future open-time options go here, never as new positional openers.
-pub struct OpenOptions<O: DurabilityObserver = NullObserver> { seed: Lsn, observer: O }
+pub struct OpenOptions<O: DurabilityObserver = NullObserver> { seed: Lsn, observer: O, floor: Lsn }
 
 impl<O: DurabilityObserver> OpenOptions<O> {
     /// Cold-start seed: the first LSN of a FRESH log (must be ≥ Lsn(1)). Used by replicas
@@ -376,6 +390,12 @@ impl<O: DurabilityObserver> OpenOptions<O> {
     pub fn seed(self, initial_lsn: Lsn) -> Self;
     /// Attach a durability observer (changes the `O` type parameter).
     pub fn observer<P: DurabilityObserver>(self, o: P) -> OpenOptions<P>;
+    /// (v7.3) The highest LSN the caller knows was acknowledged: returned by `commit`,
+    /// reported as `durable_lsn` by an earlier `open`, or passed to
+    /// `DurabilityObserver::on_durable`. `Lsn(0)` (the default) means no floor.
+    /// If the `durable_lsn` this `open` would report is below it, `open` returns
+    /// `BelowAcknowledgedFloor` before it writes anything (§8.1.1).
+    pub fn acknowledged_floor(self, lsn: Lsn) -> Self;
     /// Open or create the WAL, running full recovery. Validates the config and the seed.
     pub fn open(self, dir: &Path, config: WalConfig)
         -> Result<(Wal<O>, RecoveryReport), WalError>;
@@ -446,6 +466,29 @@ impl ReaderPos {
     pub fn next_lsn(&self) -> Lsn;
 }
 ```
+
+**(v7.3) `acknowledged_floor` and `BelowAcknowledgedFloor`.**
+
+```rust
+// WalError (already #[non_exhaustive]). Returned by `open` only.
+BelowAcknowledgedFloor {
+    floor: Lsn,
+    /// The `durable_lsn` this `open` would have reported.
+    recovered: Lsn,
+    /// The tail state this `open` would have reported. Nothing was cleared or truncated.
+    tail_state: TailState,
+}
+```
+
+- The option is kept by `.observer(..)` and `.seed(..)` in any order. Calling it twice keeps the last value. `Wal::open` and `Wal::open_with` pass no floor and behave as before.
+- The error is returned by `open` only. No handle exists, nothing is poisoned, the lock is released (§12). `Display` is one line naming both LSNs. `tail_state` is what an `open` without the floor would report: `TruncatedAt` and `StaleBytesCleared` there mean "would be truncated" and "would be cleared".
+- **What the floor is.** A lower bound on the acknowledged LSNs, held by the caller outside the log: an LSN `commit` returned, a `durable_lsn` an earlier `open` reported, an LSN passed to `on_durable`, a replica's durable LSN, the LSN of a durable snapshot, a downstream consumer's cursor.
+- **What the floor is not.** An LSN returned by `append` is not acknowledged and MUST NOT be used. `last_lsn()` is not acknowledged.
+- **The WAL cannot check the floor.** A floor that is too high makes `open` refuse a healthy log; a floor that is too low lets a loss above it through. The comparison is the whole of what the WAL does with it.
+- **The comparison reads what `read` returns,** like the rest of recovery: §8.1 step 1a narrows the page-cache gap and does not close it (§12).
+- **The floor is compared with `durable_lsn` only.** A floor below `oldest_lsn` passes.
+- **`acknowledged_floor(Lsn(u64::MAX))` is a dry run** unless the log ends at `u64::MAX`: `open` returns the `durable_lsn` and the tail state recovery would report and changes nothing.
+- The order of checks, and what a refused `open` has and has not done, is §8.1.1.
 
 **(v7) Why a builder for the seed, not a `WalConfig` field or more `open_*` functions.** A new `pub` field breaks every exhaustive `WalConfig { .. }` literal (source-breaking for the published crate), and a one-shot seed that is ignored on any existing log is not a steady-state config property. Seed and observer are independent optional dimensions (four combinations already, more plausible later — e.g. a read-only mode), and the seed+observer case is a real need: a replica seeded from a snapshot may also host downstream consumers off its observer (replica spec §7.1). A builder keeps that a two-method chain instead of a function cross-product.
 
@@ -583,6 +626,29 @@ Runs in `open`, single-threaded, before any append.
    - **Cost.** One data sync per retained segment, one directory fsync and one fsync of the directory's parent (§8.4.1) per `open` of an existing log. `open` is not latency-critical, and on an already-durable log the sealed segments' syncs have nothing to write; the active segment's sync writes its tail, which §8.2.1 has just zeroed (up to one segment). A clean-shutdown marker that would skip the step is deferred (§17 Decision 9).
    - **Prior art (§18).** PostgreSQL fixed the same bug the same way (fsync the data directory at startup after a crash); KAFKA-10101 is the same class of bug; Rebello et al. (ATC '20) and RocksDB's lost-buffered-write work are the general statement that recovery must rely on on-disk state, not the page cache.
 
+#### 8.1.1 The order of `open`: decide first, write second (v7.3, NORMATIVE)
+
+`floor` is the value of `OpenOptions::acknowledged_floor` (§6); "floor set" means `floor > Lsn(0)`. `k` is the `durable_lsn` this `open` would report. The steps below are numbered for this subsection; "§8.1 step N" elsewhere still names the list above.
+
+1. **Config and seed validation** (`InvalidConfig`; §5.3, §8.4).
+2. **Pre-check.** If the floor is set, `seed − 1 < floor`, and `dir` does not exist (`metadata(dir)` fails with `NotFound`): return `BelowAcknowledgedFloor { floor, recovered: seed − 1, tail_state: Clean }`. Nothing is created, neither `dir` nor a missing ancestor. Any other `metadata` result: continue. (The empty path names the current directory, as it does in §8.4.1, and is never missing.)
+3. **Directory creation (§8.4.1 rule 1), `LOCK`, `flock`** (`Locked`).
+4. **Read phase.** Discovery and sort (§8.1 step 1); the §8.4 examination of the highest file, **decision only**: it decides "set this file aside", drops the base, and renames nothing; then, if segments remain, for each segment: open, the cache drop (§8.1 step 1a), header (§8.1 step 2), continuity (§8.1 step 3), and the record scan with classification (§8.2), including the §8.2 step 1 verify read of the active segment. **Every error found here is returned exactly as without a floor and takes precedence over the floor** (`BadSegmentHeader`, `Corruption`, `TornMidLog`, `ContiguityViolation`, `Io`).
+5. **Floor check.** Cold start (no segment remains): `k = seed − 1`. Otherwise `k` is the active segment's last valid LSN (§8.1 step 4). If `k < floor`: return `BelowAcknowledgedFloor { floor, recovered: k, tail_state }` with the tail state step 4 computed (`Clean` on a cold start).
+6. **Write phase,** in the order `open` has always written: the §8.4 rename and its directory fsync, if step 4 decided one; then either the cold start (segment creation, directory fsync; §8.4) or the zero write over `[X, segment_size)` of the active segment (§8.2.1) followed by §8.1 step 5; then §8.4.1's parent fsync.
+
+Consequences:
+
+- **A refused `open` has written nothing.** It has issued no `mkdir` that creates anything, no rename, no unlink, no `pwrite`, no `fdatasync`, no `fsync`. It may have created `LOCK` in an existing directory, and it has called `posix_fadvise` on the segment files it read (§8.1 step 1a). (On an existing directory step 3 issues a `mkdir` that fails with `EEXIST`; that is how §8.4.1's creation walk finds out that the directory is there, with or without a floor.)
+- **The §8.2.1 zeroing has not happened** when the floor check fails. Torn bytes and stale bytes are still in the active segment, for the operator to inspect or copy. A later `open` without the floor (or with a floor the log satisfies) performs it.
+- **The floor is compared with `durable_lsn` only.** A floor below `oldest_lsn` passes: a checkpointed prefix is not a loss.
+- **An `open` that fails in the read phase no longer renames an incomplete highest file first** (§8.4 rule 4). This is the one behaviour change for an `open` without a floor. It is visible only when `open` returns an error.
+- **Without a floor, and with a floor the log satisfies,** the result, the bytes, and the write-class system calls and their order are those of §8.1 step 5's "syscall sequence". The read phase issues every read before the first write; before v7.3 the reads of the active segment and its zero write were already last, so no decision moved.
+- **`acknowledged_floor(Lsn(u64::MAX))` is a dry run** unless the log ends at `u64::MAX`.
+- **On `main` before v7.3 every error a recovering `open` could return after its first write was an I/O or sync error,** because the active segment is recovered last. So the split only moves those writes behind one comparison.
+
+Tests: §14.4l.
+
 ### 8.2 Intra-segment scan, tail handling, and corruption detection
 
 Scan each segment from offset 64, tracking `expected_next_lsn`.
@@ -606,7 +672,7 @@ For each record:
 
 - **Unconditional (owner decision 2026-12-05).** The zero write is issued whether the tail was torn or clean, and on a clean end whether or not the verify read of §8.2 step 1 found a non-zero byte. That read is served from the page cache, and after a failed sync of an earlier zeroing in the same boot the cache can hold clean zero pages over stale bytes on disk (§12); "zero only if the read found something" would skip exactly then. The read exists only to produce the `StaleBytesCleared` report.
 - **Active segment only.** A sealed segment is never written (D12) and is not read beyond its clean end. Stale bytes beyond a clean end in a sealed segment are out of scope: nothing is appended there and the reader moves on at the clean end. After a §8.4 discard, the segment that becomes the active one is zeroed like any active segment. A cold start is unchanged: a segment `open` has just created is not zeroed again.
-- **One sync.** Recovery does not sync the zeros itself. §8.1 step 5 follows and issues the one data sync of the active segment; that sync is what makes them durable, and `open` reports `durable_lsn` only after it. (An unsynced zeroing is etcd issue #22709, §18: a second crash brings the residue back.)
+- **One sync.** Recovery does not sync the zeros itself. §8.1 step 5 follows and issues the one data sync of the active segment; that sync is what makes them durable, and `open` reports `durable_lsn` only after it. (An unsynced zeroing is etcd issue #22709, §18: a second crash brings the residue back.) **(v7.3) The zero write is issued by `open` in its write phase, after the read phase and the floor check (§8.1.1 step 6); the scan of the active segment only decides X.** It is still not synced until §8.1 step 5. An `open` that the acknowledged floor refuses has not issued it.
 - **What `StaleBytesCleared` means.** Non-zero bytes followed the end of records in the active segment and were erased. Nothing at or below the reported `durable_lsn` was removed. Three known causes: the storage lost or reordered writes of an unacknowledged batch; an earlier recovery's zeroing was interrupted; the directory was restored from a copy taken while the writer was running. The same bytes can also come from a zeroed block **inside acknowledged data**: the format cannot tell these apart, the records after the hole are erased, and the report is the only trace. The integrator must compare `durable_lsn` with what it was acknowledged.
 - **Determinism (D7).** A second `open` right after the first finds an all-zero tail and reports `Clean`.
 - **Cost.** Every recovering `open` reads (clean end) and rewrites up to one segment and syncs it. Unwritten extents become written, and snapshot, thin-provisioned or copy-on-write storage takes up to a full-segment delta per restart. Measured: §17 Decision 10.
@@ -632,7 +698,7 @@ The bounded scan makes recovery `O(segment) `with a small constant and immune to
   1. Size 0 ⇒ incomplete create.
   2. Size 1–63 ⇒ fatal `BadSegmentHeader` (a real segment truncated into its header, §14.4f).
   3. Size ≥ 64 ⇒ recovery reads `[64, segment_size)` once (one bounded buffer; bytes past the physical end of a short file count as zero). **All zero ⇒ incomplete create. Any non-zero byte ⇒ fatal `BadSegmentHeader`**, and the file is left untouched: same name, same bytes.
-  4. An incomplete create is **renamed** to `<name>.discarded` in the same directory, i.e. `<20 digits>.wal.discarded` (replacing an older file of that name), and the directory is then fsynced. **It is never unlinked.** The prior segment becomes active. If that empties the directory (a crashed cold start), recovery cold-starts — **at the seed** of the current `open` (v7). No durable record is lost: the header is synced before any record.
+  4. An incomplete create is **renamed** to `<name>.discarded` in the same directory, i.e. `<20 digits>.wal.discarded` (replacing an older file of that name), and the directory is then fsynced. **It is never unlinked.** The prior segment becomes active. If that empties the directory (a crashed cold start), recovery cold-starts — **at the seed** of the current `open` (v7). No durable record is lost: the header is synced before any record. **(v7.3) The rename is deferred:** rules 0–3 are a decision taken in the read phase, and the rename and its directory fsync are the first writes of the write phase (§8.1.1 step 6). An `open` that fails in the read phase, or that the acknowledged floor refuses, leaves the file under its own name; the next `open` examines it again.
   - A `.discarded` name is not a segment name: discovery does not match it, recovery and `checkpoint` never read, write or delete it, and a later roll that creates a segment at the same base does not collide with it. It is the operator's to delete.
   - **Why the whole body, and why "non-zero byte" and not "valid record".** Before this rule only the **first record slot** was examined, and a file with no valid record there was unlinked: a populated segment whose header **and** first record were both damaged was deleted, and `durable_lsn` silently fell back to the previous segment. The owner's wording was "fail loudly if it holds a valid record". Finding a valid record anywhere means a decode attempt at every 8-aligned offset (about `segment_size / 8 × max_record_size` bytes of CRC in the worst case), bounded but impractical for `open`. "Any non-zero byte" is one sequential read and is stricter: every state a crash inside segment creation can leave has an all-zero body (size 0; full size, all zero; full size with a torn or complete header and a zero body; on the zero-fill path, a short all-zero file), on `fallocate` file systems and on the zero-fill fallback alike.
   - **What it costs.** On a file system that can expose stale blocks in a newly extended file (the configurations §5.4 lists as unsupported), a crashed create now fails `open` with `BadSegmentHeader` where it was discarded before. Nothing is deleted in either case; the operator inspects the file and removes or renames it.
@@ -744,7 +810,7 @@ Consequences:
 ---
 
 ## 10. Error handling (NORMATIVE)
-`WalError` is a non-panicking enum with at least: `Io`, `Corruption { segment, offset, detail }`, `TornMidLog { segment, offset }`, `RecordTooLarge`, `InvalidConfig`, `BadSegmentHeader`, `Locked`, `FsyncFailed(io::Error)`, `ContiguityViolation`, `Poisoned`, **(v7.1)** `LsnExhausted` (an `append` at `last_lsn == u64::MAX`; non-poisoning — §7.1, §12), and **(v7.2)** `InvalidPosition` (a `reader_at` position that is not a record boundary of this log; non-poisoning — §8.7, §12). `FsyncFailed` is returned by `commit` (where it poisons the handle, §12) and by `open` (a failed sync of the recovered log, §8.1 step 5, or of the torn-tail zeroing, §8.2.1 — no handle exists, nothing is poisoned). It **carries the OS error of the failed sync** (audit F11): the error the sync call returned is passed through unchanged, `Display` prints it and `Error::source()` returns it; no site may fabricate one. The recovery parser MUST return errors, never panic, for all inputs (D11).
+`WalError` is a non-panicking enum with at least: `Io`, `Corruption { segment, offset, detail }`, `TornMidLog { segment, offset }`, `RecordTooLarge`, `InvalidConfig`, `BadSegmentHeader`, `Locked`, `FsyncFailed(io::Error)`, `ContiguityViolation`, `Poisoned`, **(v7.1)** `LsnExhausted` (an `append` at `last_lsn == u64::MAX`; non-poisoning — §7.1, §12), **(v7.2)** `InvalidPosition` (a `reader_at` position that is not a record boundary of this log; non-poisoning — §8.7, §12), and **(v7.3)** `BelowAcknowledgedFloor { floor, recovered, tail_state }` (from `open` only: the log ends below the caller's acknowledged floor and nothing was written; no handle, nothing poisoned — §6, §8.1.1, §12). `FsyncFailed` is returned by `commit` (where it poisons the handle, §12) and by `open` (a failed sync of the recovered log, §8.1 step 5, or of the torn-tail zeroing, §8.2.1 — no handle exists, nothing is poisoned). It **carries the OS error of the failed sync** (audit F11): the error the sync call returned is passed through unchanged, `Display` prints it and `Error::source()` returns it; no site may fabricate one. The recovery parser MUST return errors, never panic, for all inputs (D11).
 
 ---
 
@@ -792,6 +858,8 @@ A failed `fdatasync`/`F_FULLFSYNC` is dangerous: on Linux a failed `fsync` may a
 
 **(v7.2) `InvalidPosition` is NOT a poison condition** either. It is a read-side argument error from `reader_at` (§8.7) that touches no state: it MUST NOT set the poison flag, and `append`, `commit`, reads and `checkpoint` keep working after it.
 
+**(v7.3) `BelowAcknowledgedFloor` is NOT a poison condition.** It is returned by `open` only, before any write (§8.1.1): no handle exists, so there is nothing to poison, and the directory lock is released as `open` returns. It says that the log ends below an LSN the caller holds as acknowledged. Treat it as item 2 of the list above, detected before the tail was cleared: stop, keep the directory as it is, and restore or re-seed. Opening again without the floor lets recovery clear the tail (§8.2.1) and accepts the loss.
+
 ---
 
 ## 13. Implementation milestones
@@ -833,6 +901,7 @@ Each milestone is independently testable; do not advance until mapped tests (§1
 - **LSN assignment:** monotone, dense, starts at 1 (or at the v7 seed), `Lsn(0)` never assigned.
 - **(v7) Seed + `oldest_lsn()`:** `options().seed(..)` validation (`Lsn(0)` ⇒ `InvalidConfig`; `Lsn(1)`; a large `N`); cold start at `N` ⇒ `oldest_lsn == N`, `durable_lsn == N−1`, first append ⇒ `N`; `options().seed(N).observer(o).open(..)` yields `Wal<O>` whose observer fires with the seeded LSNs; `open`/`open_with` still cold-start at `1` and equal their `options()` forms; `oldest_lsn()` equals `RecoveryReport::oldest_lsn` at open and advances after `checkpoint`. *Implemented: `src/wal.rs` `v7_*` tests.*
 - **(v7.2) Reader position (§8.7)** — `src/position_tests.rs`, every oracle independent of the code under test (the records the test appended; offsets from the test's own §5.3 arithmetic): a position taken after each record of a multi-segment log resumes to the identical remainder; a sealed segment's end position resumes into the next segment; the end-of-log position is `Some`, yields nothing immediately and the new records after a further commit (incl. a commit that rolls without writing to that segment — empty prefix and filled-to-the-brim); `None` after `u64::MAX` was yielded; below `oldest_lsn` after a checkpoint ⇒ exactly `ContiguityViolation`; a sealed-end position survives the checkpoint that deletes its segment (segment-base rule); before any `next` it is the containing segment's start; `None` after `Some(Err(_))` and after an end on an invalid record; a reader that ended below its `from` resumes from its end; reopen after a fabricated torn tail (a position above `durable_lsn + 1` yields nothing); the embedded-frame limit of the forged-position guarantee; the forged-position rule table; `InvalidPosition` leaves the handle usable. `position()` allocates nothing (`tests/zero_alloc_position.rs`).
+- **(v7.3) `acknowledged_floor` on the builder** — `options::tests::q1_floor_is_kept_by_observer_and_seed_in_any_order`: the floor survives `.observer(..)` and `.seed(..)` in any order, a second call replaces the first, the default is none.
 
 ### 14.2 Property-based tests (`proptest` / `bolero`)
 For arbitrary `Vec<Vec<u8>>` (sizes incl. 0 and `max_record_size`; `segment_size` small to force rolls **and** commit-time splits):
@@ -975,6 +1044,22 @@ Kickoff P (audit F1). Each test was shown to fail under its mutation (`docs/muta
 - **P4.** Every other suite passes unedited.
 - **Not covered:** macOS and every non-Linux target (a no-op there); a page the kernel declines to drop other than the mapped case (m); a metadata analogue; file systems other than ext4, XFS and Btrfs; kernels other than the ones the jobs run on.
 
+#### 14.4l The acknowledged floor: `open` decides first and writes second (§6, §8.1.1; a caller-side guard for D3 and D5)
+Kickoff Q1 (audit F3, Part A). Each test was shown to fail under its mutation (`docs/mutation-rows/seed/m_q1.py`; the table is in the PR). Every statement about "an `open` without a floor" is taken from a real no-floor `open` on an identical copy of the directory. `tests/acknowledged_floor.rs` uses `segment_size = 4 × 64 KiB` wherever a tail is checked, because the verify read and the zero write work in 64 KiB chunks.
+
+- **Q1-1, the table.** States: clean tail; torn tail (last record damaged, garbage left); stale bytes after a clean end with the first stale byte in the last chunk; an empty active segment after a roll (`k = base − 1`); three segments; a log that ends at `u64::MAX`; a checkpointed log with the floor below `oldest_lsn`. Floors `k − 1`, `k`, `k + 1`. `Ok` exactly when `floor ≤ k`; on `Ok` the report and every file's bytes equal the no-floor result; on `Err` the three fields, with the no-floor tail state.
+- **Q1-2, a refusal leaves no trace.** Torn tail and stale bytes: every file and the listing are equal before and after the refused `open`; a no-floor `open` on the same directory then reports what the copy reported. (Both states have non-zero bytes in the range the zero write covers; a clean tail cannot show a premature zero write, Q1-7 does.)
+- **Q1-3, cold start.** A missing directory (and a missing parent) is not created; an existing empty directory holds exactly `LOCK`; `seed = floor + 1` cold-starts and `seed = floor` is refused; a size-0 sole segment keeps its name, and the next no-floor `open` renames it and cold-starts.
+- **Q1-4, the deferred rename.** (a) incomplete highest file, floor above `k`: refused, listing unchanged; (b) floor at `k`: `Ok`, renamed to `.discarded`; (c) no floor, a sealed segment with a corrupt record and an incomplete highest file: `Corruption`, and the incomplete file keeps its name.
+- **Q1-5, precedence.** With `acknowledged_floor(Lsn(u64::MAX))`: `TornMidLog`, a sealed-segment `Corruption`, `BadSegmentHeader`, `ContiguityViolation`, `Locked` and `InvalidConfig` are returned as without the floor.
+- **Q1-6, dry run.** For each state of Q1-1, floor `u64::MAX` returns `recovered` and `tail_state`, changes no byte, and a no-floor `open` right after reports the same two values.
+- **Q1-7, system calls** (`scripts/m8/open-sync-presence.sh`; a missing `strace` is a failure). `floor-refused-clean`, `-torn`, `-discard`: no `pwrite64`, `fdatasync`, `fsync`, rename or unlink, no `mkdir` that succeeds, every segment was opened, the files are byte-identical. `floor-refused-missing-dir`: the same, and no `openat` with `O_CREAT`. `floor-pass-clean`, `-torn`, `-discard`: every assertion of the no-floor case of that state, and the ordered sequence of write-class calls is identical to the no-floor trace.
+- **Q1-8, property** (`PROPTEST_CASES`). A random log (commits, rolls, an optional checkpoint), one tail damage the default accepts (none, a torn last record, stale bytes), a floor in `0..=k + 2`. `Ok` ⇒ `durable_lsn ≥ floor` and equality with the no-floor result on a copy; refused ⇒ `floor > k` and an unchanged directory. Refused and passed cases are counted; the test fails below a minimum of each.
+- **Q1-9, fuzz.** F1 `recovery` passes a fuzzer-chosen floor (none in three inputs of four) and asserts: `Ok` ⇒ `durable_lsn ≥ floor`; `BelowAcknowledgedFloor` ⇒ every file of the directory is unchanged.
+- **Q1-10, the lock.** After a refusal an immediate `open` of the same directory in the same process succeeds.
+- **Q1-11, book mirror.** `tests/book_examples_q1.rs`.
+- **What this is not.** The floor is the caller's knowledge. These tests show that the WAL compares it before it writes; they do not show that a loss of acknowledged data is detected without it, and the WAL guarantees nothing about a floor that is wrong.
+
 ### 14.5 Fuzzing (`cargo-fuzz` / libFuzzer + `arbitrary`)
 - **F1 Recovery-parser fuzz (highest priority).** Arbitrary bytes as a segment file / directory of segments. Parser MUST never panic, never read OOB (verify under ASan/Miri), never infinite-loop, never allocate unboundedly, and the **forward scan MUST stay within its bound** (assert via an instrumented counter). Always terminates with `Ok(suffix)` or clean `Err` (**D11**). *(**M9 — IMPLEMENTED** as `fuzz/fuzz_targets/recovery.rs` (cargo-fuzz + libFuzzer + `arbitrary`, ASan). Its **primary** surface is the real public `Wal::open` driven over an adversarial directory of segment files — fuzzer-controlled filenames + `base_lsn`s (out-of-order/duplicate/gapped/`0`/malformed-name), valid-header dense bodies and pure garbage — so discovery → sort → header validation → the §8.4 incomplete-highest discard → cross-segment continuity → `recover_segment` are all under test; a secondary single-file `recover_segment` probe asserts the bound directly. The **bounded-scan counter** is instrumented on the **real** `forward_scan_finds_valid` loop (feature `fuzzing`, compiled out of release) and asserted against `recovery::scan_bound(max_record_size)` — the **same** symbol that bounds the loop, so the two cannot drift; falsifiability shown by widening the loop past `scan_bound` and watching the in-loop `assert!` trip (`distance 4128 > 4124`), then reverting. Built + smoke-green here (60 000 runs, exit 0, no crash); the **N-CPU-hour release gate stays OPEN** (`fuzz.yml` nightly/dispatch + a blocking per-PR smoke in `ci.yml`). **Framing (do not over-read):** the bounded-scan counter holds **structurally** — the loop is `while p <= end` with `end = start + scan_bound(..)`, so `distance ≤ scan_bound` for *every* input; the `assert!` can only ever trip on a future change that **decouples the loop window from `scan_bound`**. So it is a **drift/regression guard**, not the headline D11 finding. The substantive D11 proof in F1 is the **no-panic / no-OOB / no-unbounded-alloc / termination** surface over adversarial inputs — the crash-free fuzzing (60 000 runs now, the N-CPU-hour gate later).)*
 - **F2 Decoder fuzz** — single-record decoder in isolation. *(**M9 — IMPLEMENTED** as `fuzz/fuzz_targets/decode.rs`. The raw fuzzer bytes are the decode buffer (no `arbitrary` envelope ⇒ the corpus is just record bytes), decoded against a boundary-biased set of `max_record_size` thresholds `{0,1,7,8,64,4096,1<<20,u32::MAX}` so the length bound is exercised from both sides for any record the buffer encodes — including `max < payload`, which is what keeps the payload-bound assertion non-vacuous. Asserts bounds-soundness on any returned record: `payload_len ≤ max`, `framed_len ≤ buf.len()`, `framed_len ≥ 20`, 8-aligned, `20 + payload_len ≤ framed_len` (D11, record level). Because a blind byte fuzzer essentially never synthesizes a CRC-valid frame, the corpus is **seeded with genuine CRC-valid records** (built from the canonical `crc32c` vector) so the Record path is actually reached; falsifiability shown by disabling the decoder's length bound ⇒ `payload_len 5 exceeds max_record_size 0` on a valid seed, then reverted. Built + smoke-green (300 000 runs, exit 0, no crash); the N-CPU-hour gate stays OPEN. Per-PR smoke in `ci.yml`, time-boxed nightly in `fuzz.yml`.)*
@@ -1047,9 +1132,9 @@ Multi-hour randomized workload with periodic injected crashes+recoveries and che
 |---|---|
 | D1 Durability on commit | §14.3, §14.4b clear-cache, §14.4c, §14.8 H1; after a failed sync and a same-boot reopen: §14.4k P1 (best effort, limits in §12), P3 |
 | D2 Dense gap-free suffix | §14.2 P2/P4/P8 (v7 seeded), §14.3, §14.4b torn-seq (`tests/lazyfs_torn.rs`: `seq-prefix`, `seq-first-and-last`, and — since kickoff N — `seq-all-but-first` pass), §14.1 (contiguity), §14.8 |
-| D3 At-most-tail loss | §14.3, §14.4a, §14.4b, §14.4c, §14.8 H1; after a failed sync and a same-boot reopen: §14.4k P1 (best effort, limits in §12), P3 |
+| D3 At-most-tail loss | §14.3, §14.4a, §14.4b, §14.4c, §14.8 H1; after a failed sync and a same-boot reopen: §14.4k P1 (best effort, limits in §12), P3 |; **caller-side guard, not a WAL guarantee (v7.3):** with `acknowledged_floor`, an `open` that would report less than the caller was acknowledged is refused before the tail is cleared — §14.4l Q1-1, Q1-2 |
 | D4 Torn-tail truncation | §14.4b torn-op (`tests/lazyfs_torn.rs`: `op-prefix`, `op-hole-beyond-scan-bound` pass; per PR, fabricated: `torn_fabricated::torn_tail_prefix_persisted_holds_m4`, `…::hole_longer_than_scan_bound_is_truncated_and_holds_m4`), §14.4e (i), §14.4f, §14.4g, §14.9 differential (truncation offset). A batch that lost its first block leaves a zero header, which is a clean end and not a torn tail: nothing is truncated, and the bytes after it are cleared by §8.2.1 (D10 row) |
-| D5 Mid-log corruption fatal | §14.4e (ii)(iii)(v), sealed-segment cases, `recovery::rec_type_zeroed_interior_is_fatal_tornmidlog` (issue #26), §14.9 differential (interior-corruption classification) |
+| D5 Mid-log corruption fatal | §14.4e (ii)(iii)(v), sealed-segment cases, `recovery::rec_type_zeroed_interior_is_fatal_tornmidlog` (issue #26), §14.9 differential (interior-corruption classification) |; **caller-side guard, not a WAL guarantee (v7.3):** damage that the default classifies as a torn tail or as stale bytes although it lies in acknowledged data (a zeroed run longer than the scan bound, or one that starts on a record boundary) is refused before anything is cleared when the caller passes `acknowledged_floor` — §14.4l Q1-1, Q1-2 |
 | D6 Read-back fidelity | §14.2 P1/P8/P-reader (v7), §14.3; (v7.2) §14.2 P9/P10 + §14.1 reader-position units (`reader_at` yields exactly the `reader_from` stream); (kickoff N) §14.4j N1 / N6 and the §14.4b F2 cases (the live reader never yields an old timeline's record after a recovery) |
 | D7 Idempotent recovery | §14.2 P6/P8 (v7: a different seed on reopen is ignored), §14.3 (no-mutation reopen) |
 | D8 Checkpoint safety | §14.1 math, §14.2 P5, §14.3 (terminal reopen), §14.4c |
@@ -1180,6 +1265,7 @@ The recommended, low-coordination pattern — the `pg_basebackup` + WAL-archivin
 - **Active segment:** copy as-is. On restore, run normal recovery (§8), which truncates any torn/partial tail — so a copied-mid-append active segment is always restorable.
 - **Restore: `open` is what makes the copy durable.** Copying files into a directory leaves them in the page cache; the copy tool need not sync anything. The first `open` of the restored directory syncs every segment and fsyncs the directory before it reports `durable_lsn` (§8.1 step 5), so what it reports survives a power loss. That `open` also fsyncs the restored directory's parent (§8.4.1 rule 3), so the directory's **own** entry is durable too: the restore procedure needs no parent fsync of its own. What remains the restorer's job: the copy must be **complete before** `open` is called (`open` syncs the files it finds — their data is made durable by `open`, not by the copy — and cannot know a file is missing or short); and where §8.4.1's limits apply (the parent cannot be opened, its file system has no directory fsync, or the path given to `open` is a symlink) the directory's own entry is the deployment's responsibility.
 - **A copy taken while the writer is running can report `StaleBytesCleared` (§8.2.1).** A hot copy of the active segment can hold a zero block followed by later records (the copy read a block before the writer filled it, and later blocks after). The restoring `open` ends the log at the zero header, erases what follows and reports `TailState::StaleBytesCleared`. Nothing tells a block the copy missed inside **acknowledged** data from an unacknowledged tail: the restorer MUST compare the reported `durable_lsn` with the LSN the backup was meant to contain, and treat a lower value as an incomplete backup. Every recovering `open` also rewrites the active segment's tail (up to one segment), which matters on snapshot or thin-provisioned restore targets.
+- **(v7.3) Restoring an older copy on purpose needs the floor lowered.** A caller that passes `acknowledged_floor` (§6) and deliberately restores a copy that ends below it gets `BelowAcknowledgedFloor` from the first `open`, by design. Lower the floor to what the restored copy is expected to hold, or open once without it. Conversely, a restore is a good place for a floor: pass the LSN the backup is known to cover, and a hot copy that lost a block inside that range is refused before the restoring `open` erases what follows the hole.
 - **Watermark not required.** A backup that captures un-synced records is still a consistent dense prefix; the restoring `open` makes it durable. (Only adopt the watermark if the backup must match an exact durability point.)
 - **Coordinate with the retention floor (§15.4)** so a long-running copy is not undercut by a concurrent checkpoint.
 
@@ -1192,6 +1278,8 @@ For a secondary, prefer a **log-shipping consumer in the writer's process** (a s
 - The WAL component's responsibility ends at *providing committed records in order plus the watermark*; the transport, ack handshake, and failover are the integrator's (§1 Non-Goals).
 
 > **(v7) Realized by `open-wal-replica`** (async master/slave, static primary, v1; `docs/replica_design_v1.md`). The WAL's responsibility ends at: dense durable records via `reader_from`, the durable watermark (commit's return value / the observer), `oldest_lsn()` for catch-up decisions, and `OpenOptions::seed` so a seeded replica mirrors the primary's LSN space (and may carry an observer to host downstream consumers — replica spec §7.1). Shipping, transport, catch-up, re-seed, checkpoint policy, and promotion are the crate's. Two WAL properties the crate relies on and MUST NOT be weakened: (a) records `≤ durable_lsn` are durable and never change (D1, D12); (b) a replica that only ever appends records `≤` the primary's `durable_lsn`, in order, is always a **dense prefix** of the primary and never needs a destructive operation to reconcile — which is why async master/slave requires no suffix-truncate.
+
+> **(v7.3) A primary with replicas has a floor.** Every replica's durable LSN is a lower bound on what the primary acknowledged (a replica receives only records the primary had committed). When the primary's WAL is reopened, the integrator should pass `acknowledged_floor` (§6) with at least the highest durable LSN any replica has reported. A primary whose log ends below it lost acknowledged records; it is refused before recovery clears its tail, and the right move is to promote a replica and re-seed this node (§12). `open-wal-replica` does not pass a floor itself; the value is the integrator's.
 
 > **(v7.2)** A shipper that serves catch-up in bounded chunks on the writer thread should carry a `ReaderPos` between chunks (§8.7): the prefix skip is then paid once per catch-up session (the first `reader_from`), not once per chunk.
 
