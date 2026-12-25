@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use open_wal::{DurabilityObserver, Lsn, NullObserver, Wal, WalConfig, WalError};
 
 use crate::error::{ReplError, Result};
+use crate::timed::Timed;
 use crate::wire::{self, ErrCode, Frame, FrameReader, Limits, PROTO_VERSION};
 
 /// Receiver configuration (§14).
@@ -366,9 +367,10 @@ impl<O: DurabilityObserver> Receiver<O> {
             },
         )?;
         let limits = Limits::new(self.cfg.wal_config.max_record_size);
-        let mut rd = FrameReader::new(stream, limits);
+        // Every read goes through `Timed`: a signal neither ends the session
+        // nor stretches a timeout (§7, "Timeouts and signals").
+        let mut rd = FrameReader::new(Timed::new(stream, self.cfg.idle_timeout)?, limits);
 
-        set_timeout(stream, self.cfg.idle_timeout)?;
         match rd.read_frame()? {
             Frame::Serving { from_lsn, .. } => {
                 let expected = next_lsn(self.wal.last_lsn())?;
@@ -409,7 +411,7 @@ impl<O: DurabilityObserver> Receiver<O> {
                     Some(deadline - now)
                 }
             };
-            set_timeout(stream, timeout)?;
+            rd.get_mut().set_timeout(timeout)?;
             match rd.read_frame() {
                 Ok(Frame::Record { lsn, payload }) => {
                     // R9 (CRC) was verified by the decoder. R3: hard contiguity
@@ -582,13 +584,6 @@ fn set_aside(dir: &Path) -> Result<PathBuf> {
 /// last LSN; a saturating `next()` would repeat it).
 fn next_lsn(last: Lsn) -> Result<Lsn> {
     last.checked_next().ok_or(ReplError::LsnExhausted { last })
-}
-
-fn set_timeout(stream: &TcpStream, t: Option<Duration>) -> Result<()> {
-    // `set_read_timeout(Some(0))` is an error; clamp to the smallest real wait.
-    let t = t.map(|d| d.max(Duration::from_micros(1)));
-    stream.set_read_timeout(t)?;
-    Ok(())
 }
 
 fn is_timeout(e: &io::Error) -> bool {

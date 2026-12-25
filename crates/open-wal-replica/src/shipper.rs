@@ -72,6 +72,7 @@ use open_wal::{DurabilityObserver, Lsn, Reader, ReaderPos, Wal, WalError};
 use crate::error::{ReplError, Result};
 use crate::ring::{self, AttachError, Consumer, ConsumerStatus, Producer, RingConfig};
 use crate::slot::{Answer, Awaited, ChunkEnd, Idle, Request, Serve, Slot};
+use crate::timed::Timed;
 use crate::wire::{self, ErrCode, Frame, FrameReader, Limits, PROTO_VERSION};
 
 /// Index of a replica in [`ShipperConfig::replicas`].
@@ -1222,9 +1223,13 @@ fn session(
     let stream = TcpStream::connect_timeout(&ctx.addr, cfg.io_timeout)?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(cfg.io_timeout))?;
-    stream.set_read_timeout(Some(cfg.io_timeout))?;
     // Replica→primary frames are small (no RECORDs); Limits(0) bounds them.
-    let mut rd = FrameReader::new(stream.try_clone()?, Limits::new(0));
+    // Read through `Timed`: a signal neither ends the session nor stretches
+    // the timeout (§7, "Timeouts and signals").
+    let mut rd = FrameReader::new(
+        Timed::new(stream.try_clone()?, Some(cfg.io_timeout))?,
+        Limits::new(0),
+    );
     let d = match rd.read_frame()? {
         Frame::Hello {
             proto_ver,
@@ -1335,7 +1340,7 @@ fn session(
         },
     )?;
     *served = true;
-    stream.set_read_timeout(Some(ack_timeout(cfg)))?;
+    rd.get_mut().set_timeout(Some(ack_timeout(cfg)))?;
 
     let dead = AtomicBool::new(false);
     let sent = AtomicU64::new(d.0);
@@ -1705,7 +1710,7 @@ impl Serving<'_> {
 /// connection is a protocol violation (R4: a replica can only be durable to
 /// what it received) and ends the connection.
 fn ack_reader(
-    mut rd: FrameReader<TcpStream>,
+    mut rd: FrameReader<Timed<TcpStream>>,
     r: &ReplicaShared,
     dead: &AtomicBool,
     sent: &AtomicU64,
@@ -1719,7 +1724,7 @@ fn ack_reader(
         r.acked.fetch_max(durable_lsn.0, Ordering::AcqRel);
     }
     dead.store(true, Ordering::Release);
-    let _ = rd.get_ref().shutdown(Shutdown::Both);
+    let _ = rd.get_ref().get_ref().shutdown(Shutdown::Both);
     sender.unpark();
 }
 

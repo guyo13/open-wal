@@ -416,6 +416,13 @@ impl<R: Read> FrameReader<R> {
         &self.inner
     }
 
+    /// The wrapped source, mutably (for a source that carries its own state,
+    /// such as a read timeout). Reading from it directly would lose frame
+    /// alignment.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
     /// Read the next complete frame. Returns `Err(Io(UnexpectedEof))` on a
     /// clean or mid-frame EOF.
     pub fn read_frame(&mut self) -> Result<Frame<'_>> {
@@ -453,18 +460,7 @@ impl<R: Read> FrameReader<R> {
         if self.buf.len() < want {
             self.buf.resize(want, 0);
         }
-        // `EINTR` is not an error of the stream: retry, as every `std` read
-        // loop does. With a read timeout set (`SO_RCVTIMEO`), `recv` fails with
-        // `EINTR` for any handled signal whatever `SA_RESTART` says, and
-        // returning it here ended a healthy session. The retried read waits
-        // for up to the source's full timeout again.
-        let n = loop {
-            match self.inner.read(&mut self.buf[self.end..]) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
-        };
+        let n = self.inner.read(&mut self.buf[self.end..])?;
         if n == 0 {
             return Err(ReplError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -820,14 +816,12 @@ mod tests {
         );
     }
 
-    /// A read that fails with `EINTR` is not an error of the stream. With a
-    /// read timeout set (`SO_RCVTIMEO`, which the receiver and the shipper's
-    /// ACK reader always set), `recv` returns `EINTR` for any handled signal,
-    /// `SA_RESTART` or not; treating it as an error ended a healthy session.
-    /// Found while building the RM8a fuzz targets; the end-to-end test (a real
-    /// signal on a real receiver thread) is `fuzz/tests/signal.rs`.
+    /// `FrameReader` passes every error of its source on and keeps what it
+    /// has buffered: `EINTR` like a timeout. Whether an interrupted read is
+    /// retried, and for how long, is decided where the timeout is known
+    /// (`timed::Timed`, which the receiver and the shipper read through).
     #[test]
-    fn frame_reader_retries_an_interrupted_read() {
+    fn frame_reader_keeps_partial_bytes_across_an_interrupted_read() {
         struct Interrupting {
             chunks: Vec<Option<Vec<u8>>>,
         }
@@ -850,28 +844,28 @@ mod tests {
             payload: b"split by a signal",
         });
         let (a, b) = bytes.split_at(9);
-        // Interrupted before the first byte, inside a frame, twice in a row,
-        // and before the end of the stream.
         let mut r = FrameReader::new(
             Interrupting {
-                chunks: vec![None, Some(a.to_vec()), None, None, Some(b.to_vec()), None],
+                chunks: vec![None, Some(a.to_vec()), None, Some(b.to_vec())],
             },
             LIM,
         );
-        match r.read_frame() {
-            Ok(f) => assert_eq!(
-                f,
-                Frame::Record {
-                    lsn: Lsn(3),
-                    payload: b"split by a signal"
-                }
-            ),
-            Err(e) => panic!("an interrupted read ended the stream: {e:?}"),
-        }
-        match r.read_frame() {
-            Err(ReplError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
-            other => panic!("{other:?}"),
-        }
+        let mut interrupted = 0;
+        let frame = loop {
+            match r.read_frame() {
+                Ok(f) => break f,
+                Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::Interrupted => interrupted += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(
+            frame,
+            Frame::Record {
+                lsn: Lsn(3),
+                payload: b"split by a signal"
+            }
+        );
+        assert_eq!(interrupted, 2, "each interrupted read is reported once");
     }
 
     #[test]
