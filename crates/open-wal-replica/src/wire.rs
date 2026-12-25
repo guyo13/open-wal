@@ -453,7 +453,18 @@ impl<R: Read> FrameReader<R> {
         if self.buf.len() < want {
             self.buf.resize(want, 0);
         }
-        let n = self.inner.read(&mut self.buf[self.end..])?;
+        // `EINTR` is not an error of the stream: retry, as every `std` read
+        // loop does. With a read timeout set (`SO_RCVTIMEO`), `recv` fails with
+        // `EINTR` for any handled signal whatever `SA_RESTART` says, and
+        // returning it here ended a healthy session. The retried read waits
+        // for up to the source's full timeout again.
+        let n = loop {
+            match self.inner.read(&mut self.buf[self.end..]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
         if n == 0 {
             return Err(ReplError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -807,6 +818,60 @@ mod tests {
                 payload: b"split across a timeout"
             }
         );
+    }
+
+    /// A read that fails with `EINTR` is not an error of the stream. With a
+    /// read timeout set (`SO_RCVTIMEO`, which the receiver and the shipper's
+    /// ACK reader always set), `recv` returns `EINTR` for any handled signal,
+    /// `SA_RESTART` or not; treating it as an error ended a healthy session.
+    /// Found while building the RM8a fuzz targets; the end-to-end test (a real
+    /// signal on a real receiver thread) is `fuzz/tests/signal.rs`.
+    #[test]
+    fn frame_reader_retries_an_interrupted_read() {
+        struct Interrupting {
+            chunks: Vec<Option<Vec<u8>>>,
+        }
+        impl Read for Interrupting {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.chunks.is_empty() {
+                    return Ok(0);
+                }
+                match self.chunks.remove(0) {
+                    None => Err(io::ErrorKind::Interrupted.into()),
+                    Some(c) => {
+                        out[..c.len()].copy_from_slice(&c);
+                        Ok(c.len())
+                    }
+                }
+            }
+        }
+        let bytes = enc(&Frame::Record {
+            lsn: Lsn(3),
+            payload: b"split by a signal",
+        });
+        let (a, b) = bytes.split_at(9);
+        // Interrupted before the first byte, inside a frame, twice in a row,
+        // and before the end of the stream.
+        let mut r = FrameReader::new(
+            Interrupting {
+                chunks: vec![None, Some(a.to_vec()), None, None, Some(b.to_vec()), None],
+            },
+            LIM,
+        );
+        match r.read_frame() {
+            Ok(f) => assert_eq!(
+                f,
+                Frame::Record {
+                    lsn: Lsn(3),
+                    payload: b"split by a signal"
+                }
+            ),
+            Err(e) => panic!("an interrupted read ended the stream: {e:?}"),
+        }
+        match r.read_frame() {
+            Err(ReplError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
