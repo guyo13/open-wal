@@ -35,6 +35,8 @@
 #             directory;
 #     rule 5  no `fdatasync` on a `.wal` precedes that file's last `fadvise64`
 #             (no sync before the drop).
+#   The same rules run once more on a log of 64 KiB segments (case 5b): with
+#   one-page segments a length derived from the file size can come out as 0.
 #   COLD START:
 #     rule 6  zero `fadvise64` calls.
 #   ERRORS, with strace's own fault injection (`-e inject=fadvise64:error=E`),
@@ -437,6 +439,22 @@ cp "$MULTI/$SEG1" "$MULTI/$SEG19" "$MULTI/$SEG37" "$DISCARD/"
 : > "$DISCARD/$(printf '%020d.wal' 46)"
 trace_run reopen_discard "$DISCARD" 45 9
 check rules reopen-discard "$WORK/trace_reopen_discard.txt" "$DISCARD" || fail=1
+
+log "case 5b REOPEN, 64 KiB SEGMENTS (rule 2 with a file larger than one page): three segments of 64 KiB (292 + 292 + 100 records)"
+# Cases 2-5 use 4096-byte segments: one page. A length DERIVED FROM THE FILE
+# SIZE (for example "file size minus one page") is 0 for such a file and would
+# pass rule 2 unseen. Here a segment is sixteen pages, so any length other than
+# the literal 0 shows in the trace. (A 224-byte frame; 292 fill a 65536-byte
+# segment and leave 64 bytes.)
+BIG="$ROOT/big/wal"
+mkdir -p "$BIG"
+export WAL_SEGMENT_SIZE=65536
+run "$BIG" 684 12
+[ "$(find "$BIG" -name '*.wal' -size 65536c | wc -l)" -eq 3 ] \
+  || die "fixture broken: expected three 65536-byte segments in $BIG"
+trace_run reopen_64k "$BIG" 684 12
+export WAL_SEGMENT_SIZE=4096   # back to the one-page segments of every other case
+check rules reopen-64k "$WORK/trace_reopen_64k.txt" "$BIG" || fail=1
 
 # fresh <name>: a new copy of the three-segment log (every error case gets its own).
 fresh() {

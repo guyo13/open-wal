@@ -31,6 +31,7 @@
 #   in_sync_recovered_log          P3 rule 4
 #   feature_default                P1 (the default build prints VIOLATION(F1)), P3
 #   error_not_named                P3 rule 8 (the error must name posix_fadvise)
+#   len_file_minus_page            P3 rule 2, the 64 KiB case only (with one-page segments the length is 0)
 import sys
 S='src/segment.rs'; W='src/wal.rs'; C='Cargo.toml'
 def sub(p,a,b,n=1):
@@ -107,6 +108,8 @@ ROWS={
  'in_sync_recovered_log': lambda: sub(W,"        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;\n    }\n",
     "        segment::drop_cached_pages(&file)?;\n        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;\n    }\n"),
  'error_not_named': lambda: sub(S,FATAL,"        Err(e) => Err(io::Error::from(e)),\n"),
+ 'len_file_minus_page': lambda: sub(S,CALL,CALL.replace("None",
+    "std::num::NonZeroU64::new(file.metadata()?.len().saturating_sub(4096))")),
  'feature_default': lambda: sub(C,"inject_no_cache_drop = []\n",'inject_no_cache_drop = []\ndefault = ["inject_no_cache_drop"]\n'),
 }
 if __name__=='__main__':
