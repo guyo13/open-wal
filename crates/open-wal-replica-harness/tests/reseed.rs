@@ -59,8 +59,9 @@ fn wait_ack_at_least(c: &mut Cluster, i: usize, v: u64) -> Step<()> {
 }
 
 /// Write the `reseed_installed` marker and start replica 0 with
-/// `--installed s`. Its first `HELLO` must carry `s`. Returns whether it was
-/// served (`false`: answered `RESEED_REQUIRED`).
+/// `--installed s`. Returns whether it was served (`false`: answered
+/// `RESEED_REQUIRED`, which the validator's rule 6 judges). A session that
+/// is served from a `HELLO` other than `s` is a FAIL of the cell.
 fn start_installed(c: &mut Cluster, s: u64) -> Step<bool> {
     c.link_marker(0, &format!("reseed_installed s={s}"))?;
     c.reseeded[0] = Some(s);
@@ -69,20 +70,20 @@ fn start_installed(c: &mut Cluster, s: u64) -> Step<bool> {
     let hello = c.wait_link(0, "HELLO after the install", mark, LONG, |l| {
         l.kind == "hello"
     })?;
-    require(hello.u64("d") == Some(s), || {
-        format!(
-            "the re-seeded replica said HELLO{{{:?}}}, expected HELLO{{{s}}}",
-            hello.u64("d")
-        )
-    })?;
-    let answer = c.wait_link(0, "the answer to HELLO{s}", mark, LONG, |l| {
+    let d = hello.u64("d");
+    let answer = c.wait_link(0, "the answer to that HELLO", mark, LONG, |l| {
         l.kind == "serving" || l.kind == "reseed"
     })?;
     c.phases.push(format!(
-        "started with --installed {s}: HELLO{{{s}}} answered {}",
+        "started with --installed {s}: HELLO{{{}}} answered {}",
+        d.map_or_else(|| "?".to_owned(), |d| d.to_string()),
         answer.kind
     ));
-    Ok(answer.kind == "serving")
+    let served = answer.kind == "serving";
+    require(!served || d == Some(s), || {
+        format!("the re-seeded replica said HELLO{{{d:?}}}, not HELLO{{{s}}}, and was served")
+    })?;
+    Ok(served)
 }
 
 /// E1 / E2 / N9 up to the `reseed` line: replica 0 is left behind until the
@@ -111,8 +112,9 @@ fn strand_and_reseed(c: &mut Cluster, primary_extra: &[&str]) -> Step<u64> {
         format!("the replica exited with code {code}, expected \"told to re-seed\"")
     })?;
     let s = c.reseed(0)?;
-    c.phases
-        .push(format!("RESEED_REQUIRED, exit; reseed registered at s = {s}"));
+    c.phases.push(format!(
+        "RESEED_REQUIRED, exit; reseed registered at s = {s}"
+    ));
     Ok(s)
 }
 
@@ -260,9 +262,9 @@ fn seed_state(dir: &Path) -> &'static str {
     if bases.is_empty() {
         return "(b) set aside, directory without a segment";
     }
-    let empty = bases.iter().any(|b| {
-        std::fs::metadata(dir.join(segment_name(*b))).is_ok_and(|m| m.len() == 0)
-    });
+    let empty = bases
+        .iter()
+        .any(|b| std::fs::metadata(dir.join(segment_name(*b))).is_ok_and(|m| m.len() == 0));
     if empty {
         "(c) set aside, zero-length segment"
     } else {
@@ -311,7 +313,11 @@ fn e3_constructed(name: &str, k: u64, state: char) -> Outcome {
 fn e3_constructed_crash_states_of_the_reseed_start_converge() {
     let _g = serial();
     for (i, state) in ['a', 'b', 'c'].into_iter().enumerate() {
-        expect_pass(&e3_constructed(&format!("e3-{state}"), 10 + i as u64, state));
+        expect_pass(&e3_constructed(
+            &format!("e3-{state}"),
+            10 + i as u64,
+            state,
+        ));
     }
 }
 
@@ -336,11 +342,13 @@ fn e3_seeded_kills_during_the_reseed_start_converge() {
             c.phases.push(format!("the kill left: {left}"));
             let mark = c.link_mark(0);
             c.start_replica(0, &["--installed", &s.to_string()])?;
-            let hello = c.wait_link(0, "HELLO after the kill", mark, LONG, |l| {
-                l.kind == "hello"
-            })?;
+            let hello =
+                c.wait_link(0, "HELLO after the kill", mark, LONG, |l| l.kind == "hello")?;
             require(hello.u64("d") == Some(s), || {
-                format!("HELLO{{{:?}}} after the kill, expected HELLO{{{s}}}", hello.u64("d"))
+                format!(
+                    "HELLO{{{:?}}} after the kill, expected HELLO{{{s}}}",
+                    hello.u64("d")
+                )
             })?;
             c.wait_link(0, "SERVING after the kill", mark, LONG, |l| {
                 l.kind == "serving"

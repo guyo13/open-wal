@@ -805,9 +805,13 @@ pub fn validate(input: &Input) -> Report {
         if r.reseeded_at.is_some() && stale.len() == 1 {
             if let Some(parent) = r.dir.parent() {
                 let label = format!("{name} (set-aside log {})", stale[0]);
-                if let Some(old) =
-                    check_log(&ctx, &mut rules, &mut harness, &parent.join(&stale[0]), &label)
-                {
+                if let Some(old) = check_log(
+                    &ctx,
+                    &mut rules,
+                    &mut harness,
+                    &parent.join(&stale[0]),
+                    &label,
+                ) {
                     stale_durable = Some(old.durable);
                     if old.base != r.base {
                         rules.fail(

@@ -125,8 +125,7 @@ pub fn ledgered(c: &Cluster, first: u64) -> Step<bool> {
     let l = read_ledger(&c.path("primary.ledger"))
         .map_err(|e| Stop::Harness(format!("ledger: {e}")))?
         .map_err(Stop::Harness)?;
-    Ok(l
-        .iter()
+    Ok(l.iter()
         .any(|x| matches!(x, LedgerLine::Batch { first: f, .. } if *f == first)))
 }
 
@@ -148,11 +147,11 @@ pub fn highest_ack(c: &mut Cluster, i: usize) -> Option<u64> {
         .max()
 }
 
-/// Close the poison window on link `i`: drain the link; if the window since
-/// `poison_armed` shows that the primary closed the session before any
-/// `ERR(Poisoned)`, the cell is INCONCLUSIVE (the error had nowhere to go)
-/// and `poison_done` is not written; otherwise write `poison_done` and let
-/// the validator's rule 7 count.
+/// Close the poison window on link `i`: drain the link; if, since
+/// `poison_armed`, the primary closed the session before the replica sent an
+/// `ERR(Poisoned)` or closed its side, the cell is INCONCLUSIVE (the error
+/// had nowhere to go) and `poison_done` is not written; otherwise write
+/// `poison_done` and let the validator's rule 7 count.
 pub fn poison_done(c: &mut Cluster, i: usize) -> Step<()> {
     c.proxies[i].drain(Duration::from_secs(5));
     c.refresh_link(i);
@@ -161,19 +160,13 @@ pub fn poison_done(c: &mut Cluster, i: usize) -> Step<()> {
         .iter()
         .rposition(|l| l.kind == "poison_armed")
         .ok_or_else(|| Stop::Harness("no poison_armed line".into()))?;
-    let window = &lines[from..];
-    let err = window
+    let first = lines[from..]
         .iter()
-        .position(|l| l.kind == "err" && l.get("code") == Some("Poisoned"));
-    let primary_closed = window
-        .iter()
-        .position(|l| l.kind == "close" && l.get("side") == Some("primary"));
-    if let Some(p) = primary_closed {
-        if err.is_none_or(|e| p < e) {
-            return Err(Stop::Inconclusive(
-                "the primary closed the session before the replica's ERR(Poisoned)".into(),
-            ));
-        }
+        .find(|l| l.kind == "close" || (l.kind == "err" && l.get("code") == Some("Poisoned")));
+    if first.is_some_and(|l| l.kind == "close" && l.get("side") == Some("primary")) {
+        return Err(Stop::Inconclusive(
+            "the primary closed the session before the replica's ERR(Poisoned)".into(),
+        ));
     }
     c.link_marker(i, "poison_done")
 }
@@ -237,10 +230,7 @@ pub fn lazy_cfg(name: &str, seed: u64, node: OnMount) -> ClusterConfig {
 /// the node's directory is on the FUSE mount come first; a failure of either
 /// is HARNESS-ERROR. On the expected verdict the caller removes the run
 /// directory; the cell's directory on the mount is removed here on PASS.
-pub fn lazy_run(
-    cfg: ClusterConfig,
-    body: impl FnOnce(&mut Cluster) -> Step<Report>,
-) -> Outcome {
+pub fn lazy_run(cfg: ClusterConfig, body: impl FnOnce(&mut Cluster) -> Step<Report>) -> Outcome {
     let l = cfg.lazyfs.clone().expect("a LazyFS cell");
     let dir = cfg
         .primary_dir
@@ -274,11 +264,12 @@ pub fn lazy_run(
 /// `Streaming`.
 pub fn require_streaming(c: &mut Cluster) -> Step<()> {
     c.refresh();
-    let ok = c
-        .last_status()
-        .is_some_and(|s| s.inc == c.incarnation && s.replicas.iter().all(|r| r.status == "Streaming"));
+    let ok = c.last_status().is_some_and(|s| {
+        s.inc == c.incarnation && s.replicas.iter().all(|r| r.status == "Streaming")
+    });
     if ok {
-        c.phases.push("replicas Streaming (last status line)".into());
+        c.phases
+            .push("replicas Streaming (last status line)".into());
         Ok(())
     } else {
         Err(Stop::Inconclusive(
@@ -442,7 +433,9 @@ pub fn a_commit_in_flight(name: &str, aim: Aim) -> Outcome {
             let want = format!("{}.discarded", shot.new_segment.as_deref().unwrap_or(""));
             let have = files_with_suffix(&c.primary_dir(), ".wal.discarded");
             require(have == [want.clone()], || {
-                format!("expected {want} in the primary's directory after the restart, found {have:?}")
+                format!(
+                    "expected {want} in the primary's directory after the restart, found {have:?}"
+                )
             })?;
             c.phases.push(format!(
                 "{want} is in the directory: the cut landed between the file's creation and its first sync"

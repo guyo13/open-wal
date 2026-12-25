@@ -361,7 +361,9 @@ fn run() -> Result<i32, String> {
                             .begin_reseed(&node.wal, id, s)
                     };
                     let l = match res {
-                        Ok(()) => format!("reseed t={} inc={inc} id={id} s={}", proc::now_ms(), s.0),
+                        Ok(()) => {
+                            format!("reseed t={} inc={inc} id={id} s={}", proc::now_ms(), s.0)
+                        }
                         Err(e) => format!(
                             "reseed_err t={} inc={inc} id={id} what={}",
                             proc::now_ms(),

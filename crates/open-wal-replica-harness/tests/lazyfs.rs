@@ -88,7 +88,11 @@ fn n11_a_node_directory_off_the_mount_is_a_harness_error() {
     });
     assert_eq!(o.verdict, Verdict::HarnessError, "{}", o.describe());
     assert!(!ran, "the cell body must not run");
-    assert!(o.reason.contains("is not on the FUSE mount"), "{}", o.reason);
+    assert!(
+        o.reason.contains("is not on the FUSE mount"),
+        "{}",
+        o.reason
+    );
     println!("N11: {}", o.reason);
     o.cleanup();
 }
@@ -485,9 +489,12 @@ fn n8_on_commit_after_a_failed_commit_fails_rule_2() {
             Aim::SplitData,
             &["--inject-on-commit-after-failed-commit"],
         )?;
-        c.wait_event("the hold after the failed commit", 0, LONG, |e| {
-            matches!(e, Event::Hold { point, .. } if point == "after_failed_commit")
-        })?;
+        c.wait_event(
+            "the hold after the failed commit",
+            0,
+            LONG,
+            |e| matches!(e, Event::Hold { point, .. } if point == "after_failed_commit"),
+        )?;
         rm7b::require_streaming(c)?;
         let split = shot.expect_after_cut;
         let mut seen = 0;

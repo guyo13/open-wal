@@ -23,8 +23,8 @@ use open_wal::WalConfig;
 use crate::files::{Line, PrimaryStatus, Tail};
 use crate::lazyfs::LazyFs;
 use crate::proc::{self, now_ms};
-use crate::shim::{self, Marker};
 use crate::proxy::FaultProxy;
+use crate::shim::{self, Marker};
 use crate::validate::{Input, ReplicaInput, Report, Verdict, json_str, validate};
 
 /// Paths of the node binaries. Integration tests pass
@@ -885,9 +885,12 @@ impl Cluster {
     pub fn reseed(&mut self, id: usize) -> Step<u64> {
         let from = self.mark();
         self.control(&format!("reseed {id}"))?;
-        let i = self.wait_event("the reseed line", from, LONG, |e| {
-            matches!(e, Event::Reseed { id: k, .. } | Event::ReseedErr { id: k } if *k == id)
-        })?;
+        let i = self.wait_event(
+            "the reseed line",
+            from,
+            LONG,
+            |e| matches!(e, Event::Reseed { id: k, .. } | Event::ReseedErr { id: k } if *k == id),
+        )?;
         match self.events[i] {
             Event::Reseed { s, .. } => Ok(s),
             _ => Err(Stop::Fail(format!("begin_reseed failed for replica {id}"))),
@@ -1186,13 +1189,11 @@ impl Cluster {
                     .u64("first")
                     .zip(l.u64("last"))
                     .map(|(first, last)| Event::Committing { first, last }),
-                "commit_err" => l
-                    .u64("durable")
-                    .map(|durable| Event::CommitErr { durable }),
-                "reseed" => l.u64("id").zip(l.u64("s")).map(|(id, s)| Event::Reseed {
-                    id: id as usize,
-                    s,
-                }),
+                "commit_err" => l.u64("durable").map(|durable| Event::CommitErr { durable }),
+                "reseed" => l
+                    .u64("id")
+                    .zip(l.u64("s"))
+                    .map(|(id, s)| Event::Reseed { id: id as usize, s }),
                 "reseed_err" => l.u64("id").map(|id| Event::ReseedErr { id: id as usize }),
                 "end_reseed" => l.u64("id").map(|id| Event::EndReseed { id: id as usize }),
                 "resumed" => Some(Event::Resumed),
@@ -1781,9 +1782,9 @@ pub fn run(
         root: root.clone(),
     };
     match Cluster::new(bins, cfg) {
-        Err(
-            Stop::Harness(e) | Stop::Inconclusive(e) | Stop::Fail(e) | Stop::RecoveryFailed(e),
-        ) => out.reason = e,
+        Err(Stop::Harness(e) | Stop::Inconclusive(e) | Stop::Fail(e) | Stop::RecoveryFailed(e)) => {
+            out.reason = e
+        }
         Ok(mut c) => {
             match body(&mut c) {
                 Ok(report) => {

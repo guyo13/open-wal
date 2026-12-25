@@ -25,10 +25,7 @@ const S: u64 = 60;
 /// Write records `from..=to` of incarnation 1 into a new WAL at `dir`
 /// (cold-started at `from`); `tweak` may alter a payload.
 fn write_log(dir: &Path, from: u64, to: u64, tweak: impl Fn(u64, &mut Vec<u8>)) {
-    let (mut wal, _) = Wal::options()
-        .seed(Lsn(from))
-        .open(dir, CFG)
-        .expect("open");
+    let (mut wal, _) = Wal::options().seed(Lsn(from)).open(dir, CFG).expect("open");
     for lsn in from..=to {
         let mut p = payload(SEED, 1, lsn, CFG.max_record_size);
         tweak(lsn, &mut p);
@@ -70,7 +67,12 @@ impl Case {
     /// `S+1..=N`. `old_tweak` may alter a payload of the old log; `base` is
     /// where the new log really starts; `pre_ack` is the last value the old
     /// incarnation acknowledged.
-    fn reseeded(name: &str, old_tweak: impl Fn(u64, &mut Vec<u8>), base: u64, pre_ack: u64) -> Case {
+    fn reseeded(
+        name: &str,
+        old_tweak: impl Fn(u64, &mut Vec<u8>),
+        base: u64,
+        pre_ack: u64,
+    ) -> Case {
         let root = Case::root(name);
         write_log(&root.join("r0.stale.0"), 1, OLD, old_tweak);
         write_log(&root.join("r0"), base, N, |_, _| {});
@@ -264,7 +266,11 @@ fn n10_two_err_poisoned_after_one_poison_armed_fail_rule_7() {
             N + 1
         ),
     );
-    c.must_fail(&[7], 7, "a second ERR(Poisoned) from the replica (session 1)");
+    c.must_fail(
+        &[7],
+        7,
+        "a second ERR(Poisoned) from the replica (session 1)",
+    );
 }
 
 #[test]

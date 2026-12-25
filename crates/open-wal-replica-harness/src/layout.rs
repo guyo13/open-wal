@@ -71,7 +71,8 @@ impl Layout {
         let mut buf = Vec::new();
         for lsn in 1..=batch * batches {
             payload::fill(seed, 1, lsn, cfg.max_record_size, &mut buf);
-            wal.append(&buf).map_err(|e| format!("layout: append: {e}"))?;
+            wal.append(&buf)
+                .map_err(|e| format!("layout: append: {e}"))?;
             if lsn % batch == 0 {
                 wal.commit().map_err(|e| format!("layout: commit: {e}"))?;
             }
