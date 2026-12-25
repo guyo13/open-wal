@@ -113,8 +113,13 @@ scripts/lazyfs-gate.sh deps                 # once (apt)
 scripts/replica/harness-lazyfs.sh all       # build LazyFS, mount, run every cell, unmount
 # or, against an existing mount (scripts/lazyfs-gate.sh mount):
 scripts/replica/harness-lazyfs.sh run
-RM7B_CUTS=300 RM7B_SEED=7 scripts/replica/harness-lazyfs.sh random   # A3 and B2 only
+RM7B_CUTS=300 RM7B_SEED=6 scripts/replica/harness-lazyfs.sh random   # A3 and B2 only
 ```
+
+- `RM7B_SEED` (default 5) is the base seed of every RM7b cell. The deterministic cells need
+  a first roll that splits a batch. **Seeds 1 and 7 give an empty-prefix first roll: seven
+  cells then end INCONCLUSIVE** (A1, A2 ×2, A4, C1 ×2 and the second-segment B1; also C2 per
+  PR, N6 and N8). Pick another seed for those; A3 and B2 do not depend on it.
 
 - `LAZYFS_WORK` / `TMPDIR` must not contain the characters `-o` (LazyFS then ignores its
   config and the mount dies): use e.g. `LAZYFS_WORK=$(mktemp -d /tmp/lzt.XXXXXX)`.

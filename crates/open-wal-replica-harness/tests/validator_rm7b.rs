@@ -51,6 +51,7 @@ fn ledger(n: u64) -> String {
 struct Case {
     root: PathBuf,
     reseeded: bool,
+    hold: Option<u64>,
 }
 
 impl Case {
@@ -91,6 +92,7 @@ impl Case {
         Case {
             root,
             reseeded: true,
+            hold: None,
         }
     }
 
@@ -103,6 +105,7 @@ impl Case {
         Case {
             root,
             reseeded: false,
+            hold: None,
         }
     }
 
@@ -118,7 +121,7 @@ impl Case {
                 base: 1,
                 reseed_driven: self.reseeded,
                 reseeded_at: self.reseeded.then_some(S),
-                hold_at_end: None,
+                hold_at_end: self.hold,
             }],
             seed: SEED,
             wal_config: CFG,
@@ -283,5 +286,63 @@ fn n10_no_err_poisoned_in_a_closed_window_fails_rule_7() {
         &[7],
         7,
         "0 ERR(Poisoned) from the replica between poison_armed and poison_done, expected exactly 1",
+    );
+}
+
+/// The proxy file of a replica that streamed `1..=N` in one session.
+fn whole_run() -> String {
+    format!("{SESSION}ack s=0 v={N}\nend s=0 records={N} t=2\n")
+}
+
+#[test]
+fn n10_a_hold_in_force_with_the_log_past_it_fails_rule_6() {
+    // The run says a hold at s = 10 was in force when the primary stopped.
+    let mut c = Case::plain("hold-passed", &whole_run());
+    c.hold = Some(10);
+    // Without a checkpoint the same inputs pass (oldest is 1).
+    assert_eq!(validate(&c.input()).verdict, Verdict::Pass);
+    // The primary checkpointed far past the hold.
+    let oldest = {
+        let (mut wal, _) = Wal::open(&c.root.join("primary"), CFG).expect("open");
+        wal.checkpoint(Lsn(90)).expect("checkpoint");
+        wal.oldest_lsn().0
+    };
+    assert!(
+        oldest > 11,
+        "the checkpoint must pass s + 1 (oldest {oldest})"
+    );
+    c.must_fail(
+        &[6],
+        6,
+        &format!(
+            "a re-seed hold at s = 10 was in force, but the primary's oldest_lsn is {oldest} (> s + 1)"
+        ),
+    );
+}
+
+#[test]
+fn n10_two_stale_directories_fail_rule_6() {
+    let c = Case::reseeded("two-stale", |_, _| {}, S + 1, OLD);
+    write_log(&c.root.join("r0.stale.1"), 1, OLD, |_, _| {});
+    c.must_fail(
+        &[6],
+        6,
+        "expected exactly one .stale. directory, found [\"r0.stale.0\", \"r0.stale.1\"]",
+    );
+}
+
+#[test]
+fn n10_reseed_required_after_the_marker_fails_rule_6() {
+    let c = Case::reseeded("reseed-after-marker", |_, _| {}, S + 1, OLD);
+    let p = c.root.join("r0.proxy");
+    let mut proxy = std::fs::read_to_string(&p).unwrap();
+    proxy.push_str(&format!(
+        "session s=3 t=7\nhello s=3 d={N}\nreseed s=3 oldest=200\nend s=3 records=0 t=8\n"
+    ));
+    std::fs::write(&p, proxy).unwrap();
+    c.must_fail(
+        &[6],
+        6,
+        "RESEED_REQUIRED after the reseed_installed marker (1 time(s))",
     );
 }

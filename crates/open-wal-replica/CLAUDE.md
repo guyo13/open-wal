@@ -1349,8 +1349,28 @@ underspecified, flag it and propose a fix — do not silently diverge.
     (231), clippy for all three crates and the feature build, fmt, MSRV 1.85 for the
     harness, `shellcheck` on the new script. **Not run:** `actionlint` (not installed here);
     the changed workflows themselves.
-- **Current milestone:** RM7b — implemented, PR open, **awaiting designer review + owner
-  merge**.
+- **RM7b review round 1 (2026-12-25, designer review of #78 at `7c23612`: approved, four
+  small items; all landed on the same branch).** `main` (`0a7b9e2`, WAL #76) merged in.
+  1. **Re-run on the merged head:** harness suite ×2 (56 passed, 17 ignored),
+     `harness-lazyfs.sh run` ×3 (16 + 1 each), N2, replica, root, clippy, fmt, MSRV: green.
+     No cell's observed numbers changed (16 / 28 / 28 / 24 / 9 / 28, C2 32 / 28), and every
+     recovering open still reported a `Clean` tail.
+  2. **Two real bugs that ended INCONCLUSIVE are FAIL now.** Cell D waits for the shim
+     marker first; a replica that then does not exit as poisoned is FAIL. E1 reads the healed
+     replica's `HELLO.d`; below the `oldest` seen before the heal and not answered
+     `RESEED_REQUIRED` within 10 s is FAIL (not below it: INCONCLUSIVE). Rows added to
+     `m_rm7b.py`:
+     | Mutation | Cell | Result |
+     |---|---|---|
+     | a failed receiver commit is a transport error, not poison | D | FAIL: `the replica's commit failed (shim marker: 00000000000000000001.wal count 3) but it did not exit as poisoned: replica 0 did not exit within 10s` |
+     | a join below `oldest` is not answered `RESEED_REQUIRED` | E1 | FAIL: `the healed replica said HELLO{32}, below oldest 105, and was not answered RESEED_REQUIRED within 10s (R6); it was answered SERVING` |
+  3. **N10 gained three hand-made cases** (rule 6 each): a hold in force with the log past
+     `s + 1`; two `.stale.` directories; `RESEED_REQUIRED` after the marker.
+  4. Spec §15.5 "not claimed": no cell leaves an unsynced sealed segment on the mount; E3's
+     constructed states never reach `open_seeded`'s second open. README: seeds 1 and 7 give
+     an empty-prefix first roll.
+- **Current milestone:** RM7b — implemented, PR open, review round 1 addressed, **awaiting
+  owner merge**.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.

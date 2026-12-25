@@ -1372,6 +1372,11 @@ available to the implementer or the reviewer): dispatch it once after merge.
     model metadata loss);
   - both nodes losing power together; a failed `write` as the cause of poison; a power cut
     during a re-seed;
+  - an unsynced **sealed** segment: no cell leaves one on the mount (a recovering `open`
+    that skips the sealed segments' syncs passes A3, A4 and B2). The WAL's own K1d
+    (`tests/lazyfs_recovered_tail.rs`) and K2 (`scripts/m8/open-sync-presence.sh`) cover it;
+  - `open_seeded`'s second open in E3's constructed states: the driver does the rename
+    itself, so those three cases never reach it. Only the seeded kills do (and E1, E4b);
   - a real kernel's page state after a failed sync: the shim returns `EIO` without calling
     the kernel (WAL audit F1);
   - a catch-up above `released` on a poisoned primary (RM3's T8b covers it in-process; since

@@ -76,6 +76,20 @@ M = {
         [(R, "                return Err(ReplError::ReseedRequired {\n                    oldest: primary_oldest,\n                });",
              "                let _ = primary_oldest;\n                return Err(ReplError::Protocol(\"mutation: RESEED_REQUIRED\"));")],
         ['--test', 'reseed', 'e1_a_driven_reseed'], False),
+    # ---- review round 1 (PR #78): two rows that ended INCONCLUSIVE must be FAIL ----
+    # (the reviewer's rows d and i of m78.py)
+    # The receiver reports a failed commit as a transport error and is not poisoned. D: FAIL,
+    # "the replica's commit failed (shim marker: ...) but it did not exit as poisoned".
+    'rx_failed_commit_not_poisoned': (
+        [(R, "            Err(e) => {\n                self.poisoned = true;\n                return Err(ReplError::Wal(e));\n",
+             "            Err(e) => {\n                return Err(ReplError::Io(io::Error::other(e.to_string())));\n")],
+        ['--test', 'commit_failure', 'd_a_poisoned_replica'], False),
+    # A HELLO below oldest is not answered RESEED_REQUIRED at the join. E1: FAIL, "the healed
+    # replica said HELLO{d}, below oldest N, and was not answered RESEED_REQUIRED".
+    'join_below_oldest_is_served': (
+        [(S, "        if cursor < oldest {\n            return Answer::Reseed { oldest };\n        }\n",
+             "        if cursor < oldest && false {\n            return Answer::Reseed { oldest };\n        }\n")],
+        ['--test', 'reseed', 'e1_a_driven_reseed'], False),
     # Kickoff K reverted (m_k.py `none`): a recovering open reports durable_lsn without
     # syncing anything. A4: validator rule 1 ("... below incarnation 2's START.durable ...")
     # and rule 2.

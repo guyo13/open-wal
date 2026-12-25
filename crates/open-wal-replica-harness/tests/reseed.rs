@@ -106,7 +106,38 @@ fn strand_and_reseed(c: &mut Cluster, primary_extra: &[&str]) -> Step<u64> {
     let mark = c.link_mark(0);
     c.step("heal r0");
     c.proxies[0].heal();
-    c.wait_link(0, "RESEED_REQUIRED", mark, LONG, |l| l.kind == "reseed")?;
+    // The healed replica says HELLO{d}. `oldest` never decreases, so with
+    // d + 1 below the value seen before the heal it is below the log.
+    let hello = c.wait_link(0, "HELLO after the heal", mark, LONG, |l| l.kind == "hello")?;
+    let d = hello.u64("d").unwrap_or(0);
+    if d + 1 >= st.oldest {
+        return Err(Stop::Inconclusive(format!(
+            "the healed replica said HELLO{{{d}}}, not below oldest {}",
+            st.oldest
+        )));
+    }
+    // A replica below `oldest` that is not told to re-seed is a real bug
+    // (R6): FAIL, not INCONCLUSIVE.
+    match c.wait_link(0, "RESEED_REQUIRED", mark, rm7b::SOON, |l| {
+        l.kind == "reseed"
+    }) {
+        Ok(_) => {}
+        Err(Stop::Inconclusive(_)) => {
+            c.refresh_link(0);
+            let served = c.link_lines[0][mark..].iter().any(|l| l.kind == "serving");
+            return Err(Stop::Fail(format!(
+                "the healed replica said HELLO{{{d}}}, below oldest {}, and was not answered RESEED_REQUIRED within {:?} (R6){}",
+                st.oldest,
+                rm7b::SOON,
+                if served {
+                    "; it was answered SERVING"
+                } else {
+                    ""
+                }
+            )));
+        }
+        Err(e) => return Err(e),
+    }
     let code = c.wait_replica_exit(0, LONG)?;
     require(code == exit::REPLICA_RESEED, || {
         format!("the replica exited with code {code}, expected \"told to re-seed\"")

@@ -530,12 +530,23 @@ pub fn d_poisoned_replica(name: &str, lazy: bool) -> Outcome {
         let env = shim::env(&so, &format!("eio@path:{first}:3"), &marker);
         c.start_replica_with(0, &[], &env)?;
         c.start_primary(&[])?;
-        let code = c.wait_replica_exit(0, LONG)?;
+        let m = c.wait_marker(&marker, LONG)?;
+        check_marker(&m, "eio", &first, 3)?;
+        // The marker proves the replica's commit failed. A receiver that does
+        // not then end as poisoned is a real bug: FAIL, not INCONCLUSIVE.
+        let code = match c.wait_replica_exit(0, SOON) {
+            Ok(code) => code,
+            Err(Stop::Inconclusive(e)) => {
+                return Err(Stop::Fail(format!(
+                    "the replica's commit failed (shim marker: {} count {}) but it did not exit as poisoned: {e}",
+                    m.file, m.count
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         require(code == exit::REPLICA_POISONED, || {
             format!("the replica exited with code {code}, expected \"poisoned\"")
         })?;
-        let m = c.wait_marker(&marker, SOON)?;
-        check_marker(&m, "eio", &first, 3)?;
         poison_done(c, 0)?;
         let acked = highest_ack(c, 0);
         if lazy {
