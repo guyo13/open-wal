@@ -6,6 +6,7 @@
 use std::fmt;
 
 use crate::Lsn;
+use crate::wal::TailState;
 
 /// Convenience alias for results returned by this crate.
 pub type Result<T> = std::result::Result<T, WalError>;
@@ -93,6 +94,29 @@ pub enum WalError {
     /// A read-side argument error — **not** a poison condition (§12). No state
     /// is touched; `append`, `commit`, reads and `checkpoint` keep working.
     InvalidPosition,
+
+    /// `open` was given an
+    /// [`acknowledged_floor`](crate::OpenOptions::acknowledged_floor) and the
+    /// log ends below it: the `durable_lsn` this `open` would have reported is
+    /// lower than an LSN the caller knows was acknowledged (v7.3, §8.1
+    /// step 5).
+    ///
+    /// Returned by `open` only, **before recovery wrote anything**: no
+    /// directory or segment was created, no incomplete segment file was
+    /// renamed, the active segment's tail was **not** zeroed and nothing was
+    /// synced. No handle exists, nothing is poisoned (§12), and the directory
+    /// lock is released. The log on disk is as it was, for the operator to
+    /// inspect or copy.
+    BelowAcknowledgedFloor {
+        /// The floor the caller passed.
+        floor: Lsn,
+        /// The `durable_lsn` this `open` would have reported.
+        recovered: Lsn,
+        /// The tail state this `open` would have reported. Nothing was cleared
+        /// or truncated: `TruncatedAt` / `StaleBytesCleared` here describe what
+        /// an `open` without the floor *would* do.
+        tail_state: TailState,
+    },
 }
 
 impl fmt::Display for WalError {
@@ -127,6 +151,13 @@ impl fmt::Display for WalError {
             WalError::InvalidPosition => {
                 write!(f, "reader position does not name a record of this log")
             }
+            WalError::BelowAcknowledgedFloor {
+                floor, recovered, ..
+            } => write!(
+                f,
+                "the log ends at LSN {recovered}, below the acknowledged floor {floor}; \
+                 nothing was written"
+            ),
         }
     }
 }
