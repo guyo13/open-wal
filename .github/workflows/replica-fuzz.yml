@@ -1,0 +1,90 @@
+name: Replica fuzz (RM8a)
+
+# The replica's three fuzz targets (docs/replica_design_v1.md §15.6;
+# crates/open-wal-replica/fuzz), time-boxed, on a schedule and on dispatch.
+# NOT per-PR: the per-PR lane is the short smoke in ci.yml.
+#
+#   R-F1 wire_decode    the frame decoder on arbitrary bytes
+#   R-F2 receiver_peer  a hostile primary against a real Receiver
+#   R-F3 model          the RM6 executor (process-crash state machine only)
+#
+# A green run here is CONTINGENT, NOT THE RELEASE GATE. The gate is 24
+# CPU-hours PER TARGET with zero crashes, counted from the last change to
+# src/wire.rs (R-F1, R-F2) or to the shipper, receiver or ring (R-F3), measured
+# on a dedicated runner (replica-fuzz-gate.yml). A hosted runner's few minutes
+# per night do not meet it. A crash, however, is a real defect whatever the
+# hour count, and reds this run.
+on:
+  schedule:
+    # 08:17 UTC daily — after the bench (03:17), fuzz (04:17), dm-flakey (04:23),
+    # soak (05:17), loom-deep (06:17) and replica-model (07:17) jobs.
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Seconds to run each fuzz target"
+        required: false
+        default: "600"
+
+concurrency:
+  group: replica-fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: replica fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wire_decode, receiver_peer, model]
+    defaults:
+      run:
+        working-directory: crates/open-wal-replica
+    env:
+      # tmpfs: the targets test logic over adversarial input, not disk durability.
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/open-wal-replica/fuzz
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Build target
+        run: cargo +nightly fuzz build "${{ matrix.target }}" --target x86_64-unknown-linux-gnu
+      - name: Run target (time-boxed)
+        env:
+          MAX_TOTAL_TIME: ${{ github.event.inputs.max_total_time || '600' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          echo "::notice::Fuzzing '${TARGET}' for ${MAX_TOTAL_TIME}s from fuzz/corpus/${TARGET} + fuzz/seeds/${TARGET}."
+          echo "::warning::Time-boxed CONTINGENT run, NOT the replica §15.6 release gate (>= 24 CPU-hours PER TARGET, zero crashes, counted from the last change to src/wire.rs for wire_decode and receiver_peer, and to the shipper, receiver or ring for model). Green here does not satisfy the gate; a crash is a real defect."
+          cargo +nightly fuzz run "${TARGET}" --target x86_64-unknown-linux-gnu \
+            "fuzz/corpus/${TARGET}" "fuzz/seeds/${TARGET}" -- \
+            -max_total_time="${MAX_TOTAL_TIME}" -rss_limit_mb=4096 -timeout=300 -print_final_stats=1
+      - name: Upload corpus + crash artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-fuzz-${{ matrix.target }}-${{ github.run_id }}
+          path: |
+            crates/open-wal-replica/fuzz/corpus/${{ matrix.target }}
+            crates/open-wal-replica/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14

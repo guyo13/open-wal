@@ -169,7 +169,16 @@ the containing-segment prefix scan. Tracker: issue #47.
     updated inside `Slot::answer`'s closure). The `acked[id]` store at Serve is the one shared
     write. Not persisted (R7).
   - `checked_next()` for `s + 1`, as everywhere.
-- **Wire decoder is attacker-facing:** bounded frame lengths, no OOB, no unbounded alloc — fuzz it (RM8).
+- **Wire decoder is attacker-facing:** bounded frame lengths, no OOB, no unbounded alloc. It is
+  fuzzed (RM8a, `fuzz/`): `decode_frame` must stay allocation-free and `FrameReader` must never
+  hold more than one maximal frame plus a read chunk (doubled by `Vec` growth) — the
+  `wire_decode` target aborts on either. `FrameReader` retries a read that fails with `EINTR`
+  (a signal must not end a session; `fuzz/tests/signal.rs`).
+- **A change to `src/wire.rs` restarts the fuzz gate clock of `wire_decode` and
+  `receiver_peer`; a change to the shipper, slot, receiver or ring restarts `model`'s** (spec
+  §15.6). After such a change, or a change to a script format in `fuzz/src/`, regrow the corpus
+  and `cargo fuzz cmin` it. `fuzz/seeds/` is written by the generator test
+  (`WRITE_SEEDS=1 cargo test --manifest-path fuzz/Cargo.toml`), never by hand.
 
 ---
 
@@ -259,7 +268,8 @@ the containing-segment prefix scan. Tracker: issue #47.
 
 `open-wal` is the **root package**; this crate is a workspace member at
 `crates/open-wal-replica`. Existing root CI/scripts are unchanged and test only `open-wal`. Run
-this crate with `-p open-wal-replica` (or `--workspace`). `fuzz/` is excluded (own workspace).
+this crate with `-p open-wal-replica` (or `--workspace`). `fuzz/` is excluded (own workspace),
+and so is this crate's own cargo-fuzz crate, `crates/open-wal-replica/fuzz/` (RM8a; its `README.md`).
 Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 
 ---
@@ -277,7 +287,8 @@ Depend on the WAL via `open-wal = { path = "../..", version = "0.2" }`.
 | **RM6** | model/oracle harness: `tests/model/mod.rs` (proptest-free executor, reused by RM8's fuzz target) + `tests/model_oracle.rs` | §15.4, kickoff H directed scripts + corpus test + all mutation rows |
 | **RM7a** | the §15.8 multi-process harness (`crates/open-wal-replica-harness`: `repl_primary` / `repl_replica` / `repl_validate`, fault proxy, driver, validator) and the process-level faults: bounce matrix, SIGKILL matrices, wire corruption, partition, mid-frame cut, archive under a lag policy | §15.5 (process part), §15.8, kickoff I runs A–E + negative controls N1–N5 |
 | **RM7b** | the same harness on LazyFS (replica-never-ahead power-loss headline + negative control), under the EIO shim (split-batch commit failure, replica poison), and a driven re-seed | §15.5 (rest) |
-| **RM8** | decoder fuzz, soak (primary + 2 replicas), CI | §15.6 |
+| **RM8a** | fuzz targets (`fuzz/`): `wire_decode`, `receiver_peer`, `model`; per-PR smoke, nightly run, dispatchable gate workflow | §15.6, kickoff R mutation rows |
+| **RM8b** | soak (primary + 2 replicas + archive), after RM7b | §15.6 |
 
 ### The RM2 gate (do not skip)
 Do not start RM3 until loom L1–L6 pass **and** each of the seven §15.7.5 mutations is
@@ -1254,8 +1265,44 @@ underspecified, flag it and propose a fix — do not silently diverge.
     ×3 (33 passed, 1 ignored); N2 30 of 30; replica 168; root 202; clippy (all three crates,
     N2 build, `--cfg loom`); fmt; MSRV 1.85 (harness, replica); loom 12/12; root `src tests
     benches fuzz` diff empty.
-- **Current milestone:** RM7a — implemented, PR open, review round 1 addressed, **awaiting
-  designer re-review + owner merge**. RM7b is NOT started.
+- **RM8a — LANDED on a PR branch (2026-12-25; kickoff `docs/kickoff_r_replica_rm8a.md`, spec
+  §15.6). Awaiting designer review + merge. The fuzz gate (24 CPU-hours per target) has NOT
+  been run.**
+  - **`fuzz/`** (own workspace): targets `wire_decode` (R-F1), `receiver_peer` (R-F2), `model`
+    (R-F3); a library with the counting allocator, a reference frame parser written from §6
+    (`refwire`), the two script formats, a watchdog and the seed generator. No `fuzzing`
+    feature was needed: `wire` is public and the receiver is driven through
+    `serve_connection`. `tests/model/mod.rs` and `tests/common/mod.rs` are included by
+    `#[path]`, unedited. No existing test edited.
+  - **One `src/` change, in its own commit: `FrameReader::fill` retries `EINTR`.** With
+    `SO_RCVTIMEO` set (always, on the receiver and on the shipper's ACK reader) `recv` fails
+    with `EINTR` for any handled signal, and the reader returned it as a stream error, so a
+    signal on a receiver thread ended a healthy session (nothing lost; one session per signal).
+    Found while building the targets (libFuzzer's timer interrupted the target's own read);
+    tests `wire::tests::frame_reader_retries_an_interrupted_read` and `fuzz/tests/signal.rs`
+    (`pthread_kill` on a real receiver thread), both shown failing without the fix.
+  - **Mutation rows** (`docs/mutation-rows/seed/m_r.py`; each applied, fuzzed from the
+    committed seeds and corpus, observed, reverted; all caught within 10 s including the
+    build):
+    | Mutation | Target | Failure |
+    |---|---|---|
+    | decoder skips the RECORD CRC | `receiver_peer` | `the session must end with Some(WireCrc) …, serve_connection returned Err(Protocol("expected SERVING after HELLO"))` |
+    | decoder allocates the claimed length before validating | `wire_decode` | `ALLOCATION CAP EXCEEDED: a single allocation of 1028 bytes, cap 0 bytes` |
+    | decoder accepts a length above the maximum | `wire_decode` | `max 0: an incomplete frame announces 1032 bytes, above the limit 1031` (`receiver_peer`: `ALLOCATION CAP EXCEEDED: a single allocation of 134283426 bytes, cap 262144 bytes`) |
+    | *(extra)* per-RECORD payload bound removed | `wire_decode` | `max 0: decoder accepted Record { lsn: Lsn(2), payload: [7] }, reference says Protocol` |
+    | receiver drops the R3 check | `receiver_peer` | `the replica WAL certified durable_lsn 1; before that it was 0, and the model has accepted records up to 0 only` (same with the R2 check removed too) |
+    | receiver ACKs `last_lsn` before `commit()` | `receiver_peer` | `R4: ACK 1 was sent when the replica WAL had certified durable_lsn 0 (session started at 0)` |
+    | *(extra)* HEARTBEAT answered with `last_lsn` | `receiver_peer` | `R4: a HEARTBEAT answer carries 1 but the replica WAL has certified durable_lsn 0` |
+    | encoder writes a wrong length field | `wire_decode` | `max 0: Err { code: Poisoned, msg: "" } re-encodes to 7 bytes that differ from the 7 it was decoded from` |
+    | `Shipper::capture` also releases | `model` | `R1: replica 0 is durable to 2 but the primary has committed only up to 1` |
+    | *(extra)* `EINTR` not retried | `fuzz/tests/signal.rs` | `the session ended after the signal: serve_connection returned Err(Io(Os { code: 4, kind: Interrupted, .. }))`. **Not caught by `receiver_peer` in 120 s**: libFuzzer's signal lands on the main thread |
+  - **Measured (4-vCPU sandbox, ASan, tmpfs):** `wire_decode` 471 exec/s, `receiver_peer` 105
+    exec/s, `model` 14 exec/s. Corpora after `cmin`: 134 / 364 / 506 entries; seeds 48 / 42 / 17.
+  - **CI:** per-PR blocking job `replica — fuzz smoke (R-F1/R-F2/R-F3)` in `ci.yml`
+    (25,000 / 6,000 / 700 runs, about a minute each here); nightly `replica-fuzz.yml`;
+    dispatchable `replica-fuzz-gate.yml` (never executed: it needs the dedicated runner).
+- **Current milestone:** RM8a — implemented, PR open, awaiting designer review. RM7b and RM8b are NOT
+  started.
 - **RM2 loom gate:** confirmed by the designer at `b72a2fd`; the nine rows were re-run for RM3
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.

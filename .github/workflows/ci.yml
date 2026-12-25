@@ -270,6 +270,67 @@ jobs:
       - name: test
         run: cargo test -p open-wal-replica
 
+  replica-fuzz-smoke:
+    # RM8a (replica spec §15.6; kickoff R): a SHORT per-PR smoke of the replica's
+    # three fuzz targets, each from its committed seeds and corpus, at a fixed
+    # run count sized to about one minute. BLOCKING: a crash here is a real
+    # defect (in the crate, or a flaky assert in a target, which is a target
+    # bug) and reds the PR.
+    #   R-F1 wire_decode    the frame decoder on arbitrary bytes
+    #   R-F2 receiver_peer  a hostile primary against a real Receiver
+    #   R-F3 model          the RM6 executor (process-crash state machine only)
+    # This is not the release gate (24 CPU-hours per target, zero crashes:
+    # replica-fuzz-gate.yml) and not the nightly time-boxed run (replica-fuzz.yml).
+    # TMPDIR is tmpfs: the targets test logic over adversarial input, not disk
+    # durability, and R-F2 / R-F3 open real WALs on every iteration.
+    name: replica — fuzz smoke (R-F1/R-F2/R-F3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates/open-wal-replica
+    env:
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/open-wal-replica/fuzz
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # The fuzz crate's own tests: both script formats round-trip, seeds/ holds
+      # exactly what the generator writes, and a signal delivered to a real
+      # receiver thread does not end its session.
+      - name: Fuzz crate tests (seed generator, script formats, signal)
+        run: cargo +nightly test --manifest-path fuzz/Cargo.toml
+      # gnu target pinned for the same reason as the WAL's fuzz smoke (ASan).
+      - name: Build fuzz targets
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+      - name: R-F1 wire_decode smoke (bounded; a crash reds the PR)
+        run: cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=25000 -rss_limit_mb=4096
+      - name: R-F2 receiver_peer smoke (bounded; a crash reds the PR)
+        run: cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=6000 -rss_limit_mb=4096 -timeout=120
+      # R-F3 starts three WALs, a shipper, two receivers and two proxies per
+      # script (about 60 ms each): a small count.
+      - name: R-F3 model smoke (bounded; a crash reds the PR)
+        run: cargo +nightly fuzz run model --target x86_64-unknown-linux-gnu fuzz/corpus/model fuzz/seeds/model -- -runs=700 -rss_limit_mb=4096 -timeout=300
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-fuzz-smoke-crashes
+          path: crates/open-wal-replica/fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+
   replica-msrv:
     name: replica — MSRV (1.85)
     runs-on: ubuntu-latest
