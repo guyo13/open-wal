@@ -55,7 +55,9 @@ pub enum WalError {
     /// The directory's exclusive writer lock is already held.
     Locked,
 
-    /// A `write`/`fdatasync`/`fsync` failed.
+    /// A data sync (`fdatasync`, or `F_FULLFSYNC` on macOS) failed. Carries the
+    /// OS error the sync returned, which [`source`](std::error::Error::source)
+    /// also exposes.
     ///
     /// From `commit` this **poisons** the handle (§12); there is no safe resume
     /// for a dense-LSN log. From `open` (the sync of a recovered log, §8.1
@@ -64,7 +66,7 @@ pub enum WalError {
     /// undetermined — the kernel may have dropped the dirty pages, so a later
     /// successful `open` in the same boot does not prove they reached stable
     /// storage (§12).
-    FsyncFailed,
+    FsyncFailed(std::io::Error),
 
     /// Retained segments do not form a contiguous LSN suffix (§8.1).
     ContiguityViolation,
@@ -115,9 +117,9 @@ impl fmt::Display for WalError {
             WalError::InvalidConfig => write!(f, "invalid WAL configuration"),
             WalError::BadSegmentHeader => write!(f, "bad segment header"),
             WalError::Locked => write!(f, "WAL directory is already locked by another writer"),
-            WalError::FsyncFailed => write!(
+            WalError::FsyncFailed(e) => write!(
                 f,
-                "fsync failed; the durability of the data being synced is undetermined"
+                "fsync failed; the durability of the data being synced is undetermined: {e}"
             ),
             WalError::ContiguityViolation => write!(f, "retained segments are not contiguous"),
             WalError::Poisoned => write!(f, "WAL handle is poisoned by a prior durability failure"),
@@ -132,7 +134,7 @@ impl fmt::Display for WalError {
 impl std::error::Error for WalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            WalError::Io(e) => Some(e),
+            WalError::Io(e) | WalError::FsyncFailed(e) => Some(e),
             _ => None,
         }
     }
@@ -153,6 +155,31 @@ mod tests {
         let io = std::io::Error::other("boom");
         let err = WalError::from(io);
         assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// O1b: `FsyncFailed` keeps the OS error — `source()` returns it and
+    /// `Display` prints it after the fixed text.
+    #[test]
+    fn fsync_failed_carries_the_os_error() {
+        let eio = rustix::io::Errno::IO.raw_os_error();
+        let err = WalError::FsyncFailed(std::io::Error::from_raw_os_error(eio));
+        let source = std::error::Error::source(&err).expect("FsyncFailed has a source");
+        let io = source
+            .downcast_ref::<std::io::Error>()
+            .expect("the source is the io::Error");
+        assert_eq!(io.raw_os_error(), Some(eio));
+        let os_text = std::io::Error::from_raw_os_error(eio).to_string();
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with(
+                "fsync failed; the durability of the data being synced is undetermined"
+            ),
+            "the fixed text comes first: {shown}"
+        );
+        assert!(
+            shown.contains(&os_text),
+            "Display must contain the OS error text {os_text:?}: {shown}"
+        );
     }
 
     #[test]

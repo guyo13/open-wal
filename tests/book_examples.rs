@@ -172,6 +172,19 @@ fn recovery_report() -> Result<(), open_wal::WalError> {
             // Only un-committed records were lost.
             eprintln!("torn tail truncated in segment {segment_base} at byte {offset}");
         }
+        TailState::StaleBytesCleared {
+            segment_base,
+            offset,
+            first_stale,
+        } => {
+            // The records ended cleanly, but non-zero bytes followed them and
+            // were erased. Compare `report.durable_lsn` with what you were
+            // acknowledged.
+            eprintln!(
+                "stale bytes cleared in segment {segment_base}: records end at byte {offset}, \
+                 first stale byte at {first_stale}"
+            );
+        }
     }
     // --- end snippet ---
     assert_eq!(report.tail_state, TailState::Clean);

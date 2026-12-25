@@ -9,7 +9,12 @@
 //!
 //! `Shipper::poll(&wal)` may be called on that poisoned handle; the crate
 //! cannot detect poison through `&Wal`. The ceiling must still bind: nothing
-//! above the released watermark is served, although `reader_from` exposes it.
+//! above the released watermark is served, although the segment files hold it.
+//! (Since WAL audit F5 a `Reader` stops at the handle's `durable_lsn`, so
+//! `reader_from` itself no longer yields the records above `durable`; the
+//! precondition below reads them from the file image instead. In the K = 2
+//! case the records `R+1..=S` are at or below `durable` and a reader does
+//! yield them: there the crate's own ceiling is all that holds them back.)
 //!
 //! - **K = 0**: the batch's only sync fails. `durable` stays `R`; the records
 //!   `R+1..` are in the file. A catch-up that read to the reader's end (or to
@@ -81,6 +86,41 @@ fn expect(c: &mut common::FakeConn, from: u64, to: u64) {
     }
 }
 
+/// The number of CRC-valid records with `lsn > durable` in the segment files
+/// under `dir`, decoded from the file images as the WAL spec lays a record out
+/// (§5.3: `crc32c | length | lsn | rec_type | 3 reserved | payload | pad to 8`,
+/// the CRC over everything after itself). Each segment's dense run is walked
+/// from its first record slot (offset 64) to the first slot that is not a valid
+/// record.
+fn valid_records_above(dir: &std::path::Path, durable: u64) -> usize {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "wal") {
+            continue;
+        }
+        let img = std::fs::read(&path).unwrap();
+        let mut off = 64usize;
+        while off + 20 <= img.len() {
+            let h = &img[off..off + 20];
+            let len = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+            let framed = (20 + len + 7) & !7;
+            if h[16] != 1 || off + framed > img.len() {
+                break;
+            }
+            let stored = u32::from_le_bytes(h[0..4].try_into().unwrap());
+            if crc32c::crc32c(&img[off + 4..off + framed]) != stored {
+                break;
+            }
+            if u64::from_le_bytes(h[8..16].try_into().unwrap()) > durable {
+                n += 1;
+            }
+            off += framed;
+        }
+    }
+    n
+}
+
 fn t8b(k: u64) {
     // 4 KiB segments, 200-byte records (224 framed): 17 per segment.
     let cfg = WalConfig {
@@ -135,14 +175,7 @@ fn t8b(k: u64) {
             "K={k}: the first segment was synced (durable {durable})"
         ),
     }
-    let exposed = {
-        let mut r = wal.reader_from(Lsn(durable + 1)).unwrap();
-        let mut n = 0;
-        while let Some(Ok(_)) = r.next() {
-            n += 1;
-        }
-        n
-    };
+    let exposed = valid_records_above(dir.path(), durable);
     assert!(
         exposed >= 1,
         "K={k}: precondition — the file must hold CRC-valid records above durable"

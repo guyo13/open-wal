@@ -16,9 +16,17 @@
 //!   torn-tail vs mid-log corruption. If a structurally valid record with the
 //!   expected LSN exists within the bound, data after the gap was genuine and
 //!   acknowledged ⇒ fatal [`TornMidLog`](WalError::TornMidLog) (D5). Otherwise
-//!   it is a torn tail: truncate at the boundary, **durably zero `[X, EOF)`**
+//!   it is a torn tail: truncate at the boundary, **zero `[X, EOF)`**
 //!   (§8.2.1, [`segment::zero_to_eof`]) so nothing stale can be resurrected
 //!   (D10), and report [`TailState::TruncatedAt`].
+//! - **active segment, clean end** at `X` (an all-zero header): `[X, EOF)` is
+//!   read once to see whether anything non-zero follows, then zeroed
+//!   **unconditionally** ([`TailState::StaleBytesCleared`] if something did,
+//!   [`TailState::Clean`] otherwise). A sealed segment is never written (D12).
+//!
+//! Recovery writes those zeros and does **not** sync them: `open` syncs the
+//! active segment exactly once, after recovery (§8.1 step 5), before it reports
+//! `durable_lsn`.
 //!
 //! Recovery never materializes payloads (§8.5) — it reads only LSNs and framed
 //! sizes — and is a pure function of the on-disk bytes (§8.6). It is total and
@@ -113,12 +121,8 @@ pub(crate) fn recover_segment(
                 expected = lsn.checked_next();
             }
             ScanOutcome::CleanEnd => {
-                // End of records (§8.2 step 1): a clean tail, no zeroing needed.
-                return Ok(SegmentRecovery {
-                    max_lsn: last_valid,
-                    write_offset: offset,
-                    tail_state: TailState::Clean,
-                });
+                // End of records (§8.2 step 1).
+                return clean_end(file, &ctx, offset, last_valid);
             }
             ScanOutcome::Invalid => {
                 let Some(want) = expected else {
@@ -137,6 +141,42 @@ pub(crate) fn recover_segment(
     }
 }
 
+/// A clean end of records at offset `x` (§8.2 step 1, §8.2.1).
+///
+/// - **Sealed segment:** nothing is read beyond `x` and nothing is written
+///   (D12). Bytes beyond a sealed segment's clean end are out of scope: nothing
+///   is ever appended there and the reader moves to the next segment at `x`.
+/// - **Active segment:** the all-zero header at `x` says nothing about
+///   `[x + 20, segment_size)`. A batch that lost its first block, an interrupted
+///   earlier zeroing, or a copy taken under a running writer can leave valid
+///   stale records there, which later commits would bridge to (D10, D6). So:
+///   1. **verify** — read `[x, segment_size)` and note the first non-zero byte;
+///   2. **zero, always** — `pwrite` zeros over `[x, segment_size)`, whether or
+///      not step 1 found anything. The read is served from the page cache, which
+///      can hold clean zero pages over stale bytes on disk after a failed sync
+///      of an earlier zeroing; an unconditional rewrite is really written and
+///      really synced (by §8.1 step 5, which follows);
+///   3. **report** — [`TailState::StaleBytesCleared`] if step 1 found a byte,
+///      [`TailState::Clean`] otherwise. Not an error.
+fn clean_end(file: &File, ctx: &RecoverCtx, x: u64, last_valid: Lsn) -> Result<SegmentRecovery> {
+    let mut tail_state = TailState::Clean;
+    if ctx.is_active {
+        if let Some(first_stale) = segment::first_nonzero(file, x, ctx.segment_size)? {
+            tail_state = TailState::StaleBytesCleared {
+                segment_base: ctx.base_lsn,
+                offset: x,
+                first_stale,
+            };
+        }
+        segment::zero_to_eof(file, x, ctx.segment_size)?;
+    }
+    Ok(SegmentRecovery {
+        max_lsn: last_valid,
+        write_offset: x,
+        tail_state,
+    })
+}
+
 /// The v7.1 at-capacity rule (§8.2): after a `u64::MAX` record only the
 /// all-zero sentinel / end of segment may follow; anything else at `offset` is
 /// fatal corruption (active or sealed alike).
@@ -153,8 +193,8 @@ fn after_exhaustion(ctx: &RecoverCtx, offset: u64) -> WalError {
 /// - Fewer than a record header's worth of bytes remain **physically** and all of
 ///   them are zero: the all-zero sentinel region was cut short by a physical
 ///   truncation (§14.4f) or a partial backup copy (§15.6). Classified exactly as
-///   truncation is at any other LSN: active ⇒ torn tail at `offset` (durably
-///   zero-extended, §8.2.1), sealed ⇒ fatal `Corruption` (a sealed segment is
+///   truncation is at any other LSN: active ⇒ torn tail at `offset`
+///   (zero-extended, §8.2.1; made durable by §8.1 step 5), sealed ⇒ fatal `Corruption` (a sealed segment is
 ///   never truncated). No forward scan.
 /// - Anything else — non-zero bytes after the last LSN — is fatal `Corruption`.
 ///
@@ -189,7 +229,8 @@ fn at_capacity_invalid(
 }
 
 /// Classify an invalid record at offset `x` (§8.2 step 5). On a torn tail this
-/// also performs the durable physical invalidation (§8.2.1) before returning.
+/// also writes the physical invalidation (§8.2.1) before returning; `open`'s
+/// sync of the active segment (§8.1 step 5) makes it durable.
 fn classify(
     file: &File,
     ctx: &RecoverCtx,
@@ -220,8 +261,9 @@ fn classify(
         });
     }
 
-    // Torn tail: durably invalidate `[x, EOF)` (§8.2.1) so no stale record can be
-    // resurrected (D10), then report the truncation.
+    // Torn tail: invalidate `[x, EOF)` (§8.2.1) so no stale record can be
+    // resurrected (D10), then report the truncation. Not synced here: §8.1
+    // step 5 issues the one sync of the active segment.
     segment::zero_to_eof(file, x, ctx.segment_size)?;
     Ok(SegmentRecovery {
         max_lsn: last_valid,
@@ -388,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_run_recovers_all_records_without_zeroing() {
+    fn clean_run_recovers_all_records() {
         let dir = tempfile::tempdir().unwrap();
         let file = fresh_segment(dir.path(), Lsn(1));
         let end = write_dense(&file, Lsn(1), &[b"a", b"bb", b"ccc"]);

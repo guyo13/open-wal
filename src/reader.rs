@@ -96,6 +96,12 @@ pub struct Reader<'w> {
     from: Lsn,
     segment_size: u64,
     max_record_size: u32,
+    /// `Wal::durable_lsn()` when this reader was created (§15.2, audit F5). No
+    /// record above it is ever yielded. The reader borrows the `Wal` and
+    /// `commit` takes `&mut self`, so the watermark cannot move while the
+    /// reader lives. Records above it exist in the files only on a handle whose
+    /// last commit failed (written, not durable).
+    bound: Lsn,
     buf: Vec<u8>,
     done: bool,
     /// Bookkeeping for [`Reader::position`] only (v7.2, §8.7) — never read by
@@ -111,7 +117,9 @@ impl<'w> Reader<'w> {
     /// (§8.5, v7) — with `first` already opened on it, yielding records with
     /// `lsn >= from`. The scan begins at that segment's first record (LSN
     /// `segments[start]`) and skips forward to `from`; continuity carries
-    /// `expected_lsn` across later segment boundaries.
+    /// `expected_lsn` across later segment boundaries. `bound` is the `Wal`'s
+    /// `durable_lsn`: no record above it is yielded (§15.2).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         dir: &'w Path,
         segments: &'w [Lsn],
@@ -120,6 +128,7 @@ impl<'w> Reader<'w> {
         from: Lsn,
         segment_size: u64,
         max_record_size: u32,
+        bound: Lsn,
     ) -> Reader<'w> {
         let pos = ReaderPos {
             segment_base: segments[start],
@@ -135,6 +144,7 @@ impl<'w> Reader<'w> {
             from,
             segment_size,
             max_record_size,
+            bound,
             Vec::new(),
         )
     }
@@ -143,7 +153,8 @@ impl<'w> Reader<'w> {
     /// (v7.2, §8.7): the record at `pos.offset` must carry `pos.next_lsn`.
     /// `pos.segment_base` must equal `segments[start]` and `first` must be open
     /// on that segment — [`Wal::reader_at`](crate::Wal::reader_at) validates the
-    /// position before calling this. `buf` is the read buffer to reuse.
+    /// position before calling this. `bound` is the `Wal`'s `durable_lsn`, as
+    /// for [`Reader::new`]. `buf` is the read buffer to reuse.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_at(
         dir: &'w Path,
@@ -154,6 +165,7 @@ impl<'w> Reader<'w> {
         from: Lsn,
         segment_size: u64,
         max_record_size: u32,
+        bound: Lsn,
         buf: Vec<u8>,
     ) -> Reader<'w> {
         debug_assert!(start < segments.len(), "start indexes a live segment");
@@ -168,6 +180,7 @@ impl<'w> Reader<'w> {
             from,
             segment_size,
             max_record_size,
+            bound,
             buf,
             done: false,
             resumable: true,
@@ -188,8 +201,10 @@ impl<'w> Reader<'w> {
     ///
     /// Returns `None` when the reader cannot be resumed: after it yielded LSN
     /// `u64::MAX` (nothing can follow), after `next` returned `Some(Err(_))`,
-    /// or after the stream ended on an invalid record or an LSN-continuity
-    /// break rather than a clean end of the last segment.
+    /// after the stream ended on an invalid record or an LSN-continuity
+    /// break rather than a clean end of the last segment, or after the stream
+    /// ended at the durable bound (a record above `durable_lsn` is in the file:
+    /// only on a handle whose last `commit` failed).
     #[must_use]
     pub fn position(&self) -> Option<ReaderPos> {
         if !self.resumable {
@@ -235,6 +250,12 @@ impl<'w> Reader<'w> {
     ///
     /// Lending-style: the returned borrow is tied to `&mut self` and is valid
     /// only until the following call (§6.1). Records before `from` are skipped.
+    ///
+    /// **Never yields a record above the `durable_lsn` the `Wal` had when this
+    /// reader was created** (§15.2). After a failed `commit` the files can hold
+    /// CRC-valid records that were written and never made durable; on meeting
+    /// one the stream ends (`None`) and [`position`](Reader::position) returns
+    /// `None` from then on.
     /// When the current segment's records end (sentinel / short read / invalid /
     /// LSN-continuity break), the reader follows the roll to the next segment;
     /// at the last segment that ends the stream cleanly. Torn-tail/corruption
@@ -301,6 +322,15 @@ impl<'w> Reader<'w> {
                         // A clean log has dense, in-order LSNs across segments; a
                         // break ends the valid records (defensive — recovery
                         // already validated continuity).
+                        self.done = true;
+                        self.resumable = false;
+                        return None;
+                    }
+                    if lsn > self.bound {
+                        // Written but not durable (§15.2, audit F5): only a
+                        // handle whose last commit failed has such a record.
+                        // The stream ends here; the offset is not advanced and
+                        // the reader is not resumable.
                         self.done = true;
                         self.resumable = false;
                         return None;

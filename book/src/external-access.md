@@ -78,10 +78,26 @@ Backup needs no watermark and no coordination beyond retention:
 `Wal::open` on it. Your copy tool does not need to sync anything: a copy leaves
 the files in the page cache, and `open` syncs every segment and fsyncs the
 directory before it reports `durable_lsn` — `open` is what makes the restored
-log durable. One thing it does not do is fsync the restored directory's *own*
-entry in its parent (it does that only for a directory it creates or starts a
-new log in), so if your restore procedure creates the directory, have it fsync
-the parent.
+log durable. It also fsyncs the restored directory's parent, so the directory's
+*own* entry is durable too; your restore procedure does not need to. What is
+still your job: finish the copy before you call `open` (it syncs the files it
+finds and cannot know one is missing or short), and note the two cases where
+`open` skips the parent fsync without telling you — the parent cannot be opened
+(`PermissionDenied`), or its file system has no directory fsync (`EINVAL`, e.g.
+a read-only image such as squashfs). In those cases, and when the path you pass
+is a symlink, the directory's own entry is the deployment's responsibility.
+
+A copy of the **active** segment taken while the writer is running can also
+contain a block of zeros followed by later records (the copy read that block
+before the writer filled it). The restoring `open` ends the log at the zeros,
+erases what follows and reports `TailState::StaleBytesCleared`. The WAL cannot
+tell a block the copy missed inside acknowledged data from an unacknowledged
+tail, so after a restore **compare the reported `durable_lsn` with the LSN the
+backup was meant to contain**, and treat a lower value as an incomplete backup.
+See [Recovery](recovery.md#stalebytescleared--what-it-means-for-an-operator).
+Note also that every `open` of an existing log rewrites the active segment's
+tail with zeros, which costs up to one segment of new blocks on snapshot or
+thin-provisioned storage.
 
 A backup taken this way may include a few records that were never durable on
 the primary (the visibility gap above). For backup that is harmless: the

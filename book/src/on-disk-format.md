@@ -27,6 +27,18 @@ which wins on any disagreement.
 - Segments are **pre-allocated** to `segment_size` at creation, so the
   unwritten remainder reads as zeros. During a scan, an all-zero record header
   is the end-of-records sentinel.
+- **Supported file systems.** Pre-allocation uses `fallocate`. Where the file
+  system has none (some FUSE and network file systems), the WAL writes the
+  zeros itself. That fallback is only safe on a file system that never shows
+  old disk contents in a file that was just extended. File systems that can
+  (ext2-style allocation, or `data=writeback` journaling) are **not supported
+  without `fallocate`**: after a crash during segment creation they can leave
+  garbage after the header, and the next `open` then fails with
+  `BadSegmentHeader` rather than guess whether the file holds records.
+- You may also see `<name>.wal.discarded` files. They are leftovers of a
+  segment creation that a crash interrupted, set aside by recovery; the WAL
+  never uses them again and you can delete them (see
+  [Recovery](recovery.md#set-aside-files)).
 
 ## Segments
 

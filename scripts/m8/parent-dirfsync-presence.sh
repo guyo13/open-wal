@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
-# parent-dirfsync-presence.sh — §8.4.1 F2 (PRIMARY, deterministic, FS-independent).
+# parent-dirfsync-presence.sh — §8.4.1 F2 / L1 (PRIMARY, deterministic, FS-independent).
 #
-# The regression guard for "open makes a WAL directory it creates or cold-starts in
-# durable by fsyncing the PARENT directory" (§8.4.1). Like dirfsync-presence.sh
+# The regression guard for "every successful open makes the WAL directory's own
+# entry durable by fsyncing the PARENT directory" (§8.4.1): for each level it
+# creates, after a cold start, and after recovering an existing log. Like dirfsync-presence.sh
 # (§14.4d Tier 1) it asserts the SYSCALL TRACE, not data loss: journaling
 # filesystems very likely persist a new directory's entry transitively, so a
 # behavioural power-loss test would be a negative result (as §14.4d's was) and is
@@ -13,7 +14,7 @@
 # directory, in the right order. It does not prove durability itself.
 #
 # Method: strace `power_pull_workload` with `strace -y` (fd→path annotation) in
-# three situations and check the ordered event stream:
+# five situations and check the ordered event stream:
 #   1. NESTED   — `dir` = <root>/a/b/c, none of a, b, c exist:
 #        each successful mkdir is followed by an fsync of THAT LEVEL'S PARENT
 #        before the next mkdir; all of them precede the first `.wal` creation;
@@ -22,8 +23,15 @@
 #   2. EXISTING-EMPTY — `dir` pre-created, empty:
 #        no mkdir succeeds; exactly one fsync of `dir`'s parent, after the cold
 #        start's fsync of `dir`.
-#   3. REOPEN   — the log from (2) opened again:
-#        ZERO fsyncs of `dir`'s parent (the steady-state open gains no syscall).
+#   3. REOPEN   — the log from (2) opened again, then appended to:
+#        EXACTLY ONE fsync of `dir`'s parent (§8.4.1 rule 3), after the first
+#        `.wal` fdatasync and after the fsync of `dir` (§8.1 step 5 comes first).
+#        The workload appends after `open`, so later `.wal` syncs follow it; the
+#        strict "last sync of open" order is asserted by open-sync-presence.sh.
+#   4. EINVAL-COLD / 5. EINVAL-REOPEN (Linux) — `dir` addressed as
+#        /proc/self/fd/<n>, so its lexical parent is a procfs directory whose
+#        fsync returns EINVAL: the parent fsync IS issued, returns -1 EINVAL, and
+#        the workload still exits 0 (the one tolerated fsync errno, §8.4.1).
 #
 # Needs only strace + python3 — no privileges, no specific filesystem — so it runs
 # per-PR (.github/workflows/ci.yml). A missing strace is a FAILURE, never a skip.
@@ -43,7 +51,12 @@ command -v python3 >/dev/null 2>&1 || die "python3 not installed — needed to c
 log "building power_pull_workload (shipping configuration)…"
 ( cd "$REPO_ROOT" && cargo build --quiet --bin power_pull_workload )
 BIN="$WORK/workload"
-cp "$REPO_ROOT/target/debug/power_pull_workload" "$BIN"
+# Ask cargo where it put the binary: with CARGO_TARGET_DIR set (or a configured
+# target-dir) "$REPO_ROOT/target" is missing or holds a stale build.
+TARGET_DIR="$(cd "$REPO_ROOT" && cargo metadata --format-version 1 --no-deps \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+[ -x "$TARGET_DIR/debug/power_pull_workload" ] || die "built binary not found at $TARGET_DIR/debug/power_pull_workload"
+cp "$TARGET_DIR/debug/power_pull_workload" "$BIN"
 
 ROOT="$(realpath "$WORK")/root"
 mkdir -p "$ROOT"
@@ -69,13 +82,21 @@ parent = os.path.dirname(wal_dir)
 
 MKDIR = re.compile(r'\bmkdir(?:at)?\((?:AT_FDCWD(?:<[^>]*>)?, )?"([^"]+)", [^)]*\)\s+= 0$')
 FSYNC = re.compile(r'\bfsync\(\d+<([^>]+)>\)\s+= 0$')
+# Any fsync, whatever it returns: (path, "0" | "-1 EINVAL ..." ).
+ANYFSYNC = re.compile(r'\bfsync\(\d+<([^>]+)>\)\s+= (-?\d+(?: [A-Z]+)?)')
+PROCFD = re.compile(r'^/proc/\d+/fd$')
 FDATA = re.compile(r'\bfdatasync\(\d+<([^>]+\.wal)>\)\s+= 0$')
 WALCREATE = re.compile(r'\bopenat\([^"]*"([^"]+\.wal)", [^)]*O_CREAT[^)]*\)\s+= \d+')
 WALOPEN = re.compile(r'\bopenat\([^"]*"([^"]+\.wal)", [^)]*\)\s+= \d+')
 
 events = []  # (kind, path) in trace order
+procfd_fsyncs = []  # (index into events at the time, result) of fsyncs of /proc/<pid>/fd
 for line in open(trace, encoding="utf-8", errors="replace"):
     line = line.rstrip("\n")
+    m = ANYFSYNC.search(line)
+    if m and PROCFD.match(m.group(1)):
+        procfd_fsyncs.append((len(events), m.group(2)))
+        continue
     for kind, rx in (("mkdir", MKDIR), ("fsync", FSYNC), ("fdatasync", FDATA),
                      ("walcreate", WALCREATE), ("walopen", WALOPEN)):
         m = rx.search(line)
@@ -103,6 +124,10 @@ if not any(k == "fdatasync" and os.path.dirname(p) == wal_dir for k, p in events
 
 mkdirs = [(i, p) for i, (k, p) in enumerate(events) if k == "mkdir"]
 creates = [i for i, (k, p) in enumerate(events) if k == "walcreate" and os.path.dirname(p) == wal_dir]
+if case.startswith("einval-"):
+    # The workload names the file through the /proc/self/fd/<n> path it was given.
+    creates = [i for i, (k, p) in enumerate(events)
+               if k == "walcreate" and os.path.dirname(p).startswith("/proc/self/fd/")]
 parent_fsyncs = idx("fsync", parent)
 dir_fsyncs = idx("fsync", wal_dir)
 
@@ -154,14 +179,49 @@ elif case == "reopen":
         fail("a .wal file was created on reopen — this was a cold start, not a reopen")
     if not any(k == "walopen" and os.path.dirname(p) == wal_dir for k, p in events):
         fail("no existing .wal file was opened — not a reopen of an existing log")
+    if len(parent_fsyncs) != 1:
+        fail(f"expected exactly 1 fsync of dir's parent {parent} when open recovers "
+             f"an existing log (§8.4.1 rule 3), got {len(parent_fsyncs)}")
+    wal_syncs = [i for i, (k, p) in enumerate(events)
+                 if k == "fdatasync" and os.path.dirname(p) == wal_dir]
+    if parent_fsyncs[0] < wal_syncs[0]:
+        fail("the fsync of dir's parent precedes the first .wal fdatasync: it must "
+             "come after open has synced the recovered log (§8.1 step 5)")
+    if not dir_fsyncs:
+        fail("no fsync of dir itself on reopen (§8.1 step 5)")
+    if parent_fsyncs[0] < dir_fsyncs[0]:
+        fail("the fsync of dir's parent precedes the fsync of dir: the parent fsync "
+             "must come after §8.1 step 5's directory fsync")
+elif case in ("einval-cold", "einval-reopen"):
+    # `dir` was addressed as /proc/self/fd/<n>: strace shows the directory's own
+    # fsync under its real path and the lexical parent as /proc/<pid>/fd.
+    if mkdirs:
+        fail(f"unexpected successful mkdir: {[p for _, p in mkdirs]}")
+    if case == "einval-cold" and not creates:
+        fail("no .wal file was created inside dir (expected a cold start)")
+    if case == "einval-reopen" and creates:
+        fail("a .wal file was created — this was a cold start, not a reopen")
+    if not dir_fsyncs:
+        fail("no fsync of dir itself")
     if parent_fsyncs:
-        fail(f"reopening an existing log issued {len(parent_fsyncs)} fsync(s) of dir's "
-             f"parent {parent}; the steady-state open must issue ZERO")
+        fail(f"an fsync of the REAL parent {parent} was issued although dir was "
+             f"addressed through /proc/self/fd — the fixture is broken")
+    if len(procfd_fsyncs) != 1:
+        fail(f"expected exactly 1 fsync of the lexical parent /proc/<pid>/fd, got "
+             f"{len(procfd_fsyncs)}: {procfd_fsyncs}")
+    at, result = procfd_fsyncs[0]
+    if result != "-1 EINVAL":
+        fail(f"the fsync of /proc/<pid>/fd returned {result!r}, expected '-1 EINVAL' "
+             f"— NOT EXERCISED: this kernel's procfs does not refuse a directory "
+             f"fsync, so the EINVAL tolerance is unverified by this run")
+    if at <= dir_fsyncs[0]:
+        fail("the fsync of the lexical parent precedes the first fsync of dir")
 else:
     fail(f"unknown case {case}")
 
 print(f"ok [{case}]: mkdirs={len(mkdirs)} fsync(dir)={len(dir_fsyncs)} "
-      f"fsync(parent)={len(parent_fsyncs)}", file=sys.stderr)
+      f"fsync(parent)={len(parent_fsyncs)} fsync(/proc/<pid>/fd)={[r for _, r in procfd_fsyncs]}",
+      file=sys.stderr)
 PY
 }
 
@@ -178,10 +238,28 @@ mkdir -p "$EXISTING"
 trace_run existing "$EXISTING" 8
 check existing-empty "$WORK/trace_existing.txt" "$EXISTING" || fail=1
 
-log "case 3 REOPEN: the log from case 2, opened again"
+log "case 3 REOPEN: the log from case 2, opened again and appended to"
 trace_run reopen "$EXISTING" 16
 check reopen "$WORK/trace_reopen.txt" "$EXISTING" || fail=1
 
+if [ "$(uname -s)" = Linux ]; then
+  # `dir` addressed as /proc/self/fd/9: the lexical parent /proc/self/fd opens,
+  # and its fsync returns EINVAL (procfs has no directory fsync). The traced
+  # workload must still exit 0 (trace_run dies otherwise).
+  EINVAL_DIR="$ROOT/einval/wal"
+  mkdir -p "$EINVAL_DIR"
+  log "case 4 EINVAL-COLD: pre-existing empty dir addressed as /proc/self/fd/9"
+  exec 9<"$EINVAL_DIR"
+  trace_run einval_cold /proc/self/fd/9 8
+  check einval-cold "$WORK/trace_einval_cold.txt" "$EINVAL_DIR" || fail=1
+  log "case 5 EINVAL-REOPEN: the log from case 4 reopened through /proc/self/fd/9"
+  trace_run einval_reopen /proc/self/fd/9 16
+  check einval-reopen "$WORK/trace_einval_reopen.txt" "$EINVAL_DIR" || fail=1
+  exec 9<&-
+else
+  log "cases 4-5 (EINVAL from the parent fsync) are Linux-only: NOT EXERCISED on $(uname -s)"
+fi
+
 [ "$fail" -eq 0 ] || die "§8.4.1 F2 (parent-directory fsync presence) FAILED — see the case output above."
 
-log "PASS: created levels fsync their parents top-down before the first segment; every cold start fsyncs dir's parent; a reopen issues none."
+log "PASS: created levels fsync their parents top-down before the first segment; every cold start and every reopen fsyncs dir's parent once, after dir itself; an EINVAL from that fsync is tolerated."

@@ -217,7 +217,10 @@ fuzz_target!(|scenario: Scenario| {
         wal_files.sort_unstable();
         let last = wal_files.len().saturating_sub(1);
         for (i, (base, path)) in wal_files.iter().enumerate() {
-            if let Ok(file) = fs::File::open(path) {
+            // Read-write: on a clean end of the active segment recovery zeroes
+            // the tail (§8.2.1), which a read-only descriptor would refuse with
+            // `Io`, hiding that whole path from this probe.
+            if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) {
                 // Asserts the bounded-scan probe internally; both Ok and a clean
                 // Err are acceptable (D11).
                 let _ = open_wal::fuzzing::recover_segment_probe(
