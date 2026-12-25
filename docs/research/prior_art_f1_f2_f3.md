@@ -52,7 +52,7 @@ What this says about the options:
 - **C** needs aligned buffers and fails on file systems without direct I/O (tmpfs, LazyFS).
 - **E** is not tested and has no precedent: after the open-time sync, `posix_fadvise(DONTNEED)` on
   each segment, then read. It drops only clean pages and is advisory.
-  **Update (kickoff P, 2026-12-25, PR #75): E is now tested and is what the WAL does**, in the form
+  **Update (kickoff P, 2026-12-25, PR #76): E is now tested and is what the WAL does**, in the form
   "drop, then read; no sync before the drop" (spec §8.1 step 1a). On ext4, XFS and Btrfs (kernel
   6.18) it turned each reproduced F1 case from a loss into the correct report; with the segment
   mapped by another process it changes nothing. See spec §12 for the limits.
