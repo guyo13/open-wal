@@ -1,4 +1,4 @@
-**STATUS: DRAFT (2026-12-25). Self-critiqued twice by its author (sections "Critique pass 1" and "Critique pass 2" at the end; 3 blockers and 11 majors found, all folded in). No independent critique yet. NOT dispatched: waits on the designer's answers to "Decisions to confirm".**
+**STATUS: READY (independent critique 2026-12-25). Self-critiqued twice by its author (3 blockers and 11 majors, folded in), then critiqued independently with the defect and the prototype re-run from scratch ("Critique pass 3" at the end: no blocker, 6 majors, all folded in). NOT dispatched: the designer still has to answer "Decisions to confirm" (items 11 to 13 are new).**
 
 # Kickoff P: `open-wal`: every recovering `open` drops the segment files' cached pages before it reads them (D1 / D3, audit F1)
 
@@ -99,6 +99,19 @@ Why no `fdatasync` before the drop:
    a sealed segment on a new descriptor, to which the kernel reports an error nobody has seen yet
    (`errseq_sample`, `lib/errseq.c`). No `durable_lsn` is reported. The next `open` drops those
    pages, now clean. Case P1c below is this sequence, and it was run.
+   Re-run independently (pass 3), with the pages of a failed batch left dirty by the EIO shim and
+   the fault still present at the reopen: `open` returned `FsyncFailed(ENOSPC)` on `main` and on
+   the prototype, twice in a row; after the fault was lifted the prototype reported 253 and
+   `main` reported 259.
+   The report to a description opened after the error needs Linux 4.17 or later (`errseq_sample`
+   returns 0 for an error nobody has seen). On 4.13 to 4.16 a sealed segment's sync at step 5
+   does not see it.
+   A consequence to document: when write-back failed in the background before `open` (nobody
+   called `fdatasync`), the first `open` drops the pages, reads the device, and then **fails
+   with `FsyncFailed` on that old error** at step 5 although nothing it wrote failed. The next
+   `open` succeeds. Observed on the prototype (pass 3, write-back started with
+   `sync_file_range(SYNC_FILE_RANGE_WRITE)` under the fault). That is safe and is not to be
+   "fixed".
 2. A second `fdatasync` per segment would break K2 / N4 ("exactly one `fdatasync` on each
    `.wal`") and the two syncs would mask each other's mutation rows (kickoff N's reason for one
    sync).
@@ -114,6 +127,16 @@ Why no `fdatasync` before the drop:
   nothing has been written to that file (the call precedes every write). A §8.4 rename of the
   highest file may already have happened when a later file's call fails; that is harmless (D7).
 - `EINTR` is not documented for this call; do not add a retry loop.
+- Pass 3 ran the prototype with the WAL directory on tmpfs, ramfs, overlayfs (upper layer on
+  ext4, upper layer on tmpfs, and a log that starts in the lower layer), ext2, ext3, ext4, XFS,
+  Btrfs and a FUSE mount (LazyFS): every call returned 0. In Linux 6.18 only XFS, F2FS, Ceph and
+  overlayfs have their own handler, and each ends in the generic one, whose only errors are
+  `ESPIPE` (a FIFO) and `EINVAL` (no mapping, negative length, unknown advice).
+- **The one known way this rule fails an `open` that worked before:** a seccomp filter or an
+  emulation layer that answers `fadvise64` with `EPERM` (or anything other than the two
+  tolerated values). `open` then returns `Io(EPERM)` with no hint of which call failed. Not
+  observed anywhere; Docker's default profile allows the call. State it in spec §8.1 and in the
+  book as a known cause of `Io` from `open`. Decision 12.
 
 ### Platforms
 
@@ -213,6 +236,20 @@ Geometry that must hold, each found by a run that went wrong without it:
   already allocated in the backing file and metadata writes do not fail.
 - Before the case, `fallocate` a 16 MiB pad file and `sync` (without it XFS placed the segment on
   blocks `mkfs` had written and the commit under the fault returned `Ok`).
+- **The tmpfs is mounted for this test with an explicit `size=`** (pass 3 used a 600 MiB sparse
+  image on `size=700M`; about 26 MiB was used before the fill). An unsized tmpfs is half of RAM:
+  the fill would then take gigabytes of memory on a hosted runner.
+- **`sync` once more immediately before the fault is switched on** (after batch A, or after the
+  copy of the highest segment in P1c), and **switch the fault off as soon as the failing call
+  has returned**. The fault fails every write to a never-written block, metadata included. Pass 3
+  held it for 45 s: ext4 remounted read-only (`open` ⇒ `Io(EROFS)`) and after eviction the
+  directory block was unreadable (`Io(EBADMSG)`). With the `sync`, no metadata write is pending
+  when the fault starts. The test runs the fill and the delete itself (as P2 does), so the
+  window is the fill plus one call.
+- An `open` that fails with `EROFS`, `EUCLEAN` / `EBADMSG` or `EIO` on a read after the fault
+  is `INCONCLUSIVE(fs-damaged)`, not `FAIL`.
+- The script removes its mounts and loop device on every exit path (a `trap`), and refuses to
+  start if its mount points are already mounted.
 - The writing handle of cases a and b comes from a **cold start**. A recovering `open` zeroes the
   tail, which writes every block of the segment, and the fault could never fire.
 - The failing batch starts on a **4096-byte boundary** in a block never written. The loop driver
@@ -240,6 +277,10 @@ frames to 1024):
   one-commit sequence was run with 13 records: 13, 14, 14 against 19, 20, 13.)
   This case does not depend on the kernel version: the first page of the failed batch is clean
   and nothing writes it again.
+  The verdict uses `d1`, `w`, `d2` and the read-back only, **not `tail_state`**: in the feature
+  build the last reopen reported `Clean` on ext4 and `StaleBytesCleared { offset: 262144,
+  first_stale: 266240 }` on XFS and Btrfs (the second page of the batch was rewritten by the
+  open-time zeroing and stored there; pass 3, 253-record run).
 - **P1b, roll** (`segment_size = 65536`). Batch A: one 4012-byte record and 60 1000-byte records
   ⇒ `Ok(61)`, segment exactly full. Fault on. Batch B: six records ⇒ the roll fails,
   `Io(e)`. Fault off, drop. Reopen ⇒ `d1`; commit one record twice ⇒ `Ok`, `Ok(w)`. Drop,
@@ -259,10 +300,16 @@ frames to 1024):
 - **P1c, sealed segment after a failed `open`** (`segment_size = 65536`). Build the two-segment
   log of P1b's healthy shape (61 + 6 records) in a directory on a healthy file system. On the new
   file system: copy the highest segment (plain read and write), `sync`. Fault on. Copy segment 1.
-  `open` ⇒ must be `FsyncFailed(e)`. Fault off. Reopen ⇒ `r`.
-  Fixed build: `r = Err(BadSegmentHeader)`, and it is never `Ok`. Feature build:
-  `r = Ok(durable = 67)`, a commit returns `Ok(68)`, and after eviction `open` fails with
-  `BadSegmentHeader`.
+  `open` ⇒ `f`. Fault off. Reopen ⇒ `r`.
+  Fixed build: `f` is `FsyncFailed(e)` **or `BadSegmentHeader`**; `r = Err(BadSegmentHeader)`,
+  and it is never `Ok`. Feature build: `f = FsyncFailed(e)`, `r = Ok(durable = 67)`, a commit
+  returns `Ok(68)`, and after eviction `open` fails with `BadSegmentHeader`.
+  **Why `f` has two values on the fixed build (pass 3, run):** the copy leaves dirty pages. If
+  their write-back has already failed when `open` runs, the pages are clean, the drop removes
+  them, and `open` reads a zero header from the device ⇒ `BadSegmentHeader`. With the open
+  issued right after `cp` the result was `FsyncFailed` 20 times of 20; with write-back started
+  first and a 0.5 s pause it was `BadSegmentHeader`. A slow runner can land on either. Both
+  show that the fault fired (V1 for this case); do not add a sleep to force one.
 
 File systems: ext4 is required for a, b and c. XFS and Btrfs run P1a and are informational (the
 drafting agent ran P1a's 13-record variant on both, once each way: same numbers as ext4).
@@ -272,7 +319,8 @@ drafting agent ran P1a's 13-record variant on both, once each way: same numbers 
 them with a table in the script. Classes:
 
 - **V1, the fault fired:** the call under the fault returned the expected variant with errno
-  `ENOSPC` or `EIO`. If it returned `Ok`, or another variant ⇒ `INCONCLUSIVE(fault-did-not-fire)`.
+  `ENOSPC` or `EIO` (P1c on the fixed build: also `BadSegmentHeader`, see that case). If it
+  returned `Ok`, or another variant ⇒ `INCONCLUSIVE(fault-did-not-fire)`.
 - `PASS`: V1 holds and the numbers are the fixed-build numbers.
 - `VIOLATION(F1)`: V1 holds and the numbers are the feature-build numbers. The test then panics
   with a message that starts `AUDIT-F1:`.
@@ -298,6 +346,15 @@ The script runs every case on **both builds**, each on its own new file system:
 
 Run P1 50 times in your environment and report the counts per verdict. If it is not 50 of 50,
 report and stop; do not relax a verdict.
+
+**P1m, the mapped-page limit (informational, never part of the verdict).** P1a on the default
+build, with one addition: after the failed commit and before the reopen, a second process maps
+the segment read-only (`mmap`, `PROT_READ`, `MAP_SHARED`), reads one byte of every page and
+stays alive until after the eviction step. Print `F1-LIMIT mapped d1=… w=… d2=…`. Pass 3 ran
+this on ext4 with the prototype: `d1 = 259`, two commits `Ok(260)`, `Ok(261)`, `d2 = 253`, the
+same as `main`. A process that only holds the file open, after reading all of it with `read`,
+did not prevent the drop (`d1 = 253`). The line documents the limit with a number; if it ever
+prints `d1 = 253`, report it (the kernel's rule changed) and change nothing.
 
 ### P2: behavioural on device-mapper (CI only: `m8-dmflakey.yml`)
 
@@ -354,6 +411,12 @@ sandbox: it works on the raw syscall):
    K2's counts.
 8. `EIO` and `EINVAL`: `open` fails with `Io` carrying that errno (the workload exits non-zero and
    prints it), and the trace holds no `pwrite64` and no `fdatasync` on any `.wal`.
+   Run each **twice**: injected on every call, which fails at the §8.4 site, and with
+   `:when=2` (`-e inject=fadvise64:error=EIO:when=2`), which lets the §8.4 call pass and fails
+   the first call in `recover_all`. Without the second run, an error swallowed at the
+   `recover_all` site passes. Checked in pass 3 on the prototype: `when=2` and `when=3` fail
+   `open` with `Io(EIO)` on the second and third call, and the injected `EPERM` gives
+   `Io(Os { code: 1, kind: PermissionDenied, .. })`.
 
 Inverse check, so the script cannot pass on a build without the call:
 
@@ -388,20 +451,22 @@ plus the README index row. "P1" rows need root; say where you ran them.
 | the highest file is advised at neither site | P1a, P1b, P3 rule 3 |
 | `recover_all` skips the active segment, the §8.4 site intact | P3 rule 3 only (the §8.4 site already dropped that file; nothing reads it in between) |
 | in `discard_incomplete_highest`, the call placed after the header read | P1b (`aside = no`, then `BadSegmentHeader`), P3 rule 1 |
-| in `recover_all`, the call placed after the header read | P3 rule 1 only |
+| in `recover_all`, the call placed after the header read | P3 rule 1 (P1c may also print `FAIL`: the cached header of segment 1 is accepted and its records are then read as zeros from the device, so the reopen fails with an error other than `BadSegmentHeader`; not required, report what you see) |
 | in `recover_all`, the call placed after `recover_segment` | P1c, P3 rule 1 |
 | length bounded (for example 65536) instead of 0 | P3 rule 2, P1a (the batch is past 256 KiB) |
 | offset 64 instead of 0 (the header's page is kept) | P3 rule 2 (P1b too on a kernel with the ext4 rewrite behaviour; not required) |
 | advice `POSIX_FADV_NORMAL` or `WILLNEED` | P3 rule 2, P1a |
 | every errno tolerated | P3 rule 8 |
+| errors tolerated at the `recover_all` site only | P3 rule 8, the `when=2` run |
+| errors tolerated at the §8.4 site only | P3 rule 8, the run injected on every call |
 | `ENOSYS` returned as `Io` | P3 rule 7 |
 | a `fdatasync` added before the drop | P3 rule 5, K2 (`open-sync-presence.sh`: two syncs on a segment) |
 | the call also issued on a cold start | P3 rule 6 |
 | the call also issued in `sync_recovered_log` | P3 rule 4 |
 | feature `inject_no_cache_drop` enabled by default | P1 (default build prints `VIOLATION(F1)`), P3 |
 
-Three rows fail the strace script only (marked above); that is accepted, as for earlier
-kickoffs. Expected to survive everything: none known. If a row does not fail the named test,
+Several rows fail the strace script only (marked above, and the two per-site error rows); that
+is accepted, as for earlier kickoffs. Expected to survive everything: none known. If a row does not fail the named test,
 stop and report.
 
 ## Cost (measure before and after, report in the PR)
@@ -420,6 +485,19 @@ global `drop_caches`):
 
 `cargo test`, whole root suite: 21.9 and 22.3 s on `main` behaviour, 23.4 and 24.6 s with the
 drop.
+
+Pass 3 added the shape the table lacks, many small segments (509 segments of 64 KiB, 32,000
+records of 1000 bytes, root ext4, release build, three rounds):
+
+| Log | `main` | with the drop |
+|---|---|---|
+| reopened warm | 21 to 25 ms | 84 to 97 ms |
+| opened right after `cp -r` (every page dirty) | 98 to 110 ms | 32 to 36 ms |
+
+So a warm reopen of a many-segment log costs about four times as much, and a restore by copy
+costs less (the call starts the write-back that step 5 then waits for). Add both rows to what
+you measure. The call also runs `lru_add_drain_all` (work on every CPU) for each file that
+keeps a page; say so in the spec's cost paragraph.
 
 Measure and report: the same five rows; the `recovery` bench; wall time of `cargo test`,
 `-p open-wal-replica`, `-p open-wal-replica-harness`; the fuzz smoke for `recovery`, `structure`
@@ -456,6 +534,15 @@ release. It is not a proof.
 
 - The kernel keeps a page that is dirty, under write-back, locked, mapped by any process or
   pinned by a concurrent reader. `open` does not check what was kept.
+  **Measured (pass 3, ext4, 6.18):** with the segment mapped by another process, the prototype
+  behaved exactly as `main`: it reported the failed batch durable, acknowledged two more commits
+  and lost all of them at eviction. State in the spec and the book: no process may `mmap` a
+  segment file of a live log (a backup or tailing tool that maps the files removes this
+  mitigation without any sign).
+- Reading the device at every restart also means a media **read** error in a sealed segment now
+  fails `open` at once, where `main` would have served the page from the cache until eviction.
+- `open` can fail with `FsyncFailed` for a write-back error that happened before it and that
+  nobody had been told about (see "Order", point 1). The next `open` does not.
 - A page dirty at `open` is read from the cache; step 5 then makes it durable or `open` fails.
   For a sealed segment that relies on the kernel reporting a write-back error to a descriptor
   opened after it; another process that calls `fsync` on that file first consumes the report.
@@ -467,6 +554,12 @@ release. It is not a proof.
 - After the failed batch, the device can hold none of it, all of it, or some blocks of it. The
   reopen can therefore report `Clean`, `TruncatedAt` or `StaleBytesCleared`, or fail with
   `TornMidLog` for a batch that was never acknowledged (audit F3, undecided).
+  This matters more after this change than before it: on `main` the same-boot reopen that §12
+  prescribes reads the cache and succeeds; with the drop it reads the device, so a failed batch
+  with a middle block missing (one bad sector under a multi-block batch) makes that reopen fail
+  with `TornMidLog`, every time, although no acknowledged record is lost. A reboot on `main`
+  gives the same result; the drop brings it forward. Not reproduced (the tmpfs fault cannot
+  store a later block and refuse an earlier one). Decision 13.
 
 What an integrator must still do after `FsyncFailed` or `Io` from `commit` or `open`:
 
@@ -534,6 +627,20 @@ reviews, the owner merges.
 9. **The highest file is advised twice** (once per open site). Opening it once and passing the
    descriptor along would change `recover_all`'s shape for no gain.
 10. **Wording: "mitigated, best effort", never "fixed".**
+11. **(new, pass 3) Decisions 1 and 6 are one decision.** Without a sync before the drop, pages
+    that are legitimately dirty at `open` stay cached, so "pages still resident after the drop"
+    is normal and `open` can never check that the drop worked. With `fdatasync`, then drop,
+    then read, nothing should be resident afterwards unless a page is mapped or pinned, and a
+    `mincore` / `cachestat` check becomes meaningful (fail `open`, or report it). The mapped
+    case is not theoretical: P1m shows the mitigation removed entirely by one `mmap` in another
+    process. The kickoff as written builds "drop, read, no check"; confirm that, or ask for the
+    other order (a second sync per segment, K2 / N4 edited, a new contract).
+12. **(new, pass 3) `EPERM` (or any unlisted errno) from a sandbox fails `open`.** Keep it
+    strict (the precedent: the parent fsync tolerated nothing until `EINVAL` was shown on a real
+    file system), or tolerate every errno of an advisory call. No file system tried returns one.
+13. **(new, pass 3) F3 before or after this.** With the drop, the §12 reopen after a failed
+    multi-block commit can end in `TornMidLog` with no way out (the opt-in recovery mode of F3
+    is not built). Merge this first and accept that, or land the F3 mode first.
 
 ## Evidence (drafting agent, 2026-12-25, sandbox: kernel 6.18.44, x86_64, root, no device-mapper)
 
@@ -557,6 +664,12 @@ failed on a LazyFS configuration path and was not investigated); the harness sui
 smoke; MSRV; clippy; P1 as the Rust test this file specifies (the runs used the probe binary and
 shell scripts); P1c with a copy made by Rust code (the runs used `cp`); P1b and P1c on XFS and
 Btrfs; a kernel other than 6.18.
+
+**The scripts were later copied to `docs/research/f1/`.** They hard-code the scratch path, and
+the source of the `probe` binary they call is not in that directory (its modes: `two` = cold
+start, batch A, wait for a line on stdin, batch B, print the result; `one` = open, append one
+1000-byte record, commit; `open` = open and print the report; `SEG` and `N1` from the
+environment). Treat them as a description of what was run, not as something to execute.
 
 ## Critique pass 1 (the drafting agent against its own first draft and the code)
 
@@ -627,3 +740,81 @@ Still open after both passes (nothing in the draft can settle them):
 - Whether `power_pull_workload`'s panic message on a failed `open` shows the errno clearly enough
   for P3 rule 8 (it prints the `Debug` form of the error; check, and add nothing to the workload
   unless needed).
+
+## Critique pass 3 (independent reviewer, 2026-12-25; own worktrees of `f190a8a`, own probe and scripts, kernel 6.18.44, root)
+
+No blocker. `main` has since moved to `1e197db`; `src/wal.rs`, `src/segment.rs`, `src/recovery.rs`
+and `Cargo.toml` are unchanged from `f190a8a` (only test binaries under `src/bin/` differ), so
+the runs below still describe `main`. The defect and the mitigation both reproduce:
+
+- **P1a** (253 + 6 records, two commits after the reopen), ext4: `main` 259 / 260 / 261 then 253
+  after eviction, 14 runs of 14; prototype 253 / 254 / 255 then 255, 14 of 14. XFS and Btrfs:
+  the same numbers, once each way.
+- **P1b**, ext4: `main` 61, `Ok(62)`, `Ok(63)`, then 61 with `…062.wal.discarded` (6 of 6);
+  prototype ends at 63 (6 of 6).
+- **P1c**, ext4: `main` `FsyncFailed`, then `Ok(67)` and `Ok(68)`, then `BadSegmentHeader`;
+  prototype `FsyncFailed`, `BadSegmentHeader`, `BadSegmentHeader`.
+- The two kernel scripts (`t1.py`, `t2.py`) give what the draft says, including the ext4 rewrite
+  that returns 0 and is not on the device.
+- On the prototype: `cargo test` (0 failed), the three strace scripts, `scripts/m8/fsync-fault.sh`,
+  `scripts/lazyfs-gate.sh run` (7 + 4 + 4, which the draft had not run) and
+  `scripts/lazyfs-torn.sh run` (12 of 12).
+- **The drop does not make the LazyFS gates vacuous.** With the call present and the step-5 sync
+  removed, `zeroed_tail_survives_power_loss` fails and K1a to K1d fail with their usual messages
+  (12 against 18, `ContiguityViolation`, 24 against 30, `BadSegmentHeader`). The call is not
+  forwarded to a FUSE daemon.
+
+Majors, all folded in above:
+
+15. **P1c's "the open under the fault must be `FsyncFailed`" is a race on the fixed build.**
+    If write-back fails before `open`, the drop works and the result is `BadSegmentHeader`. ⇒
+    both accepted for the fixed build.
+16. **The fault damages the file system if it lasts.** 45 s under the fault ⇒ ext4 read-only and
+    an unreadable directory. ⇒ `sync` right before the fault, the test switches the fault itself,
+    `INCONCLUSIVE(fs-damaged)`.
+17. **No size on the tmpfs.** ⇒ `size=` required.
+18. **No row or rule for an error swallowed at one site only.** Injection on every call fails at
+    the §8.4 site and never reaches `recover_all`. ⇒ the `when=2` run and two rows.
+19. **The mapped-page limit was a sentence; it is the whole mitigation.** One `mmap` in another
+    process and the prototype equals `main`. ⇒ P1m, the wording in the limits, decision 11.
+20. **Cost was measured on large segments only.** 509 small segments: a warm reopen goes from
+    about 23 ms to about 90 ms. ⇒ rows added.
+
+Smaller, folded in: P1a's verdict must not use `tail_state` (differs by file system in the
+feature build); the stale `FsyncFailed` at the first `open` after a background write-back
+failure; the 4.17 floor for the error report to a new description; media read errors now
+surface at `open`; the F3 consequence stated as a decision; one mutation row can also fail P1c;
+the evidence scripts are not runnable as checked in.
+
+Checked and left as it is:
+
+- No sync before the drop is safe for F1 itself: dirty pages at the reopen, with the fault
+  present, end in `FsyncFailed` on both builds (run). What the other order would add is
+  verifiability (decision 11), not safety.
+- The errno policy: no file system available here returns an error (list under "Errors from
+  the call").
+- The negative-control feature follows `inject_no_dir_fsync` exactly (an empty feature, not in
+  `default`, no workflow uses `--all-features`, no docs.rs `all-features`). Build the two
+  variants into separate target directories or copy the binaries, so a script can never run the
+  wrong one.
+- The replica's `open_seeded` opens the log through `Wal::options()` and compares
+  `durable_lsn` with the seed: a lower recovered value only sets the directory aside more often.
+
+Not verified by pass 3: anything on a hosted runner or a kernel other than 6.18; P2; macOS; P1
+and P3 as the Rust test and the script this file specifies (the runs used a probe binary, shell
+scripts and `strace` by hand); the fuzz smoke, MSRV, clippy and both replica suites on the
+prototype; the five large-segment cost rows; that P1b's `MASKED` outcome exists on any kernel;
+the F3 consequence (reasoned, not run); what a seccomp profile other than Docker's default
+returns.
+
+
+## Designer rulings (2026-12-25)
+
+All thirteen "decisions to confirm" are settled as the kickoff is written:
+
+- 1 to 10: confirmed as drafted.
+- 11: no sync before the drop and no verification of the drop. The mapped-page case is a documented limit (no supported use maps a segment).
+- 12: strict. Only `ENOSYS` and `EOPNOTSUPP` are tolerated; any other errno fails `open` with `Io`. The error text must name `posix_fadvise` so an operator in a restrictive sandbox can tell what failed.
+- 13: F1 merges before the F3 recovery mode. The same-boot reopen that ends in `TornMidLog` after a failed multi-block commit is accepted: it is loud, and the success it replaces was the defect. State it in the spec's limits.
+
+Base: `origin/main` at `1e197db` or later. Branch: `claude/wal-f1-cache-drop`.
