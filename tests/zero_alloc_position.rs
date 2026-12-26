@@ -1,24 +1,33 @@
 //! v7.2 §8.7 / §14.7: `Reader::position` is pure — it performs **zero** heap
 //! allocations, before the first `next`, mid-stream and at the end of log.
 //!
-//! A separate file from `tests/zero_alloc.rs` (which is not edited): the
-//! counting allocator is process-global, and this binary has a single test.
+//! A separate file from `tests/zero_alloc.rs`. The counting allocator counts
+//! only the allocations of the thread that is measuring (thread-local flag and
+//! counter), for the reason given at the top of that file: with a process-wide
+//! counter, an allocation by the test harness's own thread inside the window
+//! was counted too.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use open_wal::{Lsn, Wal, WalConfig};
 
 struct CountingAlloc;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_if_measuring() {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+    }
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ENABLED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count_if_measuring();
         // SAFETY: forwarding to the system allocator with the same layout.
         unsafe { System.alloc(layout) }
     }
@@ -27,9 +36,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ENABLED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count_if_measuring();
         // SAFETY: forwarding to the system allocator with the same pointer/layout.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -39,11 +46,19 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static ALLOC: CountingAlloc = CountingAlloc;
 
 fn measure<T, F: FnOnce() -> T>(f: F) -> (T, usize) {
-    ALLOCS.store(0, Ordering::SeqCst);
-    ENABLED.store(true, Ordering::SeqCst);
+    ALLOCS.with(|n| n.set(0));
+    COUNTING.with(|c| c.set(true));
     let out = f();
-    ENABLED.store(false, Ordering::SeqCst);
-    (out, ALLOCS.load(Ordering::SeqCst))
+    COUNTING.with(|c| c.set(false));
+    (out, ALLOCS.with(Cell::get))
+}
+
+/// The counter is live (see `tests/zero_alloc.rs`).
+#[test]
+fn the_counter_counts_this_threads_allocations() {
+    let (v, n) = measure(|| Vec::<u8>::with_capacity(64));
+    assert_eq!(n, 1, "one allocation inside the window must be counted");
+    std::hint::black_box(&v);
 }
 
 #[test]

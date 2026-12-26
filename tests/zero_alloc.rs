@@ -1,36 +1,55 @@
 //! §14.7 zero-allocation assertion: steady-state `append`+`commit` (no roll)
 //! and `Reader::next` perform **zero** heap allocations after warm-up.
 //!
-//! A counting global allocator gates on an `ENABLED` flag so only the measured
-//! region is counted (setup, `tempfile`, and warm-up allocations are excluded).
-//! `alloc` and `realloc` (buffer growth) both bump the counter.
+//! A counting global allocator counts **only the allocations of the thread
+//! that is measuring**: the on/off flag and the counter are thread-locals of
+//! that thread (`const`-initialized `Cell`s with no destructor, so reading them
+//! inside the allocator neither allocates nor re-enters it). Setup, `tempfile`
+//! and warm-up run with the flag off. `alloc` and `realloc` (buffer growth)
+//! both bump the counter.
 //!
-//! The counter is **process-global**, so the two tests below must not measure
-//! concurrently — `cargo test` runs them on parallel threads, and a sibling's
-//! setup allocations would otherwise be counted inside an open measured window
-//! (notably the `append+commit` window, which spans an `fdatasync`). `SERIAL`
-//! serializes the whole body of each test so only the measuring thread is live
-//! while counting is on. (Thread-id gating inside the allocator is avoided: it
-//! risks reentrancy via `thread::current()`.)
+//! Why per thread. The WAL has no background thread: `append`, `commit` and
+//! `Reader::next` run entirely on the caller's thread, so that thread's count
+//! is the WAL's count. The earlier version of this file used one process-wide
+//! flag and counter, with a mutex around the test bodies. That counted other
+//! threads' allocations made while a window was open, and the mutex did not
+//! prevent it: libtest starts each test on a new thread, and a new thread
+//! allocates before it reaches the test body (std copies the thread's name
+//! into a `Box<str>` when it installs the stack-overflow handler), and the
+//! harness's main thread allocates too. Observed with a backtrace taken at the
+//! first counted allocation: six captures, every one on a thread other than the
+//! measuring one (five in `std::sys::…::thread_start` of a sibling test thread,
+//! one on `main`), none inside `open_wal`. The symptom was a rare
+//! `left: 4, right: 0` (about 1 run in 2000 on an idle machine, more under
+//! load). `allocation_on_another_thread_is_not_counted` below reproduces that
+//! interference deterministically and passes only with per-thread counting;
+//! `the_counter_counts_this_threads_allocations` shows the counter is live.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use open_wal::{Lsn, Wal, WalConfig};
 
 struct CountingAlloc;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-/// Serializes the measured tests so the global counter reflects one thread.
-static SERIAL: Mutex<()> = Mutex::new(());
+thread_local! {
+    /// Counting is on for this thread (set only inside [`measure`]).
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    /// Allocations and reallocations this thread made while `COUNTING` was on.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Called from the allocator. `try_with` so that a thread that is being torn
+/// down (its thread-locals gone) is simply not counted; nothing here allocates.
+fn count_if_measuring() {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+    }
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ENABLED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count_if_measuring();
         // SAFETY: forwarding to the system allocator with the same layout.
         unsafe { System.alloc(layout) }
     }
@@ -39,9 +58,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ENABLED.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        count_if_measuring();
         // SAFETY: forwarding to the system allocator with the same pointer/layout.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -50,14 +67,61 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
 
-/// Run `f` with allocation counting enabled and return the number of
-/// allocations (including reallocations) it performed.
+/// Run `f` with allocation counting enabled **for the calling thread** and
+/// return the number of allocations (including reallocations) that thread
+/// performed inside `f`.
 fn measure<F: FnOnce()>(f: F) -> usize {
-    ALLOCS.store(0, Ordering::SeqCst);
-    ENABLED.store(true, Ordering::SeqCst);
+    ALLOCS.with(|n| n.set(0));
+    COUNTING.with(|c| c.set(true));
     f();
-    ENABLED.store(false, Ordering::SeqCst);
-    ALLOCS.load(Ordering::SeqCst)
+    COUNTING.with(|c| c.set(false));
+    ALLOCS.with(Cell::get)
+}
+
+/// The counter is live: an allocation and a reallocation made by the measuring
+/// thread inside the window are each counted. Without this, a counter that
+/// never counts would make every zero-alloc assertion below pass.
+#[test]
+fn the_counter_counts_this_threads_allocations() {
+    let mut v: Vec<u8> = Vec::new();
+    let one = measure(|| v.reserve_exact(64));
+    assert_eq!(one, 1, "one allocation inside the window must be counted");
+    let grown = measure(|| v.reserve_exact(1 << 16));
+    assert_eq!(grown, 1, "a reallocation inside the window must be counted");
+    let none = measure(|| v.push(1));
+    assert_eq!(none, 0, "a push within capacity does not allocate");
+    std::hint::black_box(&v);
+}
+
+/// The interference that made the zero-alloc tests fail about once in 2000
+/// runs, made deterministic: another thread allocates while this thread's
+/// window is open. It must not be counted (it is not the WAL's allocation; the
+/// WAL runs on the measuring thread only). With one process-wide flag and
+/// counter this test fails with `left: 1` or more.
+#[test]
+fn allocation_on_another_thread_is_not_counted() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = wait, 1 = allocate now, 2 = done.
+    static STEP: AtomicU8 = AtomicU8::new(0);
+    let helper = std::thread::spawn(|| {
+        while STEP.load(Ordering::SeqCst) != 1 {
+            std::hint::spin_loop();
+        }
+        let v: Vec<u8> = Vec::with_capacity(4096);
+        std::hint::black_box(&v);
+        STEP.store(2, Ordering::SeqCst);
+    });
+    let allocs = measure(|| {
+        STEP.store(1, Ordering::SeqCst);
+        while STEP.load(Ordering::SeqCst) != 2 {
+            std::hint::spin_loop();
+        }
+    });
+    helper.join().unwrap();
+    assert_eq!(
+        allocs, 0,
+        "an allocation made by another thread while the window was open was counted"
+    );
 }
 
 fn config() -> WalConfig {
@@ -92,11 +156,6 @@ fn count_wal_files(dir: &std::path::Path) -> usize {
 /// "steady-state, no roll" *enforced*, not assumed, without a segment accessor
 /// (§7.5/§14.7).
 fn assert_steady_state_zero_alloc(payload_len: usize, count: u8) {
-    // Held for the whole body so the sibling tests are not running (and thus not
-    // allocating) while this one measures against the process-global counter.
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let (mut wal, _) = Wal::open(dir.path(), config()).unwrap();
     let batch: Vec<Vec<u8>> = (0..count).map(|i| vec![i; payload_len]).collect();
@@ -149,9 +208,6 @@ fn append_commit_max_record_steady_state_is_zero_alloc() {
 
 #[test]
 fn reader_next_steady_state_is_zero_alloc() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let (mut wal, _) = Wal::open(dir.path(), config()).unwrap();
     let batch = batch();
