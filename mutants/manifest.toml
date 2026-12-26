@@ -4758,3 +4758,37 @@ new = '''
         self.shared.released.store(lsn, Ordering::Release);
         if target != self.slot_buf[i] {
 '''
+
+[[mutant]]
+id = "f1-followup-fadvise-len-file-minus-page"
+origin = "kickoff-P"
+description = "The open-time cache drop passes a length derived from the file size (file size minus one page) instead of 0. With one-page segments that length is 0 and the trace is unchanged; the 64 KiB case of the presence script sees it. (Reviewer's row for PR 76.)"
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-64k]: rule 2: fadvise64 on"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''rustix::fs::fadvise(file, 0, std::num::NonZeroU64::new(file.metadata()?.len().saturating_sub(4096)), rustix::fs::Advice::DontNeed)'''
+
+[[mutant]]
+id = "f1-followup-commit-allocates"
+origin = "kickoff-P"
+description = "`commit` allocates once on the hot path. The zero-alloc gate counts the measuring thread's allocations only; this row shows that it still counts the WAL's."
+package = "open-wal"
+command = "cargo test --test zero_alloc append_commit_steady_state_is_zero_alloc"
+expect = "append+commit must not allocate after warm-up"
+watch = ["tests/zero_alloc.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    pub fn commit(&mut self) -> Result<Lsn> {
+'''
+new = '''
+    pub fn commit(&mut self) -> Result<Lsn> {
+        std::hint::black_box(Vec::<u8>::with_capacity(8));
+'''
