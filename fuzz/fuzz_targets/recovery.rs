@@ -438,7 +438,15 @@ fuzz_target!(|scenario: Scenario| {
                     let now = &after[std::ffi::OsStr::new(&seg_name)];
                     let x = request.offset as usize;
                     assert!(now[..x] == old[..x], "G5: [0, X) of the active segment changed");
-                    assert!(now[x..].iter().all(|&b| b == 0), "G7: [X, segment_size) not zero");
+                    // A fuzzer-written file can be longer than `segment_size`: the
+                    // cut zeroes `[X, segment_size)` and leaves what lies beyond it
+                    // (outside the segment) as it was.
+                    let end = (now.len() as u64).min(seg) as usize;
+                    assert!(now[x..end].iter().all(|&b| b == 0), "G7: [X, segment_size) not zero");
+                    assert!(
+                        now.len() >= old.len() && now[end..] == old[end.min(old.len())..],
+                        "bytes beyond segment_size changed"
+                    );
                 }
                 Err(WalError::SalvageRefused { segment, offset, .. }) => {
                     assert_eq!((*segment, *offset), (request.segment, request.offset));
@@ -470,7 +478,14 @@ fuzz_target!(|scenario: Scenario| {
                 b.keys().collect::<Vec<_>>()
             );
             for (name, bytes) in &a {
-                if before.contains_key(name) && name != std::ffi::OsStr::new("LOCK") {
+                // An incomplete create that this open set aside (§8.4) and
+                // replaced by a cold start is a NEW file under an old name: its
+                // header carries a timestamp, so it is compared by name only,
+                // and the set-aside copy is compared in its place.
+                let mut aside = name.clone();
+                aside.push(".discarded");
+                let recreated = a.contains_key(&aside) && !before.contains_key(&aside);
+                if before.contains_key(name) && name != std::ffi::OsStr::new("LOCK") && !recreated {
                     assert!(b[name] == *bytes, "G3: the request changed the bytes of {name:?}");
                 }
             }
