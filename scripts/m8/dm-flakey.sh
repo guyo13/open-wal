@@ -724,5 +724,5 @@ case "${1:-check}" in
   f1)                shift; cmd_f1 "${1:-ext4}" ;;
   _f1-fault-on)      flakey_fault error_writes ;;
   _f1-fault-off)     flakey_up ;;
-  *)                 die "usage: $0 {check|h3 [fs]|dirfsync-negative [fs]|teardown}" ;;
+  *)                 die "usage: $0 {check|h3 [fs]|dirfsync-negative [fs]|f1 [fs]|teardown}" ;;
 esac
