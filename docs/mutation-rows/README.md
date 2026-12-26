@@ -1,15 +1,18 @@
 # Mutation rows — seed material for the mutation-testing harness (issue #58)
 
-A mutation row is a deliberate bug plus the test that must fail under it. Until issue #58 is
-built, rows are applied by hand: by the implementing agent (table in the PR), and again by the
-reviewer with separate patches. This directory keeps the **reviewer's** patches so the harness
-can start from them instead of re-deriving them.
+A mutation row is a deliberate bug plus the test that must fail under it.
 
-**Status of these files: raw.** They are the scripts as they ran. Each holds
-`(file, old text, new text)` substitutions that must match exactly once. They carry
-scratch-directory paths and were written against the head named below; text may have drifted
-since. Converting them to patch files plus a manifest (`mutation → test that must fail →
-expected message`) is the first job of issue #58.
+**The harness of issue #58 is built.** The rows CI runs are in
+[`mutants/manifest.toml`](../../mutants/manifest.toml); the runner is
+`scripts/mutants/run.py`; how to add or repair a row is in
+[`mutants/README.md`](../../mutants/README.md). New rows go into the manifest, in the same
+PR as the test they prove.
+
+This directory is the **historical record** the manifest was seeded from: the reviewers' and
+implementing agents' scripts as they ran. Each holds `(file, old text, new text)`
+substitutions that had to match exactly once, written against the head named below. They
+carry scratch-directory paths and some no longer apply to today's code; they are not run by
+anything. The manifest's `origin` field and descriptions name the script a row came from.
 
 | File | PR / milestone | Written against | Rows |
 |---|---|---|---|
@@ -60,4 +63,4 @@ them up:
 | reader position used without the cursor check | equivalent (falls back to `reader_from`) | RM3 T18 |
 
 ## Rule for new work
-Every review from RM7 on adds its reviewer patches here in the same commit as the ledger entry.
+A review adds its rows to `mutants/manifest.toml` (see `mutants/README.md`), in the PR under review or in the commit of the ledger entry. Nothing new is added to `seed/`.
