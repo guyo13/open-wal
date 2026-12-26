@@ -2068,8 +2068,11 @@ second harness: the same node binaries, fault proxy, ledgers and validator.
   receiver ⇒ the fd gate; an ordinary replica that never checkpoints ⇒ the disk gate;
   `checkpoint_bound` ignoring `pinned` ⇒ the `archive_lag` round, and rules 4 and 6 and the
   archive check on the stopped directories; release on capture in the shipper ⇒ a boundary's
-  validation; the `inject_ack_before_commit` build ⇒ rule 3 at a boundary after a replica
-  SIGKILL.
+  validation (rule 2, after a primary SIGKILL inside a burst); the
+  `inject_ack_before_commit` build ⇒ rule 3 at a boundary. That build fails at the first
+  boundaries without any kill, because the snapshot is taken as soon as the ACK is on the
+  wire; with the snapshot delayed by 100 ms (an experiment, not kept) it fails rule 3 at the
+  boundary after the first replica SIGKILL, through the crash marker.
 - **Where it runs.** Per PR: `replica — soak smoke (§15.6, RM8b; NOT the gate)` in `ci.yml`,
   90 s on the fixed seed, blocking. Scheduled and by dispatch: `replica-soak.yml` (600 s by
   default on a hosted runner; a gate-length run is dispatched with `seconds ≥ 14400` on the

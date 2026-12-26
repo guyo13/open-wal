@@ -10,7 +10,7 @@
 #   pin_ignored         the archive-lag round ("the pinned archive … was answered RESEED_REQUIRED"),
 #                       then the validator's rules 4 and 6 and the final archive check on the stopped
 #                       directories
-#   release_on_capture  a round boundary's validation (rule 2, R1) or the primary's ERR (rule 6)
+#   release_on_capture  a round boundary's validation (rule 2, R9) after a primary SIGKILL
 #   ack_before_commit   no source edit: the feature build. A round boundary's validation, rule 3:
 #     REPL_SOAK_SECONDS=600 REPL_SOAK_FEATURES=inject_ack_before_commit scripts/replica/soak.sh
 import sys
