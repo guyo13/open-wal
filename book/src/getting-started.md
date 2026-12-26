@@ -182,6 +182,9 @@ match Wal::options().acknowledged_floor(acked).open(dir, config) {
   prefix you already checkpointed away) passes. On an empty directory the
   value compared is `seed - 1`.
 - **It reads what the kernel returns,** like the rest of recovery.
+- **A dangling symlink as the directory** counts as a missing directory: with
+  a floor above `seed - 1` it is refused with `BelowAcknowledgedFloor`, where
+  without a floor `open` fails with an I/O error (`AlreadyExists`).
 - **Restoring an older copy on purpose?** Lower the floor to what that copy is
   meant to hold, or leave it out for that one `open`.
 - **A dry run:** `acknowledged_floor(Lsn(u64::MAX))` never succeeds on a real

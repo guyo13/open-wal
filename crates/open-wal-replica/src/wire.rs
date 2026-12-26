@@ -416,6 +416,13 @@ impl<R: Read> FrameReader<R> {
         &self.inner
     }
 
+    /// The wrapped source, mutably (for a source that carries its own state,
+    /// such as a read timeout). Reading from it directly would lose frame
+    /// alignment.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
     /// Read the next complete frame. Returns `Err(Io(UnexpectedEof))` on a
     /// clean or mid-frame EOF.
     pub fn read_frame(&mut self) -> Result<Frame<'_>> {
@@ -807,6 +814,58 @@ mod tests {
                 payload: b"split across a timeout"
             }
         );
+    }
+
+    /// `FrameReader` passes every error of its source on and keeps what it
+    /// has buffered: `EINTR` like a timeout. Whether an interrupted read is
+    /// retried, and for how long, is decided where the timeout is known
+    /// (`timed::Timed`, which the receiver and the shipper read through).
+    #[test]
+    fn frame_reader_keeps_partial_bytes_across_an_interrupted_read() {
+        struct Interrupting {
+            chunks: Vec<Option<Vec<u8>>>,
+        }
+        impl Read for Interrupting {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.chunks.is_empty() {
+                    return Ok(0);
+                }
+                match self.chunks.remove(0) {
+                    None => Err(io::ErrorKind::Interrupted.into()),
+                    Some(c) => {
+                        out[..c.len()].copy_from_slice(&c);
+                        Ok(c.len())
+                    }
+                }
+            }
+        }
+        let bytes = enc(&Frame::Record {
+            lsn: Lsn(3),
+            payload: b"split by a signal",
+        });
+        let (a, b) = bytes.split_at(9);
+        let mut r = FrameReader::new(
+            Interrupting {
+                chunks: vec![None, Some(a.to_vec()), None, Some(b.to_vec())],
+            },
+            LIM,
+        );
+        let mut interrupted = 0;
+        let frame = loop {
+            match r.read_frame() {
+                Ok(f) => break f,
+                Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::Interrupted => interrupted += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(
+            frame,
+            Frame::Record {
+                lsn: Lsn(3),
+                payload: b"split by a signal"
+            }
+        );
+        assert_eq!(interrupted, 2, "each interrupted read is reported once");
     }
 
     #[test]

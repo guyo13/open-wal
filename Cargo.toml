@@ -41,10 +41,11 @@ exclude = [
 # scripts/ keeps building/testing exactly `open-wal`. The replication companion
 # crate is a member; build it with `-p open-wal-replica` (or `--workspace`).
 # `fuzz/` is a cargo-fuzz crate that declares its own `[workspace]`; excluding it
-# keeps it standalone.
+# keeps it standalone. `crates/open-wal-replica/fuzz/` is the replica's cargo-fuzz
+# crate (RM8a), excluded the same way.
 [workspace]
 members = ["crates/open-wal-replica", "crates/open-wal-replica-harness"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/open-wal-replica/fuzz"]
 
 [features]
 # Test-only NEGATIVE CONTROL for §14.4d (M8): build the writer to deliberately
