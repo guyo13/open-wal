@@ -206,7 +206,7 @@ REPL_SOAK_SECONDS=60 REPL_SOAK_SEED=1 \
   boundary validated.
 - The weights are `soak::WEIGHTS`; a run prints them first. The schedule reproduces from the
   seed as far as timing allows (the faults are the same; where a kill lands is not).
-- A long run needs disk: the archive's log grows by roughly 2 GiB an hour, and the status,
+- A long run needs disk: the archive's log grows by roughly 1.5 GiB an hour, and the status,
   proxy and ledger files by roughly 150 MiB an hour.
 - `REPL_SOAK_FEATURES=inject_ack_before_commit` is the negative control (the run must FAIL
   rule 3). The other falsifiability rows are source edits: `docs/mutation-rows/seed/m_s.py`.

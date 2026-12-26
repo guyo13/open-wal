@@ -20,7 +20,7 @@ name: Replica soak (RM8b)
 # smoke that shows the driver, the monitors and the validator work; it is NOT
 # the gate. To record gate evidence, DISPATCH with `seconds` >= 14400 and
 # `runner: fuzz-rig` (a hosted runner is time-limited and its disk is small:
-# the archive replica's log grows by about 2 GiB an hour). A failure of any
+# the archive replica's log grows by about 1.5 GiB an hour). A failure of any
 # length is a real finding and reds the run. The evidence file is uploaded on
 # every run.
 #

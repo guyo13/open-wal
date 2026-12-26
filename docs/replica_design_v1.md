@@ -2080,7 +2080,7 @@ second harness: the same node binaries, fault proxy, ledgers and validator.
 - **Not covered.** Power loss (the page cache survives every fault here; §15.5, RM7b);
   promotion; a failing `fdatasync`; the first-open crash states of a re-seed (RM7b E3); more
   than one fault at a time.
-- **Cost of a long run.** The archive's log grows by roughly 2 GiB an hour at these settings
+- **Cost of a long run.** The archive's log grows by roughly 1.5 GiB an hour at these settings (718 MiB in a 30-minute run)
   (64 KiB segments), and every start of the archive recovers all of it; the final validation
   reads it twice. The harness's text files (status, proxy, ledger) grow by roughly 150 MiB an
   hour.

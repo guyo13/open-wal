@@ -352,7 +352,7 @@ durability half of R1 is proven by the RM7 LazyFS headline (§15.7.6) — never 
   CI: `replica — soak smoke (§15.6, RM8b; NOT the gate)` in `ci.yml` (per-PR, 90 s, blocking)
   and `replica-soak.yml` (scheduled 600 s; dispatch `seconds ≥ 14400` on the dedicated runner
   for a gate-length run). A long run needs several GiB of disk (the archive grows by roughly
-  2 GiB an hour). If a run FAILs, it is a finding: keep the run directory, do not rerun until
+  1.5 GiB an hour). If a run FAILs, it is a finding: keep the run directory, do not rerun until
   it is understood.
 
 ---
@@ -1463,3 +1463,29 @@ underspecified, flag it and propose a fix — do not silently diverge.
   after the `ring.rs` fast-path change (table above).
 - **WAL dependency:** v7 (#52), v7.1 (#54), v7.2 (#56) all on `main`.
 - Still tracked: the 0.3.0 commit must bump this crate's `open-wal` requirement to `"0.3"`.
+- **RM8b (2026-12-26, kickoff S): the soak is BUILT; its release gate has NOT been run.** On
+  a PR branch (`claude/replica-rm8b-soak`), awaiting designer review and owner merge.
+  - **What:** `tests/soak.rs` and `src/soak.rs` of the harness crate, `scripts/replica/soak.sh`,
+    the per-PR smoke job and `replica-soak.yml`; spec §15.8.2 (as built) and §15.6 (the gate).
+    No change to this crate's `src/` or to the WAL's `src/`.
+  - **Additive harness changes:** `repl_primary` control lines `unquiesce`, `burst <n>`,
+    `checkpoint`; `repl_replica --checkpoint-keep`; `validate_with` / `Options::may_checkpoint`;
+    `Cluster::{pid, exited, crash_marker, trim_history, start_deadline}`. `validate` and every
+    existing test are unchanged.
+  - **Measured here (one sandbox, ext4 on a virtual disk, dev build; not the gate):** a
+    30-minute run on the default seed at `18cd330`: 1,986 rounds (66 a minute), all PASS, 0
+    INCONCLUSIVE; 52 re-seeds, 42 archive-lag rounds, 248 replica kills, 168 primary kills;
+    highest LSN 2,681,363; no descriptor or thread growth in any process, at most 2.2 MiB of
+    resident growth; the primary's directory one segment after every boundary checkpoint, the
+    ordinary replicas' at most 10.0 MiB (gate 32 MiB), the archive's 718 MiB; an archive start
+    took 8 ms at first and 6.8 s at the end. The smoke (90 s) passed ten times in a row.
+  - **Falsifiability (each applied, a 600 s run observed to FAIL, reverted;
+    `docs/mutation-rows/seed/m_s.py`):** fd leak per session ⇒ fd gate after 6 s; a replica
+    that never checkpoints ⇒ disk gate after 352 s; `pinned` ignored ⇒ the `archive_lag` round
+    after 5 s (rules 4 and 6 and the archive check on the stopped directories); release on
+    capture ⇒ rule 2 at a boundary after 6 s; `inject_ack_before_commit` ⇒ rule 3 at the third
+    boundary.
+  - **Known cost of a long run (not measured beyond 30 minutes):** the archive grows by
+    about 1.5 GiB an hour and every start of it recovers the whole log (twice per archive
+    kill: the crash marker, then the node), so archive-kill rounds get slower with time; the
+    validator reads the whole ledger at every boundary (130 ms mean at 30 minutes, rising).
