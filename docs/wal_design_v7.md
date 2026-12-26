@@ -785,7 +785,7 @@ For each record:
         - `batch_index = 0`: **refuse** with `NoBatchInformation { lsn(Q), offset(Q) }`;
         - `batch_index = 65535` and `lsn(Q) − 65534 > e`: **refuse** with `NoBatchInformation { lsn(Q), offset(Q) }` (a saturated index is a bound; here the bound does not decide);
         - `batch_index` in `1..=65534` and `batch_first(Q) > e`: **refuse** with `AcknowledgedDataFollows { lsn(Q), offset(Q) }`;
-        - otherwise count Q: `valid_dropped += 1`, `last_valid_dropped = lsn(Q)`.
+        - otherwise count Q: `valid_dropped += 1`, `last_valid_dropped = max(last_valid_dropped, lsn(Q))` (the highest counted LSN, not the last one counted: a plausible frame inside a payload can be counted before a real record with a lower LSN).
 
         Then move to the offset right after Q's frame. If Q's LSN is `u64::MAX` the walk stops there (Q was judged like any other record; no LSN follows it). Otherwise the walk continues while that offset holds a valid, plausible record whose LSN is `lsn(Q) + 1`. When the walk stops, set `y` to the offset where it stopped (**not** 8 past it) and go to 1.
    - **Accept** yields the result "cut at X": `durable_lsn = e − 1`, write offset X, and `TailState::Salvaged { segment_base, offset: X, first_dropped: e, last_valid_dropped, valid_dropped, evidence_seq }`. When nothing was counted, `valid_dropped = 0` and `last_valid_dropped = e − 1`. `evidence_seq` is filled in by `open` (§8.1.1 step 4). The scan itself writes nothing; the evidence step, the zero write and the sync are §8.1.1 step 6.
