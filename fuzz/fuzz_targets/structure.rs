@@ -16,21 +16,83 @@
 //! - **D11** bounded/total: never panics; the forward scan stays within
 //!   `scan_bound` (asserted around the production `open`).
 //!
+//! ## Kickoff Q2 (C14): damaged ranges and the salvage verdict
+//!
+//! After the one localized mutation the target may also **damage up to four
+//! byte ranges** of the record region (flip, zero or fill, across record
+//! boundaries). The strict `open` is then checked against a small model of
+//! §8.2 the target derives from the image it built (dense walk, all-zero
+//! header ⇒ clean end, invalid record ⇒ `TornMidLog` iff a valid frame with
+//! `lsn >= e` starts in the forward-scan window, else a torn tail).
+//!
+//! When the strict `open` returns `TornMidLog { segment, offset }` the target
+//! passes a [`Salvage`] request built from that error, with a fuzzer-chosen
+//! floor (0 or a value around the cut), and asserts the verdict against the
+//! **batch layout it built** (§8.2 step 5a; G4, G5, G8, G9, G12):
+//!
+//! - accepted ⇒ `durable_lsn = e − 1`, `TailState::Salvaged` with
+//!   `first_dropped = e`, the replay is the byte-identical dense prefix, the
+//!   evidence file equals the pre-salvage tail, the reopen is `Clean`, and —
+//!   the safety property — **no fully intact record of a later batch than
+//!   `e`'s existed after the damage**;
+//! - `SalvageRefused` ⇒ nothing changed, a strict `open` returns the same
+//!   `TornMidLog`, and `AcknowledgedDataFollows` names a record that is intact
+//!   and of a later batch (the first such record);
+//! - `BelowAcknowledgedFloor` ⇒ the floor is above `e − 1`, nothing changed.
+//!
+//! **Frames inside payloads.** Payloads are fuzzer bytes, and libFuzzer can
+//! copy a computed CRC into its input, so a payload can hold a CRC-valid
+//! frame. The target lists every valid frame at an 8-aligned offset of the
+//! damaged image. If each of them is an untouched record it built (the
+//! *clean* case, nearly every input) the sharp verdict above is asserted. If
+//! not, only what the bytes prove is asserted: a refusal must name an offset
+//! at which a CRC-valid frame with the stated property really sits.
+//!
+//! The coverage scan's budget probe (`salvage_probe_peak <= SALVAGE_BUDGET +
+//! 1`) is asserted around every `open` that carries a request.
+//!
 //! Because *this code* builds the valid frames (correct CRCs via the `fuzzing`
 //! generators), the fuzzer only supplies the scenario shape — so the classifier
 //! states a blind byte fuzzer can't reach are hit on every run.
 
 #![no_main]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use open_wal::{Lsn, TailState, Wal, WalConfig, WalError};
+use open_wal::{Lsn, Salvage, SalvageRefusal, TailState, Wal, WalConfig, WalError};
 
 const HEADER_SIZE: usize = 64;
 const RECORD_HEADER_SIZE: usize = 20;
 const REC_TYPE_OFF: usize = 16;
+/// The most records one scenario builds.
+const MAX_RECS: usize = 12;
+/// The most damaged ranges one scenario applies.
+const MAX_RANGES: usize = 4;
+
+/// What a damaged range does to its bytes.
+#[derive(Arbitrary, Debug, Clone, Copy)]
+enum DamageKind {
+    /// XOR every byte with `0xFF` (always changes it).
+    Flip,
+    /// Zero the range (a lost block of a pre-allocated segment).
+    Zero,
+    /// Overwrite with one byte value.
+    Fill(u8),
+}
+
+/// One damaged range of the record region `[64, end of records)`.
+#[derive(Arbitrary, Debug, Clone, Copy)]
+struct Damage {
+    /// Reduced modulo the record region's length.
+    start: u16,
+    /// Reduced to `1..=256`, clipped to the end of the record region.
+    len: u16,
+    kind: DamageKind,
+}
 
 /// The localized mutation applied to one record.
 #[derive(Arbitrary, Debug, Clone, Copy)]
@@ -83,15 +145,21 @@ struct Scenario {
     /// a commit batch (record 0 always is). Each record is built with the
     /// `batch_index` a writer would have given it under that layout.
     batch_cuts: u8,
+    /// The cuts for records 8..16 (same meaning as `batch_cuts`).
+    more_cuts: u8,
+    /// Kickoff Q2 (C14): ranges damaged after the localized mutation.
+    ranges: Vec<Damage>,
+    /// Selects the floor of the salvage request: 0, or a value around the cut.
+    floor_sel: u8,
 }
 
 /// The `batch_index` of each of `n` records under the layout `cuts`: the
 /// 1-based position in its batch. Also returns each record's batch number.
-fn batch_layout(n: usize, cuts: u8) -> Vec<(u16, usize)> {
+fn batch_layout(n: usize, cuts: u16) -> Vec<(u16, usize)> {
     let mut out = Vec::with_capacity(n);
     let (mut pos, mut batch) = (0u16, 0usize);
     for i in 0..n {
-        if i > 0 && cuts & (1 << (i % 8)) != 0 {
+        if i > 0 && cuts & (1 << (i % 16)) != 0 {
             pos = 0;
             batch += 1;
         }
@@ -125,14 +193,15 @@ fuzz_target!(|s: Scenario| {
     // base in [1, 1<<40] so base + n never overflows and the header accepts it.
     let base = (s.base % (1u64 << 40)) + 1;
 
-    // ---- build a valid dense segment: header + up to 6 records ----
+    // ---- build a valid dense segment: header + up to MAX_RECS records ----
     let payload_cap = (max_record_size as usize).min(64);
     let mut bytes = open_wal::fuzzing::segment_header_bytes(base);
     // (offset, framed, payload_len) per record, and the original (lsn, payload).
     let mut recs: Vec<(usize, usize, usize)> = Vec::new();
     let mut origs: Vec<Vec<u8>> = Vec::new();
-    let layout = batch_layout(6, s.batch_cuts);
-    for raw in s.payloads.iter().take(6) {
+    let cuts = u16::from(s.batch_cuts) | (u16::from(s.more_cuts) << 8);
+    let layout = batch_layout(MAX_RECS, cuts);
+    for raw in s.payloads.iter().take(MAX_RECS) {
         let plen = raw.len().min(payload_cap);
         let off = bytes.len();
         if off + framed_size(plen) > seg as usize {
@@ -145,10 +214,19 @@ fuzz_target!(|s: Scenario| {
             layout[recs.len()].0,
             &raw[..plen],
         );
+        // The accessor reads back the index the generator was asked to write.
+        assert_eq!(
+            open_wal::fuzzing::record_batch_index(&bytes[off..]),
+            Some(layout[recs.len()].0),
+            "record_batch_index disagrees with the index the record was built with"
+        );
         recs.push((off, framed, plen));
         origs.push(raw[..plen].to_vec());
     }
     let n = recs.len();
+    let rec_end = bytes.len();
+    // The image as built: the reference for "this record is fully intact".
+    let pristine = bytes.clone();
 
     // ---- apply one localized mutation in the record region ----
     let mut mutated_index: Option<usize> = None;
@@ -158,6 +236,27 @@ fuzz_target!(|s: Scenario| {
         apply_mutation(&mut bytes, s.mutation, off, framed, plen, s.byte_sel);
         mutated_index = Some(m);
     }
+
+    // ---- Q2 (C14): damage up to MAX_RANGES ranges of the record region ----
+    let mut ranged = false;
+    if rec_end > HEADER_SIZE {
+        let region = rec_end - HEADER_SIZE;
+        for d in s.ranges.iter().take(MAX_RANGES) {
+            let start = HEADER_SIZE + (d.start as usize) % region;
+            let end = (start + 1 + (d.len as usize) % 256).min(rec_end);
+            for b in &mut bytes[start..end] {
+                *b = match d.kind {
+                    DamageKind::Flip => *b ^ 0xFF,
+                    DamageKind::Zero => 0,
+                    DamageKind::Fill(v) => v,
+                };
+            }
+            ranged = true;
+        }
+    }
+    // The pre-Q2 oracle (one localized mutation, nothing else) stays as it was
+    // for every input without a damaged range.
+    let legacy_only = !ranged;
 
     // Optional trailing zero bytes (a partial sentinel region after the records).
     bytes.extend(std::iter::repeat(0u8).take(s.trailing_zeros as usize));
@@ -172,13 +271,22 @@ fuzz_target!(|s: Scenario| {
         return;
     }
 
+    // What §8.2 says about this image, derived by the target (not by `src/`).
+    let model = strict_model(&bytes, base, cfg);
+
     open_wal::fuzzing::scan_probe_reset();
+    open_wal::fuzzing::salvage_probe_reset();
     let res = Wal::open(dir.path(), cfg);
     let peak = open_wal::fuzzing::scan_probe_peak();
     assert!(
         peak <= open_wal::fuzzing::scan_bound(cfg.max_record_size),
         "forward scan exceeded bound: peak {peak} > {}",
         open_wal::fuzzing::scan_bound(cfg.max_record_size)
+    );
+    assert_eq!(
+        open_wal::fuzzing::salvage_probe_peak(),
+        0,
+        "G1: an open without a request ran the coverage scan"
     );
 
     match res {
@@ -196,12 +304,51 @@ fuzz_target!(|s: Scenario| {
             let replay = replay(&wal);
             check_dense_prefix(&replay, base, report.durable_lsn.0, &origs);
 
+            // The strict model: where the log ends and how the tail is reported.
+            match model {
+                Model::CleanEnd { x, k, first_stale } => {
+                    assert_eq!(report.durable_lsn.0, k, "model: clean end at {x}, durable_lsn wrong");
+                    let want = match first_stale {
+                        None => TailState::Clean,
+                        Some(first_stale) => TailState::StaleBytesCleared {
+                            segment_base: Lsn(base),
+                            offset: x,
+                            first_stale,
+                        },
+                    };
+                    assert_eq!(report.tail_state, want, "model: clean end at {x}, tail state wrong");
+                }
+                Model::Invalid { x, e, scan_hit } => {
+                    assert!(
+                        !scan_hit,
+                        "D5: an invalid record at {x} with a valid record (lsn >= {e}) in the \
+                         forward-scan window returned Ok (silent truncation!)"
+                    );
+                    assert_eq!(report.durable_lsn.0, e - 1, "D4: torn-tail durable_lsn wrong");
+                    assert_eq!(
+                        report.tail_state,
+                        TailState::TruncatedAt {
+                            segment_base: Lsn(base),
+                            offset: x,
+                        },
+                        "D4: torn tail at {x} not reported as truncated there"
+                    );
+                }
+            }
+
             // F3 builds a valid dense segment and applies one localized mutation:
             // nothing non-zero can follow a clean end, so the report of kickoff N
-            // must never be raised here.
+            // must never be raised here. (A zeroed range can produce it: only
+            // asserted for inputs without a damaged range.)
             assert!(
-                !matches!(report.tail_state, TailState::StaleBytesCleared { .. }),
+                !(legacy_only && matches!(report.tail_state, TailState::StaleBytesCleared { .. })),
                 "stale bytes reported for a dense segment with one localized mutation: {:?}",
+                report.tail_state
+            );
+            // No request was passed: a salvage report is an oracle failure.
+            assert!(
+                !matches!(report.tail_state, TailState::Salvaged { .. }),
+                "G1/G3: open without a request reported a salvage: {:?}",
                 report.tail_state
             );
             // Idempotence + durable zeroing (D7/D10): reopen must succeed, agree on
@@ -219,7 +366,7 @@ fuzz_target!(|s: Scenario| {
             // Ok can ONLY be the LAST record (interior corruption is fatal and is
             // handled in the Err arm); it must be a torn-tail truncation at its
             // offset (D4/D5).
-            if let Some(m) = mutated_index {
+            if let (Some(m), true) = (mutated_index, legacy_only) {
                 let (off_m, _, _) = recs[m];
                 assert!(s.mutation.invalidates());
                 assert_eq!(m, n - 1, "D5: interior corruption returned Ok (silent truncation!)");
@@ -239,6 +386,10 @@ fuzz_target!(|s: Scenario| {
                     TailState::StaleBytesCleared { .. } => {
                         panic!("D4: corrupt last record reported as stale bytes after a clean end")
                     }
+                    // No request is passed on this path.
+                    TailState::Salvaged { .. } => {
+                        panic!("G1/G3: corrupt last record reported as salvaged without a request")
+                    }
                 }
             }
         }
@@ -253,13 +404,375 @@ fuzz_target!(|s: Scenario| {
                 ),
                 "unexpected error kind: {e:?}"
             );
-            match mutated_index {
-                Some(m) if s.mutation.invalidates() && m < n - 1 => { /* expected D5 */ }
-                _ => panic!("D5: open errored without an interior corruption (m={mutated_index:?}, mutation={:?}, n={n})", s.mutation),
+            if legacy_only {
+                match mutated_index {
+                    Some(m) if s.mutation.invalidates() && m < n - 1 => { /* expected D5 */ }
+                    _ => panic!("D5: open errored without an interior corruption (m={mutated_index:?}, mutation={:?}, n={n})", s.mutation),
+                }
             }
+            // The strict model names the exact error.
+            let Model::Invalid { x, e: first_bad, scan_hit: true } = model else {
+                panic!("D5: open returned {e:?} but the image's model is {model:?}");
+            };
+            let WalError::TornMidLog { segment, offset } = e else {
+                panic!("an active segment below u64::MAX must fail with TornMidLog, got {e:?}");
+            };
+            assert_eq!((segment, offset), (Lsn(base), x), "TornMidLog coordinates");
+            // A failed open wrote nothing (Q1: decide first, write second).
+            assert_eq!(fs::read(&path).ok().as_deref(), Some(&bytes[..]), "a failed open changed the segment");
+
+            // ---- Q2 (C14): the salvage verdict against the batch layout ----
+            let built = Built {
+                base,
+                recs: &recs,
+                origs: &origs,
+                layout: &layout,
+                pristine: &pristine,
+            };
+            salvage_phase(dir.path(), cfg, &built, &bytes, x, first_bad, s.floor_sel);
         }
     }
 });
+
+/// What §8.2 does with a single active segment image, derived from the bytes
+/// by the target: the dense walk from offset 64 ends either on a clean end or
+/// on an invalid record.
+#[derive(Debug, Clone, Copy)]
+enum Model {
+    /// An all-zero header (or the end of the segment) at `x`; the log ends at
+    /// LSN `k`. `first_stale`: the first non-zero byte of `[x, file end)`.
+    CleanEnd { x: u64, k: u64, first_stale: Option<u64> },
+    /// An invalid record at `x` where LSN `e` was expected. `scan_hit`: a valid
+    /// frame with `lsn >= e` starts at an 8-aligned offset of the forward-scan
+    /// window `[x + 8, x + 8 + scan_bound]` (⇒ `TornMidLog`; else a torn tail).
+    Invalid { x: u64, e: u64, scan_hit: bool },
+}
+
+/// A valid record frame found in an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    off: u64,
+    lsn: u64,
+    idx: u16,
+    framed: u64,
+}
+
+/// The valid record frame at `p` of `img`, if any (§5.3 as `recovery` reads
+/// it: length bound, the frame inside the segment and inside the file, CRC over
+/// `[4, framed)`, `rec_type == 1`). Written from the spec; calls no parse code
+/// of the crate (only the CRC primitive).
+fn frame_at(img: &[u8], p: usize, cfg: WalConfig) -> Option<Frame> {
+    let seg = cfg.segment_size as usize;
+    if p + RECORD_HEADER_SIZE > img.len() || p + RECORD_HEADER_SIZE > seg {
+        return None;
+    }
+    let h = &img[p..];
+    let length = u32::from_le_bytes(h[4..8].try_into().unwrap());
+    if length > cfg.max_record_size {
+        return None;
+    }
+    let framed = framed_size(length as usize);
+    if p + framed > seg || p + framed > img.len() {
+        return None;
+    }
+    if open_wal::crc32c(&h[4..framed]) != u32::from_le_bytes(h[0..4].try_into().unwrap()) {
+        return None;
+    }
+    if h[REC_TYPE_OFF] != 1 {
+        return None;
+    }
+    Some(Frame {
+        off: p as u64,
+        lsn: u64::from_le_bytes(h[8..16].try_into().unwrap()),
+        idx: u16::from_le_bytes(h[18..20].try_into().unwrap()),
+        framed: framed as u64,
+    })
+}
+
+/// Every valid frame at an 8-aligned offset `>= 64` of `img`.
+fn valid_frames(img: &[u8], cfg: WalConfig) -> Vec<Frame> {
+    (HEADER_SIZE..img.len())
+        .step_by(8)
+        .filter_map(|p| frame_at(img, p, cfg))
+        .collect()
+}
+
+fn strict_model(img: &[u8], base: u64, cfg: WalConfig) -> Model {
+    let seg = cfg.segment_size as usize;
+    let mut p = HEADER_SIZE;
+    let mut expected = base;
+    loop {
+        let clean = |p: usize| Model::CleanEnd {
+            x: p as u64,
+            k: expected - 1,
+            first_stale: img.get(p..).and_then(|t| t.iter().position(|&b| b != 0)).map(|i| (p + i) as u64),
+        };
+        if seg - p < RECORD_HEADER_SIZE {
+            return clean(p);
+        }
+        // A header the file does not hold in full is a short read: invalid.
+        if p + RECORD_HEADER_SIZE <= img.len() && img[p..p + RECORD_HEADER_SIZE].iter().all(|&b| b == 0) {
+            return clean(p);
+        }
+        match frame_at(img, p, cfg) {
+            Some(f) if f.lsn == expected => {
+                p += f.framed as usize;
+                expected += 1;
+            }
+            _ => {
+                let x = p as u64;
+                let lo = x + 8;
+                let hi = lo + open_wal::fuzzing::scan_bound(cfg.max_record_size);
+                let scan_hit = valid_frames(img, cfg)
+                    .iter()
+                    .any(|f| f.off >= lo && f.off <= hi && f.lsn >= expected);
+                return Model::Invalid { x, e: expected, scan_hit };
+            }
+        }
+    }
+}
+
+/// The segment as the target built it, before any damage.
+struct Built<'a> {
+    base: u64,
+    recs: &'a [(usize, usize, usize)],
+    origs: &'a [Vec<u8>],
+    layout: &'a [(u16, usize)],
+    pristine: &'a [u8],
+}
+
+/// Name → content of every file in `dir`.
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(dir).expect("read_dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        out.insert(name, fs::read(entry.path()).expect("read file"));
+    }
+    out
+}
+
+/// Pass a request built from the strict `TornMidLog { segment: base, offset:
+/// x }` (expected LSN `e`) and assert the verdict against the batch layout.
+/// `img` is the segment file as the strict `open` found (and left) it.
+fn salvage_phase(
+    dir: &Path,
+    cfg: WalConfig,
+    built: &Built<'_>,
+    img: &[u8],
+    x: u64,
+    e: u64,
+    floor_sel: u8,
+) {
+    let base = built.base;
+    let k = e - 1;
+    // The floor: none, or a value around the cut (`k` is accepted, above is not).
+    let floor = match floor_sel % 6 {
+        0 | 1 => 0,
+        2 => k,
+        3 => k + 1,
+        4 => k.saturating_sub(1),
+        _ => e + 1,
+    };
+
+    // ---- what the image holds after the damage, from the bytes ----
+    let frames = valid_frames(img, cfg);
+    // Records the target built whose every byte survived, by index.
+    let intact: Vec<usize> = (0..built.recs.len())
+        .filter(|&i| {
+            let (off, framed, _) = built.recs[i];
+            img[off..off + framed] == built.pristine[off..off + framed]
+        })
+        .collect();
+    let rec_at = |off: u64| intact.iter().copied().find(|&i| built.recs[i].0 as u64 == off);
+    // The clean case: every valid frame of the image is an untouched record of
+    // the target (no frame inside a payload, none made by the damage), and the
+    // damage starts at one of the target's records.
+    let e_idx = built.recs.iter().position(|r| r.0 as u64 == x);
+    let clean = e_idx.is_some_and(|i| base + i as u64 == e) && frames.iter().all(|f| rec_at(f.off).is_some());
+    // Intact records after the damage, and those of a later batch than `e`'s.
+    let after: Vec<usize> = intact.iter().copied().filter(|&i| built.recs[i].0 as u64 > x).collect();
+    let later: Vec<usize> = match e_idx {
+        Some(ei) => after.iter().copied().filter(|&i| built.layout[i].1 > built.layout[ei].1).collect(),
+        None => Vec::new(),
+    };
+    // §5.3: what a frame's index says about its batch, relative to `e`.
+    let later_batch = |f: &Frame| (1..=65_534).contains(&f.idx) && f.lsn.saturating_sub(u64::from(f.idx) - 1) > e;
+    let no_info = |f: &Frame| f.idx == 0 || (f.idx == 65_535 && f.lsn.saturating_sub(65_534) > e);
+
+    let before = snapshot(dir);
+    let reopen_strict_is_same = || match Wal::open(dir, cfg) {
+        Err(WalError::TornMidLog { segment, offset }) => {
+            assert_eq!((segment, offset), (Lsn(base), x), "C6: the strict open after a refusal moved");
+        }
+        other => panic!("C6: after a refused salvage a strict open must return the same TornMidLog, got {:?}", other.map(|(_, r)| r)),
+    };
+
+    open_wal::fuzzing::scan_probe_reset();
+    open_wal::fuzzing::salvage_probe_reset();
+    let res = Wal::options()
+        .salvage(Salvage {
+            segment: Lsn(base),
+            offset: x,
+            acknowledged_floor: Lsn(floor),
+        })
+        .open(dir, cfg);
+    assert!(
+        open_wal::fuzzing::scan_probe_peak() <= open_wal::fuzzing::scan_bound(cfg.max_record_size),
+        "forward scan exceeded bound (salvaging open)"
+    );
+    let units = open_wal::fuzzing::salvage_probe_peak();
+    assert!(
+        units <= open_wal::fuzzing::SALVAGE_BUDGET + 1,
+        "coverage scan charged {units} units, budget {}",
+        open_wal::fuzzing::SALVAGE_BUDGET
+    );
+
+    match res {
+        // (i) accepted.
+        Ok((wal, report)) => {
+            assert!(floor <= k, "G-floor: salvage accepted below the floor {floor} (durable {k})");
+            assert_eq!(report.durable_lsn.0, k, "G5: a salvage must end the log at e - 1");
+            assert_eq!(report.oldest_lsn, Lsn(base));
+            let TailState::Salvaged {
+                segment_base,
+                offset,
+                first_dropped,
+                last_valid_dropped,
+                valid_dropped,
+                evidence_seq,
+            } = report.tail_state
+            else {
+                panic!("G8: an accepted salvage must report Salvaged, got {:?}", report.tail_state);
+            };
+            assert_eq!((segment_base, offset, first_dropped), (Lsn(base), x, Lsn(e)), "G8: Salvaged fields");
+            assert_eq!(evidence_seq, 0, "the first evidence file of a directory is number 0");
+
+            // G12 / G4, the safety property: no fully intact record of a later
+            // batch than e's existed after the damage in the image we built.
+            if clean {
+                assert!(
+                    later.is_empty(),
+                    "G12/G4: salvage ACCEPTED at offset {x} (e = {e}) although record(s) {:?} \
+                     (LSN base + i) are fully intact after the damage and belong to a later \
+                     commit batch than e's: acknowledged data was cut",
+                    later
+                );
+                // Every intact record after the damage was removed and counted.
+                assert_eq!(valid_dropped, after.len() as u64, "Salvaged.valid_dropped");
+                let last = after.iter().map(|&i| base + i as u64).max().unwrap_or(k);
+                assert_eq!(last_valid_dropped, Lsn(last), "Salvaged.last_valid_dropped");
+            }
+
+            // G5: the replay is the byte-identical dense prefix base..=e-1.
+            check_dense_prefix(&replay(&wal), base, k, built.origs);
+
+            // G6: the evidence file holds exactly the tail as this open found it.
+            let seg_name = format!("{base:020}.wal");
+            let ev_name = format!("{seg_name}.salvaged.{x:020}.0");
+            let now = snapshot(dir);
+            let evidence = now.get(&ev_name).unwrap_or_else(|| {
+                panic!("G6: no evidence file {ev_name} after an accepted salvage; directory: {:?}", now.keys().collect::<Vec<_>>())
+            });
+            assert!(
+                evidence[..] == img[x as usize..],
+                "G6: the evidence file differs from the pre-salvage tail [{x}, {})",
+                img.len()
+            );
+            let mut names: Vec<&str> = now.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            let mut want = vec!["LOCK", seg_name.as_str(), ev_name.as_str()];
+            want.sort_unstable();
+            assert_eq!(names, want, "an accepted salvage left unexpected files");
+            // G5 / G7: [0, X) unchanged, [X, segment_size) zero.
+            let seg_now = &now[&seg_name];
+            assert_eq!(seg_now.len() as u64, cfg.segment_size, "the active segment is not segment_size long");
+            assert!(seg_now[..x as usize] == img[..x as usize], "G5: [0, X) of the active segment changed");
+            assert!(seg_now[x as usize..].iter().all(|&b| b == 0), "G7: [X, segment_size) is not zero");
+
+            // G9: the next open without options is Clean with the same durable_lsn.
+            drop(wal);
+            let (wal2, report2) = Wal::open(dir, cfg).expect("G9: reopen after a salvage");
+            assert_eq!(report2.durable_lsn, report.durable_lsn, "G9: durable changed on reopen");
+            assert_eq!(report2.oldest_lsn, report.oldest_lsn, "G9: oldest changed on reopen");
+            assert_eq!(report2.tail_state, TailState::Clean, "G9: reopen after a salvage not Clean");
+            check_dense_prefix(&replay(&wal2), base, k, built.origs);
+            assert!(
+                fs::read(dir.join(&ev_name)).ok().as_deref() == Some(&img[x as usize..]),
+                "the evidence file changed on the reopen"
+            );
+        }
+        // (ii) refused by the coverage scan: no trace, and the reason is true.
+        Err(WalError::SalvageRefused { segment, offset, reason }) => {
+            assert_eq!((segment, offset), (Lsn(base), x), "SalvageRefused coordinates");
+            let now = snapshot(dir);
+            assert!(before == now, "C6: a refused salvage changed the directory: {:?} -> {:?}", before.keys().collect::<Vec<_>>(), now.keys().collect::<Vec<_>>());
+            match reason {
+                SalvageRefusal::AcknowledgedDataFollows { lsn, offset: at } => {
+                    // From the bytes: a CRC-valid frame with that LSN really
+                    // sits there, after the damage, and its index puts the
+                    // start of its batch above e.
+                    let f = frames.iter().find(|f| f.off == at && f.lsn == lsn.0).unwrap_or_else(|| {
+                        panic!("AcknowledgedDataFollows names LSN {lsn:?} at offset {at}, where the image holds no such valid frame")
+                    });
+                    assert!(at > x, "AcknowledgedDataFollows names an offset not after the damage");
+                    assert!(later_batch(f), "AcknowledgedDataFollows names {f:?}, which is not of a later batch than e = {e}");
+                    if clean {
+                        // The record the target knows: intact, of a later batch
+                        // than e's in the layout, and the first such record.
+                        let i = rec_at(at).expect("clean: every valid frame is an intact record");
+                        assert_eq!(lsn.0, base + i as u64);
+                        assert_eq!(
+                            later.first(),
+                            Some(&i),
+                            "AcknowledgedDataFollows names record {i}; the intact later-batch records are {later:?}"
+                        );
+                    }
+                }
+                SalvageRefusal::NoBatchInformation { lsn, offset: at } => {
+                    let f = frames.iter().find(|f| f.off == at && f.lsn == lsn.0).unwrap_or_else(|| {
+                        panic!("NoBatchInformation names LSN {lsn:?} at offset {at}, where the image holds no such valid frame")
+                    });
+                    assert!(at > x && no_info(f), "NoBatchInformation names {f:?}, whose index is usable (e = {e})");
+                    // Every record the target built carries an exact index.
+                    assert!(!clean, "NoBatchInformation for an image whose only valid frames are indexed records: {f:?}");
+                }
+                SalvageRefusal::TooDamaged => {
+                    // Nine charged units; the probe saw the ninth.
+                    assert_eq!(units, open_wal::fuzzing::SALVAGE_BUDGET + 1, "TooDamaged without the ninth unit");
+                }
+                other => panic!("unknown SalvageRefusal {other:?}"),
+            }
+            if clean && later.is_empty() {
+                assert!(
+                    matches!(reason, SalvageRefusal::TooDamaged),
+                    "salvage refused with {reason:?} although every intact record after the damage \
+                     belongs to e's batch (after = {after:?})"
+                );
+            }
+            reopen_strict_is_same();
+            assert!(before == snapshot(dir), "the strict open after a refusal changed the directory");
+        }
+        // (iii) accepted by the scan, refused by the floor: no trace.
+        Err(WalError::BelowAcknowledgedFloor { floor: f, recovered, tail_state }) => {
+            assert_eq!(f, Lsn(floor), "BelowAcknowledgedFloor.floor");
+            assert_eq!(recovered, Lsn(k), "BelowAcknowledgedFloor.recovered must be e - 1");
+            assert!(floor > k, "BelowAcknowledgedFloor although the floor {floor} is not above e - 1 = {k}");
+            assert!(
+                matches!(tail_state, TailState::Salvaged { segment_base, offset, first_dropped, evidence_seq: 0, .. }
+                    if (segment_base, offset, first_dropped) == (Lsn(base), x, Lsn(e))),
+                "BelowAcknowledgedFloor on a cut must carry the Salvaged report, got {tail_state:?}"
+            );
+            // The scan had accepted: the safety property holds here too.
+            if clean {
+                assert!(later.is_empty(), "G12/G4: the scan accepted (then the floor refused) with intact later-batch records {later:?}");
+            }
+            let now = snapshot(dir);
+            assert!(before == now, "C6: a floor refusal changed the directory");
+            reopen_strict_is_same();
+        }
+        Err(other) => panic!("a salvage request at the diagnosed coordinates returned {other:?}"),
+    }
+}
 
 /// Apply `mutation` to record `m` (at absolute `off`, `framed` bytes, `plen`
 /// payload) within the segment `bytes`.
@@ -333,7 +846,7 @@ fn dup_max_case(s: &Scenario, cfg: WalConfig) {
         open_wal::fuzzing::encode_record_indexed_into(
             &mut bytes,
             base + i as u64,
-            batch_layout(6, s.batch_cuts)[i].0,
+            batch_layout(6, u16::from(s.batch_cuts))[i].0,
             &p,
         );
         origs.push(p);
@@ -367,6 +880,10 @@ fn dup_max_case(s: &Scenario, cfg: WalConfig) {
             // Only zeros (or nothing) follow the run in the control (kickoff N).
             TailState::StaleBytesCleared { .. } => {
                 panic!("control: stale bytes reported after a run followed only by zeros")
+            }
+            // No request is passed on this path.
+            TailState::Salvaged { .. } => {
+                panic!("control: a salvage reported without a request")
             }
         }
         // Dense, byte-identical base..=u64::MAX (no `durable + 1` arithmetic).

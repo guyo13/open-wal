@@ -17,8 +17,16 @@
 //! recovery **state machine** under crash, not durability under power loss; do
 //! not over-read it.
 //!
-//! No change to `tests/model/` — the executor is reused exactly as the M6
-//! proptest driver uses it.
+//! **Kickoff Q2 (C14):** the op `TearLastBatchAndSalvage` is the one exception
+//! to the process-crash model. It writes the staged batch through the real
+//! writer without the oracle recording the commit, flips bytes of one record
+//! of that batch in the active segment, and, if the strict `open` then fails
+//! with `TornMidLog`, salvages with the floor at the oracle's committed
+//! watermark. The oracle expects the log to end exactly before the damaged
+//! record and nothing at or above the cut to be seen again.
+//!
+//! The executor is `tests/model/mod.rs`, reused exactly as the M6 proptest
+//! driver uses it.
 
 #![no_main]
 
@@ -71,7 +79,13 @@ fn arbitrary_ops(u: &mut Unstructured, max: u32) -> arbitrary::Result<Vec<Op>> {
     let mut ops = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let op = match u8::arbitrary(u)? % 16 {
-            0..=7 => Op::Append(arbitrary_payload(u, max)?), // weight 8
+            0..=6 => Op::Append(arbitrary_payload(u, max)?), // weight 7
+            // Kickoff Q2 (C14): tear the last batch and salvage. Weight 1.
+            7 => Op::TearLastBatchAndSalvage {
+                record: u16::arbitrary(u)?,
+                start: u16::arbitrary(u)?,
+                len: u16::arbitrary(u)?,
+            },
             8..=11 => Op::Commit,                            // weight 4
             12..=13 => Op::Checkpoint(u64::arbitrary(u)?),   // weight 2 (run clamps ≤ durable)
             14 => Op::CrashAndRecover,                       // weight 1
