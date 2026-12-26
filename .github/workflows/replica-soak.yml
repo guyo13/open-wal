@@ -1,0 +1,101 @@
+name: Replica soak (RM8b)
+
+# The replica soak (docs/replica_design_v1.md §15.6, §15.8; kickoff S):
+# `crates/open-wal-replica-harness/tests/soak.rs`, driven by
+# `scripts/replica/soak.sh`. Real processes — one primary, two ordinary
+# replicas, one archive replica — behind loopback fault proxies. A seeded
+# schedule injects one fault per round (node SIGKILL / SIGSTOP, link partition,
+# blackhole, mid-frame cut, duplicate / drop / corruption of a RECORD, a burst
+# that overflows the ring, a checkpoint, a driven re-seed of a stranded
+# replica, an archive held behind `max_lag`), validates every round boundary
+# with the harness validator (rules 1–7), gates fd / memory / thread / disk
+# growth per process, and checks the whole archive at the end.
+#
+# HONEST FRAMING (the same as soak.yml): the per-PR lane runs a 90 s smoke
+# (ci.yml, `replica — soak smoke`). THE RELEASE GATE is one run of AT LEAST
+# 4 HOURS on one seed with zero FAIL rounds and no monitor breach, on the
+# commit to be released; a change to `crates/open-wal-replica/src/` or to the
+# harness driver, node binaries or validator restarts the clock (spec §15.6).
+# The scheduled slice here (default 600 s on a hosted runner) is a CONTINGENT
+# smoke that shows the driver, the monitors and the validator work; it is NOT
+# the gate. To record gate evidence, DISPATCH with `seconds` >= 14400 and
+# `runner: fuzz-rig` (a hosted runner is time-limited and its disk is small:
+# the archive replica's log grows by about 1.5 GiB an hour). A failure of any
+# length is a real finding and reds the run. The evidence file is uploaded on
+# every run.
+#
+# WHAT THIS IS NOT: a power-loss test (the page cache survives every fault
+# here; that is the LazyFS cells of RM7b and H1).
+on:
+  schedule:
+    # 09:17 UTC daily — offset from bench (03:17), fuzz (04:17), soak (05:17),
+    # loom-deep (06:17), the replica model (07:17) and the harness (08:17).
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Soak duration in wall-clock seconds (the gate: >= 14400)"
+        required: false
+        default: "600"
+      seed:
+        description: "REPL_SOAK_SEED (decimal; blank = the test's fixed default)"
+        required: false
+        default: ""
+      runner:
+        description: "Where to run: 'hosted' (smoke) or 'fuzz-rig' (self-hosted, for a gate-length run)"
+        required: false
+        default: "hosted"
+        type: choice
+        options:
+          - hosted
+          - fuzz-rig
+
+concurrency:
+  group: replica-soak-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: replica — soak (contingent until a 4 h run)
+    runs-on: ${{ (github.event.inputs.runner == 'fuzz-rig') && fromJSON('["self-hosted","fuzz-rig"]') || 'ubuntu-latest' }}
+    # 6 h ceiling: a 4 h run, its build and its final validation (which reads
+    # the whole archive twice).
+    timeout-minutes: 375
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run the soak
+        env:
+          REPL_SOAK_EVIDENCE: replica-soak-evidence.json
+          SECS: ${{ github.event.inputs.seconds || '600' }}
+          SEED: ${{ github.event.inputs.seed || '' }}
+          RUNNER_KIND: ${{ github.event.inputs.runner || 'hosted' }}
+        run: |
+          echo "::notice::Replica soak for ${SECS} s (seed='${SEED:-default}') on '${RUNNER_KIND}'."
+          if [ "${SECS}" -ge 14400 ]; then
+            echo "::notice::Gate-length run (>= 4 h). PASS with no monitor breach is gate evidence for this commit (replica spec §15.6)."
+          else
+            echo "::warning::CONTINGENT smoke, NOT the RM8 release gate (>= 4 h on one seed). Green here does not satisfy the gate; a failure is a real finding."
+          fi
+          scripts/replica/soak.sh "${SECS}" "${SEED}"
+
+      - name: Upload evidence (summary, per-round log)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-soak-${{ github.run_id }}
+          path: |
+            replica-soak-evidence.json
+            target/tmp/rm8b/*.json
+            target/tmp/rm8b/*.jsonl
+          retention-days: 90
+          if-no-files-found: warn

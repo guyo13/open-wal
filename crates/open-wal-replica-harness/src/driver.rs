@@ -398,6 +398,10 @@ pub struct Cluster {
     pub phases: Vec<String>,
     /// Free-form coverage notes for the evidence.
     pub notes: Vec<String>,
+    /// How long a node may take to write its `start` line ([`LONG`] unless a
+    /// run changes it). RM8b: an archive replica's recovery reads its whole
+    /// log, which grows for hours.
+    pub start_deadline: Duration,
 }
 
 /// How long to wait for something that must happen on a healthy system.
@@ -456,6 +460,7 @@ impl Cluster {
             schedule: Vec::new(),
             phases: Vec::new(),
             notes: Vec::new(),
+            start_deadline: LONG,
             cfg,
         })
     }
@@ -579,7 +584,7 @@ impl Cluster {
             &args,
             &all_env,
         )?;
-        let end = Instant::now() + LONG;
+        let end = Instant::now() + self.start_deadline;
         loop {
             self.poll_replica_status(i);
             if self.rstarts[i].len() > before {
@@ -832,7 +837,7 @@ impl Cluster {
         let mut all_env = self.cfg.primary_env.clone();
         all_env.extend(env.iter().cloned());
         let mut node = self.spawn(&self.bins.primary, "primary.log", &args, &all_env)?;
-        let end = Instant::now() + LONG;
+        let end = Instant::now() + self.start_deadline;
         loop {
             self.refresh();
             if self
@@ -1651,6 +1656,94 @@ impl Cluster {
             wal_config: self.cfg.wal,
             quiesced,
             never_gives_up: self.cfg.primary.max_lag.is_none(),
+        }
+    }
+
+    // ---- RM8b: the soak -----------------------------------------------------
+
+    /// The process id of `t`, if the driver has it running.
+    #[must_use]
+    pub fn pid(&self, t: Target) -> Option<u32> {
+        match t {
+            Target::Primary => self.primary.as_ref(),
+            Target::Replica(i) => self.replicas[i].as_ref(),
+        }
+        .map(Node::pid)
+    }
+
+    /// Whether `t`, which the driver believes is running, has exited by
+    /// itself: its exit status, as text. `None`: still running, or not
+    /// started. The node stays registered (stop or kill it as usual).
+    pub fn exited(&mut self, t: Target) -> Option<String> {
+        let n = match t {
+            Target::Primary => self.primary.as_mut(),
+            Target::Replica(i) => self.replicas[i].as_mut(),
+        }?;
+        match n.child.try_wait() {
+            Ok(Some(st)) => Some(st.to_string()),
+            _ => None,
+        }
+    }
+
+    /// After a SIGKILL of replica `i` and before its restart (no LazyFS: a
+    /// process crash, the page cache survives): the driver opens the dead
+    /// replica's directory, reads the `durable_lsn` `c` it recovers to,
+    /// closes it and appends `powercut recovered=<c>` to the link's proxy
+    /// file. Validator rule 3 then bounds every value the dead process sent
+    /// by `c`: without the marker, a replica that acknowledged a record it
+    /// had not committed is healed by its own catch-up before the next
+    /// validation. (The marker keeps its RM7b name; what it records — the
+    /// `durable_lsn` a node recovered to after it died — is the same.)
+    ///
+    /// Returns `None`, and writes nothing, when the directory holds no
+    /// segment file (an open would cold-start it). A recovery that fails is
+    /// FAIL.
+    pub fn crash_marker(&mut self, i: usize) -> Step<Option<u64>> {
+        if self.replicas[i].is_some() {
+            return harness(format!("crash_marker: replica {i} is running"));
+        }
+        let dir = self.replica_dir(i);
+        let name = self.cfg.replicas[i].name.clone();
+        if crate::layout::bases_in(&dir).map_or(true, |b| b.is_empty()) {
+            return Ok(None);
+        }
+        let c = match open_wal::Wal::open(&dir, self.cfg.wal) {
+            Ok((w, _)) => w.durable_lsn().0,
+            Err(e) => {
+                return Err(Stop::Fail(format!(
+                    "recovery failed after a SIGKILL: replica {name}: {e}"
+                )));
+            }
+        };
+        self.link_marker(i, &format!("powercut recovered={c}"))?;
+        Ok(Some(c))
+    }
+
+    /// Forget most of what was read so far, so that a run of hours does not
+    /// keep every line in memory. Call it only at a point where no mark
+    /// ([`mark`](Cluster::mark), [`link_mark`](Cluster::link_mark),
+    /// [`replica_mark`](Cluster::replica_mark)) is outstanding: every index
+    /// taken before is invalid afterwards.
+    ///
+    /// Kept: the primary's latest `status` event; of each link, every line
+    /// that is not an `ack` or `hb` (sessions, answers, faults, closes: what
+    /// [`confirm_pause`](Cluster::confirm_pause) reads); each replica's
+    /// latest status line. The files themselves are untouched.
+    pub fn trim_history(&mut self) {
+        self.refresh();
+        let last = self
+            .events
+            .iter()
+            .rposition(|e| matches!(e, Event::Status(_)));
+        let keep = last.map(|i| self.events.swap_remove(i));
+        self.events.clear();
+        self.events.extend(keep);
+        for i in 0..self.link_lines.len() {
+            self.refresh_link(i);
+            self.link_lines[i].retain(|l| l.kind != "ack" && l.kind != "hb");
+            self.poll_replica_status(i);
+            let n = self.replica_lines[i].len();
+            self.replica_lines[i].drain(..n.saturating_sub(1));
         }
     }
 

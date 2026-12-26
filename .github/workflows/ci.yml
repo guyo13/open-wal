@@ -444,6 +444,41 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  replica-soak-smoke:
+    # RM8b (replica spec §15.6, §15.8; kickoff S): a SMOKE of the soak. The
+    # multi-process harness (primary + 2 replicas + 1 archive replica) runs a
+    # seeded fault per round for 90 s on a fixed seed; every round boundary
+    # is validated (rules 1–7 on a live snapshot), the fd / memory / thread /
+    # disk monitors are gated, and the stopped directories and the whole
+    # archive are checked at the end. Per-PR and BLOCKING: a FAIL round, a
+    # monitor breach or too many INCONCLUSIVE rounds fails the job.
+    # THIS IS NOT THE RELEASE GATE: the gate is one run of at least 4 hours
+    # (replica-soak.yml, dispatched on a dedicated runner).
+    name: replica — soak smoke (§15.6, RM8b; NOT the gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Soak smoke (90 s, fixed seed)
+        env:
+          REPL_SOAK_EVIDENCE: replica-soak-smoke-evidence.json
+        run: |
+          echo "::notice::Soak SMOKE (90 s, fixed seed): the driver, the monitors and the validator work. NOT the RM8 release gate (>= 4 h, replica-soak.yml)."
+          scripts/replica/soak.sh 90
+      - name: Upload evidence (and the directories of a failed run)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replica-soak-smoke
+          path: |
+            replica-soak-smoke-evidence.json
+            target/tmp/rm8b
+          if-no-files-found: warn
+          retention-days: 14
+
   replica-harness-msrv:
     name: replica — harness MSRV (1.85)
     runs-on: ubuntu-latest
