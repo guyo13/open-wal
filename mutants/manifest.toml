@@ -343,6 +343,7 @@ new = '''
     let _ = active;
 '''
 
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "k-open-skips-empty-active"
 origin = "kickoff-K"
@@ -359,7 +360,7 @@ old = '''
         sync_recovered_log(dir, bases, &active)?;
 '''
 new = '''
-        sync_recovered_log(dir, bases, &active, last_lsn < Lsn(bases[last_idx]))?;
+        sync_recovered_log(dir, bases, &active, seg.max_lsn.0 < bases[bases.len() - 1])?;
 '''
 
 [[mutant.edit]]
@@ -382,6 +383,7 @@ new = '''
     }
 '''
 
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "pr67-open-no-sync-when-active-empty"
 origin = "pr67"
@@ -398,11 +400,12 @@ old = '''
         sync_recovered_log(dir, bases, &active)?;
 '''
 new = '''
-        if last_lsn >= Lsn(bases[last_idx]) {
+        if seg.max_lsn.0 >= bases[bases.len() - 1] {
             sync_recovered_log(dir, bases, &active)?;
         }
 '''
 
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "pr67-open-skips-empty-active"
 origin = "pr67"
@@ -419,7 +422,7 @@ old = '''
         sync_recovered_log(dir, bases, &active)?;
 '''
 new = '''
-        sync_recovered_log(dir, bases, &active, last_lsn >= Lsn(bases[last_idx]))?;
+        sync_recovered_log(dir, bases, &active, seg.max_lsn.0 >= bases[bases.len() - 1])?;
 '''
 
 [[mutant.edit]]
@@ -656,6 +659,7 @@ new = '''
     Ok(())
 '''
 
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "pr67-open-sync-only-after-truncation"
 origin = "pr67"
@@ -672,11 +676,12 @@ old = '''
         sync_recovered_log(dir, bases, &active)?;
 '''
 new = '''
-        if tail_state != TailState::Clean {
+        if seg.tail_state != TailState::Clean {
             sync_recovered_log(dir, bases, &active)?;
         }
 '''
 
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "k-open-sync-skipped-after-truncation"
 origin = "pr67"
@@ -693,7 +698,7 @@ old = '''
         sync_recovered_log(dir, bases, &active)?;
 '''
 new = '''
-        if tail_state == TailState::Clean {
+        if seg.tail_state == TailState::Clean {
             sync_recovered_log(dir, bases, &active)?;
         }
 '''
@@ -1396,6 +1401,7 @@ new = '''
                 segment_base: Lsn(ctx.base_lsn.0 + 1),
 '''
 
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "pr72-sealed-segments-zeroed"
 origin = "pr72"
@@ -1414,6 +1420,21 @@ new = '''
     if true {
 '''
 
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            if is_active {
+                active = Some((file, seg));
+            } else {
+'''
+new = '''
+            if is_active {
+                active = Some((file, seg));
+            } else {
+                recovery::zero_tail(&file, &seg, config.segment_size)?;
+'''
+
+# Re-derived for kickoff Q1 (the anchor still matched, the mutant no longer compiled or no longer wrote): same bug, same test.
 [[mutant]]
 id = "n-sealed-segments-zeroed"
 origin = "kickoff-N"
@@ -1433,6 +1454,21 @@ new = '''
 '''
 
 # Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            if is_active {
+                active = Some((file, seg));
+            } else {
+'''
+new = '''
+            if is_active {
+                active = Some((file, seg));
+            } else {
+                recovery::zero_tail(&file, &seg, config.segment_size)?;
+'''
+
 [[mutant]]
 id = "n-torn-tail-not-zeroed"
 origin = "pr72"
