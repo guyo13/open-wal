@@ -101,6 +101,35 @@ impl Node {
         self.sample();
     }
 
+    /// One checkpoint, bounded by `checkpoint_bound`.
+    fn checkpoint(&mut self, policy: &RetentionPolicy) {
+        self.poll();
+        // The harness has no application snapshot: the snapshot LSN is the
+        // durable LSN (the replica terms are what is under test).
+        let snapshot = self.wal.durable_lsn();
+        let sh = self.shipper.as_ref().expect("shipper");
+        let res = sh
+            .checkpoint_bound(&self.wal, snapshot, policy)
+            .map_err(|e| e.to_string())
+            .and_then(|b| self.wal.checkpoint(b.up_to).map_err(|e| e.to_string()));
+        if let Err(e) = res {
+            fail(exit::PRIMARY_CHECKPOINT_ERR, &format!("checkpoint: {e}"));
+        }
+        self.checkpoints += 1;
+        self.sample();
+    }
+
+    /// The status line that answers the control line `checkpoint`.
+    fn checkpoint_done(&mut self) {
+        let l = format!(
+            "checkpoint_done t={} inc={} oldest={}",
+            proc::now_ms(),
+            self.inc,
+            self.wal.oldest_lsn().0
+        );
+        self.line(&l);
+    }
+
     fn sample(&mut self) {
         let sh = self.shipper.as_ref().expect("shipper");
         let mut now = Vec::with_capacity(self.n);
@@ -356,6 +385,11 @@ fn run() -> Result<i32, String> {
                 ["burst", n] if n.parse::<u64>().is_ok_and(|n| n > 0) => {
                     burst = n.parse().expect("checked");
                 }
+                // While quiesced there is no next commit: checkpoint at once.
+                ["checkpoint"] if quiesced => {
+                    node.checkpoint(&policy);
+                    node.checkpoint_done();
+                }
                 ["checkpoint"] => checkpoint_now = true,
                 ["resume"] => {
                     idle = false;
@@ -490,27 +524,9 @@ fn run() -> Result<i32, String> {
             commits += 1;
             let forced = std::mem::take(&mut checkpoint_now);
             if forced || (ckpt_every > 0 && commits % ckpt_every == 0) {
-                node.poll();
-                // The harness has no application snapshot: the snapshot LSN is
-                // the durable LSN (the replica terms are what is under test).
-                let snapshot = node.wal.durable_lsn();
-                let sh = node.shipper.as_ref().expect("shipper");
-                let res = sh
-                    .checkpoint_bound(&node.wal, snapshot, &policy)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| node.wal.checkpoint(b.up_to).map_err(|e| e.to_string()));
-                if let Err(e) = res {
-                    fail(exit::PRIMARY_CHECKPOINT_ERR, &format!("checkpoint: {e}"));
-                }
-                node.checkpoints += 1;
-                node.sample();
+                node.checkpoint(&policy);
                 if forced {
-                    let l = format!(
-                        "checkpoint_done t={} inc={inc} oldest={}",
-                        proc::now_ms(),
-                        node.wal.oldest_lsn().0
-                    );
-                    node.line(&l);
+                    node.checkpoint_done();
                 }
             }
             next_batch += batch_interval;

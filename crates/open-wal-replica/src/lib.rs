@@ -56,6 +56,7 @@ pub mod slot;
 #[cfg(not(loom))]
 pub(crate) mod slot;
 mod sync;
+mod timed;
 pub mod wire;
 
 pub use error::{ReplError, Result};

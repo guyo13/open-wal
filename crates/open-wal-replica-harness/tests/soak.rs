@@ -800,6 +800,9 @@ fn drained(c: &mut Cluster, st: &mut Soak, d: u64) -> Step<Report> {
         c.wait_acked(i, d, Duration::from_secs(30))?;
     }
     st.highest = d;
+    // Every replica has acknowledged `d`: a checkpoint now is bounded by `d`
+    // and must leave the primary little more than its active segment.
+    checkpoint_now(c)?;
     let breaches = sample(c, st)?;
     if !breaches.is_empty() {
         return fail(format!("monitor breach: {}", breaches.join("; ")));

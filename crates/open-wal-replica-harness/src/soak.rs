@@ -200,7 +200,11 @@ pub struct Gates {
     pub thread_slack: u64,
     /// Resident bytes above the baseline.
     pub rss_slack: u64,
-    /// The primary's WAL directory, in bytes.
+    /// The primary's WAL directory, in bytes, **right after a checkpoint at
+    /// a round boundary** (every replica has acknowledged the durable LSN, so
+    /// the bound is the durable LSN and only the active segment should
+    /// remain). Its size during a round is not gated: a pinned archive that
+    /// is down keeps the primary's log by design.
     pub primary_dir: u64,
     /// An ordinary replica's WAL directory, in bytes.
     pub replica_dir: u64,
@@ -212,7 +216,7 @@ impl Default for Gates {
             fd_slack: 4,
             thread_slack: 2,
             rss_slack: 64 << 20,
-            primary_dir: 32 << 20,
+            primary_dir: 256 << 10,
             replica_dir: 32 << 20,
         }
     }

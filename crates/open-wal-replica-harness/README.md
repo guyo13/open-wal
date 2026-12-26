@@ -215,7 +215,7 @@ REPL_SOAK_SECONDS=60 REPL_SOAK_SEED=1 \
 
 | Where | What |
 |---|---|
-| `repl_primary` control lines | `unquiesce` (status `unquiesced`), `burst <n>` (the next batch has `n` records and is due at once; status `burst_done first= last=`), `checkpoint` (one checkpoint after the next commit; status `checkpoint_done oldest=`) |
+| `repl_primary` control lines | `unquiesce` (status `unquiesced`), `burst <n>` (the next batch has `n` records and is due at once; status `burst_done first= last=`), `checkpoint` (one checkpoint after the next commit, or at once while quiesced; status `checkpoint_done oldest=`) |
 | `repl_replica --checkpoint-keep <n>` | after every session (and at start) checkpoint the replica WAL to `durable_lsn − n`; status `checkpoint up_to= oldest=`. Never for the archive |
 | `validate::validate_with`, `Options::may_checkpoint` | for a replica that checkpoints, rule 6's base clause is `oldest_lsn ≥ base`. `validate` is unchanged |
 | `Cluster::crash_marker` | after a SIGKILL of a replica: what its log recovers to, as a `powercut recovered=` line (rule 3) |
