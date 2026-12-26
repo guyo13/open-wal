@@ -798,13 +798,13 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
-        };
+        } else {
+            Self::recover_all(
 '''
 new = '''
+        } else {
             fsync_parent_of(dir, dir_existed)?;
-            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
-        };
+            Self::recover_all(
 '''
 
 [[mutant.edit]]
@@ -5224,10 +5224,10 @@ expect = "with a floor, open must return the error it"
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        let (active, seg) = Self::scan_all(dir, bases, config)?;
+        let (active, mut seg) = Self::scan_all(dir, bases, config, salvage)?;
 '''
 new = '''
-        let (active, seg) = match Self::scan_all(dir, bases, config) {
+        let (active, mut seg) = match Self::scan_all(dir, bases, config, salvage) {
             Ok(v) => v,
             Err(_) if !floor.is_none() => {
                 return Err(WalError::BelowAcknowledgedFloor {
@@ -5335,10 +5335,10 @@ expect = "TornMidLog, floor 1: with a floor, open must return the error it"
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        let (active, seg) = Self::scan_all(dir, bases, config)?;
+        let (active, mut seg) = Self::scan_all(dir, bases, config, salvage)?;
 '''
 new = '''
-        let (active, seg) = match Self::scan_all(dir, bases, config) {
+        let (active, mut seg) = match Self::scan_all(dir, bases, config, salvage) {
             Ok(v) => v,
             Err(_) if !floor.is_none() && floor.0 != u64::MAX => {
                 return Err(WalError::BelowAcknowledgedFloor {
@@ -5478,4 +5478,909 @@ old = '''
 new = '''
     pub fn commit(&mut self) -> Result<Lsn> {
         std::hint::black_box(Vec::<u8>::with_capacity(8));
+'''
+
+# ---- Kickoff Q2: the batch index in every record (Part B) and the one-shot salvage of a
+# diagnosed `TornMidLog` (Part C; audit F3). The implementing agent's rows
+# (docs/mutation-rows/seed/m_q2.py, m_q2_strace.py). The LazyFS rows are the two the
+# LazyFS cases were checked against.
+
+[[mutant]]
+id = "q2-evidence-first-chunk-only"
+origin = "kickoff-Q2"
+description = "The evidence copy of a salvage stops after its first 64 KiB chunk."
+package = "open-wal"
+command = "cargo test --test salvage c15_the_evidence_copy_of_a_tail_longer_than_one_chunk_is_complete"
+expect = "the evidence file must hold exactly the tail [X, end) as the open found it"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        out.write_all(&buf[..n])?;
+        off += n as u64;
+'''
+new = '''
+        out.write_all(&buf[..n])?;
+        off = end.max(off + n as u64);
+'''
+
+[[mutant]]
+id = "q2-evidence-number-always-0"
+origin = "kickoff-Q2"
+description = "The evidence file number is always 0: a retry replaces the older evidence file."
+package = "open-wal"
+command = "cargo test --test salvage c4_crash_after_the_evidence_and_before_any_zero_is_salvaged_again"
+expect = "a retry writes n + 1"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            let free = next_evidence_seq(dir, segment_base, offset)?;'''
+new = '''
+            let free = next_evidence_seq(dir, segment_base, offset)?.map(|_| 0u32);'''
+
+[[mutant]]
+id = "q2-floor-skipped-on-a-cut"
+origin = "kickoff-Q2"
+description = "The floor check is skipped when the open cuts (salvage path)."
+package = "open-wal"
+command = "cargo test --test salvage c8_m3_acknowledged_then_damaged_last_batch_needs_the_floor"
+expect = "M3, true floor: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        if evidence.is_none() {
+            check_floor(floor, seg.max_lsn, seg.tail_state)?;
+        }
+'''
+
+[[mutant]]
+id = "q2-floor-compared-with-last-valid-dropped"
+origin = "kickoff-Q2"
+description = "On a cut the floor is compared with `last_valid_dropped` instead of `e - 1`."
+package = "open-wal"
+command = "cargo test --test salvage c8_m3_acknowledged_then_damaged_last_batch_needs_the_floor"
+expect = "M3, true floor: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        let k = match seg.tail_state {
+            TailState::Salvaged { last_valid_dropped, .. } => last_valid_dropped,
+            _ => seg.max_lsn,
+        };
+        check_floor(floor, k, seg.tail_state)?;
+'''
+
+[[mutant]]
+id = "q2-floor-after-the-evidence-step"
+origin = "kickoff-Q2"
+description = "The floor check is placed after the evidence step: a refused salvage leaves an evidence file."
+package = "open-wal"
+command = "cargo test --test salvage c8_m3_acknowledged_then_damaged_last_batch_needs_the_floor"
+expect = "a refused salvage must leave the directory listing as it was"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            write_evidence(dir, &active, base, x, seq, config.segment_size)?;
+        }
+'''
+new = '''
+            write_evidence(dir, &active, base, x, seq, config.segment_size)?;
+        }
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant]]
+id = "q2-request-floor-only-on-a-cut"
+origin = "kickoff-Q2"
+description = "The salvage request's floor is applied only when the open cuts, not when the request has no effect."
+package = "open-wal"
+command = "cargo test --test salvage c16_the_requests_floor_applies_when_the_request_has_no_effect"
+expect = "C16: a clean log below the request's floor must be refused"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            Some(request) => floor.max(request.acknowledged_floor),'''
+new = '''
+            Some(request) => { REQ_FLOOR.with(|r| r.set(request.acknowledged_floor.0)); floor }'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            None => floor,
+        };'''
+new = '''
+            None => { REQ_FLOOR.with(|r| r.set(0)); floor }
+        };'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        let floor = if evidence.is_some() { floor.max(Lsn(REQ_FLOOR.with(|r| r.get()))) } else { floor };
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+/// The acknowledged-floor check (v7.3'''
+new = '''
+thread_local! { static REQ_FLOOR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// The acknowledged-floor check (v7.3'''
+
+[[mutant]]
+id = "q2-request-coordinates-ignored"
+origin = "kickoff-Q2"
+description = "Any `TornMidLog` of the active segment is salvaged, whatever coordinates the request names."
+package = "open-wal"
+command = "cargo test --test salvage c7_a_tornmidlog_at_other_coordinates_is_returned_unchanged"
+expect = "other-offset-below: a salvage request that does not name this state must not change open's result"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if ctx.salvage == Some(here) {'''
+new = '''
+        let _ = here;
+        if ctx.salvage.is_some() {'''
+
+[[mutant]]
+id = "q2-request-base-not-compared"
+origin = "kickoff-Q2"
+description = "The request's offset is compared, its segment base is not."
+package = "open-wal"
+command = "cargo test --test salvage c7_a_tornmidlog_at_other_coordinates_is_returned_unchanged"
+expect = "other-base: a salvage request that does not name this state must not change open's result"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if ctx.salvage == Some(here) {'''
+new = '''
+        let _ = here;
+        if ctx.salvage.is_some_and(|s| s.offset == x) {'''
+
+[[mutant]]
+id = "q2-sealed-check-after-the-salvage-branch"
+origin = "kickoff-Q2"
+description = "The sealed-segment check does not precede the salvage branch: a request naming damage in a sealed segment reaches the coverage scan."
+package = "open-wal"
+command = "cargo test --test salvage c7_damage_in_a_sealed_segment_stays_corruption_whatever_the_request"
+expect = "sealed-0: a salvage request that does not name this state must not change open's result"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if !ctx.is_active {
+        // Every record of a sealed segment'''
+new = '''
+    if !ctx.is_active
+        && ctx.salvage
+            != Some(SalvageAt {
+                segment: ctx.base_lsn,
+                offset: x,
+            })
+    {
+        // Every record of a sealed segment'''
+
+[[mutant]]
+id = "q2-scan-lower-bound-raised"
+origin = "kickoff-Q2"
+description = "The coverage scan raises its lower LSN bound to the last LSN it walked: an embedded frame hides the real records behind it."
+package = "open-wal"
+command = "cargo test --test salvage c10a_m8_an_embedded_frame_claiming_the_same_batch_does_not_hide_the_real_witness"
+expect = "C10 (a): the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+/// What the coverage scan needs to know about a record it has just decoded.'''
+new = '''
+thread_local! { static RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// What the coverage scan needs to know about a record it has just decoded.'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    let window = scan_bound(ctx.max_record_size);
+    let mut zeros'''
+new = '''
+    RAISED.with(|r| r.set(0));
+    let window = scan_bound(ctx.max_record_size);
+    let mut zeros'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+            last_valid_dropped = last_valid_dropped.max(q.lsn);
+'''
+new = '''
+            last_valid_dropped = last_valid_dropped.max(q.lsn);
+            RAISED.with(|r| r.set(q.lsn.0));
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if lsn.0 < lo || lsn.0 > hi {'''
+new = '''
+    if lsn.0 < lo || lsn.0 > hi || lsn.0 <= RAISED.with(|r| r.get()) {'''
+
+[[mutant]]
+id = "q2-scan-stops-at-a-zero-header"
+origin = "kickoff-Q2"
+description = "The coverage scan accepts at a zero header."
+package = "open-wal"
+command = "cargo test --test salvage c11_m9_a_witness_beyond_a_long_zero_hole_is_found"
+expect = "M9: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        y = y.max(nz.saturating_sub(16) & !7);
+'''
+new = '''
+        if nz >= y + 20 {
+            break;
+        }
+        y = y.max(nz.saturating_sub(16) & !7);
+'''
+
+[[mutant]]
+id = "q2-scan-stops-at-a-window-without-a-hit"
+origin = "kickoff-Q2"
+description = "The coverage scan accepts at a window without a hit."
+package = "open-wal"
+command = "cargo test --test salvage c11_m9_a_witness_beyond_a_torn_fragment_and_a_long_hole_is_found"
+expect = "M9 with a torn fragment: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+            // `p` is the first 8-aligned offset the window did not try.
+            y = p;
+            continue;'''
+new = '''
+            break;'''
+
+[[mutant]]
+id = "q2-scan-resumes-8-past-the-walk-stop"
+origin = "kickoff-Q2"
+description = "The coverage scan resumes 8 bytes after a walk's stop instead of at it."
+package = "open-wal"
+command = "cargo test --test salvage c8_a_later_batch_record_exactly_where_the_walk_stops_is_judged"
+expect = "witness exactly at the walk's stop: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+            p = p.saturating_add(q.framed);
+            y = p;'''
+new = '''
+            p = p.saturating_add(q.framed);
+            y = p + 8;'''
+
+[[mutant]]
+id = "q2-batch-first-ge-e"
+origin = "kickoff-Q2"
+description = "`batch_first > e` is `>= e`: records of the damaged batch refuse when the torn record is the first of its batch."
+package = "open-wal"
+command = "cargo test --test salvage c8_the_torn_record_is_the_first_of_its_batch_is_accepted"
+expect = "first of its batch: the salvage must be accepted"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                    if batch_first > e.0 {'''
+new = '''
+                    if batch_first >= e.0 {'''
+
+[[mutant]]
+id = "q2-batch-first-gt-e-plus-1"
+origin = "kickoff-Q2"
+description = "`batch_first > e` is `> e + 1`: the batch right after the damaged one is not a witness."
+package = "open-wal"
+command = "cargo test --test salvage c8_damage_in_the_last_record_of_a_batch_with_exactly_one_later_batch_is_refused"
+expect = "last record of a batch, one later batch: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                    if batch_first > e.0 {'''
+new = '''
+                    if batch_first > e.0.saturating_add(1) {'''
+
+[[mutant]]
+id = "q2-index-0-read-as-same-batch"
+origin = "kickoff-Q2"
+description = "A record with batch index 0 (no information) is counted as of the damaged batch."
+package = "open-wal"
+command = "cargo test --test salvage c8_m6_a_log_without_indexes_is_refused"
+expect = "M6: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                BATCH_INDEX_NONE => {
+                    return Err(refuse(SalvageRefusal::NoBatchInformation {
+                        lsn: q.lsn,
+                        offset: p,
+                    }));
+                }'''
+new = '''
+                BATCH_INDEX_NONE => {}'''
+
+[[mutant]]
+id = "q2-saturated-index-read-as-exact"
+origin = "kickoff-Q2"
+description = "A saturated batch index is read as an exact value."
+package = "open-wal"
+command = "cargo test --test salvage saturated_index_that_does_not_decide_is_no_batch_information"
+expect = "a saturated index is a bound, not a value"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                    if q.lsn.0.saturating_sub(u64::from(BATCH_INDEX_SATURATED) - 1) > e.0 {
+                        return Err(refuse(SalvageRefusal::NoBatchInformation {'''
+new = '''
+                    if q.lsn.0.saturating_sub(u64::from(BATCH_INDEX_SATURATED) - 1) > e.0 {
+                        return Err(refuse(SalvageRefusal::AcknowledgedDataFollows {'''
+
+[[mutant]]
+id = "q2-saturated-index-always-same-batch"
+origin = "kickoff-Q2"
+description = "A saturated batch index always reads as \"same batch\"."
+package = "open-wal"
+command = "cargo test --test salvage saturated_records_of_a_later_batch_never_read_as_the_same_batch"
+expect = "saturated records of a later batch: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                    if q.lsn.0.saturating_sub(u64::from(BATCH_INDEX_SATURATED) - 1) > e.0 {
+                        return Err(refuse(SalvageRefusal::NoBatchInformation {'''
+new = '''
+                    if q.lsn.0.saturating_sub(u64::from(BATCH_INDEX_SATURATED) - 1) > e.0 && q.lsn.0 == 0 {
+                        return Err(refuse(SalvageRefusal::NoBatchInformation {'''
+
+[[mutant]]
+id = "q2-max-record-ends-the-walk-unjudged"
+origin = "kickoff-Q2"
+description = "A `u64::MAX` record ends the walk without being judged."
+package = "open-wal"
+command = "cargo test --test salvage c13_a_max_record_of_a_later_batch_is_judged_before_the_walk_ends"
+expect = "C13 (MAX of a later batch): the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        // Step 4: walk, judging each record.
+        loop {
+'''
+new = '''
+        // Step 4: walk, judging each record.
+        loop {
+            if q.lsn.0 == u64::MAX {
+                y = p.saturating_add(q.framed);
+                break;
+            }
+'''
+
+[[mutant]]
+id = "q2-scan-budget-removed"
+origin = "kickoff-Q2"
+description = "The coverage scan has no budget."
+package = "open-wal"
+command = "cargo test --test salvage c12_nine_stretches_without_a_hit_are_too_damaged_and_eight_are_accepted"
+expect = "C12: 9 stretches: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+            if units > SALVAGE_BUDGET {'''
+new = '''
+            if units > SALVAGE_BUDGET && units == 0 {'''
+
+[[mutant]]
+id = "q2-late-hit-not-charged"
+origin = "kickoff-Q2"
+description = "A window whose hit is not at its first offset is not charged to the budget."
+package = "open-wal"
+command = "cargo test --test salvage c12_nine_stretches_each_followed_by_a_late_hit_are_too_damaged_and_eight_are_accepted"
+expect = "C12: 9 stretches, late hits: the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        if hit.is_none() || p != y {'''
+new = '''
+        if hit.is_none() {'''
+
+[[mutant]]
+id = "q2-plausibility-removed"
+origin = "kickoff-Q2"
+description = "The coverage scan has no plausibility test: a frame in a payload with a far LSN refuses a torn last batch."
+package = "open-wal"
+command = "cargo test --test salvage c10b_an_embedded_frame_with_a_far_lsn_does_not_refuse_a_torn_last_batch"
+expect = "C10 (b): the salvage must be accepted"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    if lsn.0 < lo || lsn.0 > hi {'''
+new = '''
+    if lsn.0 < lo && lsn.0 > hi {'''
+
+[[mutant]]
+id = "q2-plausibility-upper-divisor-32"
+origin = "kickoff-Q2"
+description = "The upper plausibility bound divides by 32 instead of the smallest frame, 24."
+package = "open-wal"
+command = "cargo test --test salvage c8_m2_with_empty_payloads_the_real_witness_still_refuses"
+expect = "M2 (0-byte payloads): the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    let hi = e.0.saturating_add(d / MIN_FRAME);'''
+new = '''
+    let hi = e.0.saturating_add(d / 32);'''
+
+[[mutant]]
+id = "q2-plausibility-lower-divisor-below-f"
+origin = "kickoff-Q2"
+description = "The lower plausibility bound divides by less than the largest frame."
+package = "open-wal"
+command = "cargo test --test salvage c8_m2_with_max_record_size_payloads_the_real_witness_still_refuses"
+expect = "M2 (1024-byte payloads): a record of a later batch follows the damage"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    let lo = e.0.saturating_add(d.div_ceil(largest));'''
+new = '''
+    let lo = e.0.saturating_add(d.div_ceil(largest - 8));'''
+
+[[mutant]]
+id = "q2-cut-reported-as-truncated"
+origin = "kickoff-Q2"
+description = "A salvage is reported as `TruncatedAt`."
+package = "open-wal"
+command = "cargo test --test salvage c1_the_f3_state_is_salvaged_and_nothing_old_comes_back"
+expect = "C1: a salvage is reported as TailState::Salvaged, never as"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+        tail_state: TailState::Salvaged {
+            segment_base: ctx.base_lsn,
+            offset: x,
+            first_dropped: e,
+            last_valid_dropped,
+            valid_dropped,
+            // Assigned by `open` (§8.1.1 step 5), which knows the directory.
+            evidence_seq: 0,
+        },'''
+new = '''
+        tail_state: {
+            let _ = (e, last_valid_dropped, valid_dropped);
+            TailState::TruncatedAt {
+                segment_base: ctx.base_lsn,
+                offset: x,
+            }
+        },'''
+
+[[mutant]]
+id = "q2-cut-zeroes-a-window"
+origin = "kickoff-Q2"
+description = "After the cut only a 16 KiB window is zeroed."
+package = "open-wal"
+command = "cargo test --test salvage c1_the_f3_state_is_salvaged_and_nothing_old_comes_back"
+expect = "C1: [X, segment_size) must be all zero after the salvage"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+        if evidence.is_some() {
+            segment::zero_to_eof(
+                &active,
+                seg.write_offset,
+                (seg.write_offset + 16 * 1024).min(config.segment_size),
+            )?;
+        } else {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
+'''
+
+[[mutant]]
+id = "q2-batch-counter-not-reset"
+origin = "kickoff-Q2"
+description = "`commit` does not reset the batch counter."
+package = "open-wal"
+command = "cargo test --lib batch_index_tests::b1_index_counts_records_of_the_batch_from_one"
+expect = "B1: a record's batch_index is its 1-based position in its commit batch"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        self.batch_count = 0;
+        Ok(self.durable_lsn)'''
+new = '''
+        Ok(self.durable_lsn)'''
+
+[[mutant]]
+id = "q2-batch-index-zero-based"
+origin = "kickoff-Q2"
+description = "The batch index is 0-based."
+package = "open-wal"
+command = "cargo test --lib batch_index_tests::b1_index_counts_records_of_the_batch_from_one"
+expect = "B1: a record's batch_index is its 1-based position in its commit batch"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED) - 1) as u16 + 1;
+'''
+new = '''
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED)) as u16;
+'''
+
+[[mutant]]
+id = "q2-failed-append-increments-the-counter"
+origin = "kickoff-Q2"
+description = "A failed `append` increments the batch counter."
+package = "open-wal"
+command = "cargo test --lib batch_index_tests::b1_a_failed_append_leaves_no_gap_in_the_indexes"
+expect = "B1: a failed append changes no index"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        self.batch_count = self.batch_count.saturating_add(1);
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        if payload.len() > self.max_record_size as usize {
+            return Err(WalError::RecordTooLarge);'''
+new = '''
+        self.batch_count = self.batch_count.saturating_add(1);
+        if payload.len() > self.max_record_size as usize {
+            return Err(WalError::RecordTooLarge);'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED) - 1) as u16 + 1;
+'''
+new = '''
+        let batch_index = (self.batch_count - 1).min(u32::from(BATCH_INDEX_SATURATED) - 1) as u16 + 1;
+'''
+
+[[mutant]]
+id = "q2-index-restarts-in-the-next-segment"
+origin = "kickoff-Q2"
+description = "The index restarts at 1 in the part of a batch that lands in the next segment."
+package = "open-wal"
+command = "cargo test --lib batch_index_tests::b2_a_batch_split_across_two_segments_keeps_counting"
+expect = "B2: the part of a batch that lands in the next segment continues the count"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                let (new_base, _) = crate::record::peek(&self.staging[pos..]);
+                self.roll(new_base)?;
+'''
+new = '''
+                let (new_base, _) = crate::record::peek(&self.staging[pos..]);
+                self.roll(new_base)?;
+                {
+                    let (mut s, mut i) = (pos, 1u16);
+                    while s < total {
+                        let (_, framed) = crate::record::peek(&self.staging[s..]);
+                        self.staging[s + 18..s + 20].copy_from_slice(&i.to_le_bytes());
+                        let crc = crate::crc::crc32c(&self.staging[s + 4..s + framed]);
+                        self.staging[s..s + 4].copy_from_slice(&crc.to_le_bytes());
+                        i = i.saturating_add(1);
+                        s += framed;
+                    }
+                }
+'''
+
+[[mutant]]
+id = "q2-index-saturates-at-65534"
+origin = "kickoff-Q2"
+description = "The batch index saturates at 65534."
+package = "open-wal"
+command = "cargo test --lib batch_index_tests::b3_index_saturates_at_65535"
+expect = "B3: record 65535 of a 65540-record batch"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED) - 1) as u16 + 1;
+'''
+new = '''
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED) - 2) as u16 + 1;
+'''
+
+[[mutant]]
+id = "q2-index-wraps"
+origin = "kickoff-Q2"
+description = "The batch index wraps to 0 instead of saturating."
+package = "open-wal"
+command = "cargo test --lib batch_index_tests::b3_index_saturates_at_65535"
+expect = "B3: record 65536 of a 65540-record batch"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let batch_index = self.batch_count.min(u32::from(BATCH_INDEX_SATURATED) - 1) as u16 + 1;
+'''
+new = '''
+        let batch_index = self.batch_count.wrapping_add(1) as u16;
+'''
+
+[[mutant]]
+id = "q2-default-open-reads-the-index"
+origin = "kickoff-Q2"
+description = "The default forward scan counts a valid record only if it carries a batch index: a default open's result depends on the index (G1)."
+package = "open-wal"
+command = "cargo test --test batch_index b5_mid_log_damage_is_classified_the_same_whatever_the_indexes"
+expect = "a default open classifies damage without reading the index"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+            if lsn >= expected {
+                return Ok(true);'''
+new = '''
+            if lsn >= expected && record::batch_index(buf) != BATCH_INDEX_NONE {
+                return Ok(true);'''
+
+[[mutant]]
+id = "q2-evidence-not-synced"
+origin = "kickoff-Q2"
+description = "The evidence file is not synced before the rename."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-cut]: expected exactly 1 fdatasync on the evidence file"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(&out)?;
+    drop(out);
+'''
+new = '''
+    drop(out);
+'''
+
+[[mutant]]
+id = "q2-evidence-synced-after-the-rename"
+origin = "kickoff-Q2"
+description = "The evidence file is synced only after the rename gave it its final name."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-cut]: expected exactly 1 fdatasync on the evidence file"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(&out)?;
+    drop(out);
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    std::fs::rename(&tmp, dir.join(format!("{}{seq}", evidence_prefix(base, x))))?;
+    fsync_dir(dir)
+'''
+new = '''
+    std::fs::rename(&tmp, dir.join(format!("{}{seq}", evidence_prefix(base, x))))?;
+    segment::sync_data_fully(&out)?;
+    drop(out);
+    fsync_dir(dir)
+'''
+
+[[mutant]]
+id = "q2-evidence-no-directory-fsync"
+origin = "kickoff-Q2"
+description = "No directory fsync after the rename of the evidence file."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-cut]: no fsync of the WAL directory between the rename of the evidence file and the first pwrite64 on the active segment"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    std::fs::rename(&tmp, dir.join(format!("{}{seq}", evidence_prefix(base, x))))?;
+    fsync_dir(dir)
+'''
+new = '''
+    std::fs::rename(&tmp, dir.join(format!("{}{seq}", evidence_prefix(base, x))))?;
+    Ok(())
+'''
+
+[[mutant]]
+id = "q2-zeros-before-the-evidence"
+origin = "kickoff-Q2"
+description = "The zeros of the cut are written before the evidence is durable."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-cut]: the first pwrite64 on the active segment precedes the creation of the evidence file"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        set_aside(dir, pending_discard)?;
+'''
+new = '''
+        set_aside(dir, pending_discard)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+
+[[mutant]]
+id = "q2-cut-active-segment-not-synced"
+origin = "kickoff-Q2"
+description = "§8.1 step 5 does not sync the active segment after the cut."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-cut]: expected exactly 1 fdatasync on"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = active;
+'''
+
+[[mutant]]
+id = "q2-floor-after-the-evidence-step-strace"
+origin = "kickoff-Q2"
+description = "The floor check is placed after the evidence step (system calls)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-refused-floor]: a refused open issued write-class calls"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            write_evidence(dir, &active, base, x, seq, config.segment_size)?;
+        }
+'''
+new = '''
+            write_evidence(dir, &active, base, x, seq, config.segment_size)?;
+        }
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant]]
+id = "q2-floor-after-the-zero-write"
+origin = "kickoff-Q2"
+description = "The floor check is placed after the zero write of the cut."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [salvage-refused-floor]: a refused open issued write-class calls"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant]]
+id = "q2-cut-active-segment-not-synced-lazyfs-torn"
+origin = "kickoff-Q2"
+description = "§8.1 step 5 does not sync the active segment: the salvage is not durable after a power loss (C4, row 28)."
+package = "open-wal"
+command = "scripts/lazyfs-torn.sh run"
+expect = "MISMATCH op-f3-salvage-survives-power-loss: manifest expects PASS, the case reported FAIL"
+requires = ["lazyfs"]
+watch = ["scripts/lazyfs-torn.sh", "tests/lazyfs_torn.rs", "scripts/lazyfs-torn.manifest"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
+'''
+new = '''
+    let _ = active;
+'''
+
+[[mutant]]
+id = "q2-evidence-not-synced-lazyfs-torn"
+origin = "kickoff-Q2"
+description = "The evidence file is not synced before the rename: it is empty in the backing store."
+package = "open-wal"
+command = "scripts/lazyfs-torn.sh run"
+expect = "MISMATCH op-f3-middle-block-lost: manifest expects PASS, the case reported FAIL"
+requires = ["lazyfs"]
+watch = ["scripts/lazyfs-torn.sh", "tests/lazyfs_torn.rs", "scripts/lazyfs-torn.manifest"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    segment::sync_data_fully(&out)?;
+    drop(out);
+'''
+new = '''
+    drop(out);
 '''
