@@ -31,6 +31,21 @@
 //! [`OpenOptions::acknowledged_floor`] makes `open` refuse, **before it writes
 //! anything**, a log that ends below an LSN the caller knows was acknowledged
 //! ([`WalError::BelowAcknowledgedFloor`]).
+//! **Spec v7.3 (second part; a format extension that awaits the owner's
+//! confirmation)** gives every record its position in its commit batch (the
+//! `batch_index` header field, §5.3: written by [`append`](Wal::append), read
+//! by nothing on the default paths, and not a promise of batch atomicity), and
+//! adds an opt-in, one-shot repair of one diagnosed [`WalError::TornMidLog`]:
+//! [`OpenOptions::salvage`] with a [`Salvage`] request. `open` stays strict
+//! without it. With it, `open` cuts the active segment at the damage only if
+//! every intact record after the damage belongs to the commit batch that
+//! contains the damaged record and the result is not below the request's
+//! floor; it first copies the bytes it erases to an evidence file, and reports
+//! [`TailState::Salvaged`]. Otherwise it returns [`WalError::SalvageRefused`]
+//! (see [`SalvageRefusal`]) or [`WalError::BelowAcknowledgedFloor`] and has
+//! written nothing. The WAL cannot know whether the damaged batch had been
+//! acknowledged; only the floor speaks to that. The limits are listed on
+//! [`OpenOptions::salvage`].
 
 // This is an embeddable library; every public item must be documented. With
 // CI's `clippy -D warnings`, an undocumented public item fails the build.
