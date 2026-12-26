@@ -1,0 +1,70 @@
+round 1862 corrupt [a2] PASS 0.63 s (fault 390 ms, validate 198 ms) D=2498992 sessions=[666,739,673] catch-ups=[618,615,672]
+round 1863 cut [r0, forced (so that the replica can checkpoint)] PASS 0.75 s (fault 535 ms, validate 172 ms) D=2499424 sessions=[667,739,673] catch-ups=[618,615,672]
+round 1864 dup_drop [r1, drop] PASS 0.36 s (fault 143 ms, validate 180 ms) D=2499544 sessions=[667,740,673] catch-ups=[618,615,672]
+round 1865 quiet [661 ms] PASS 0.97 s (fault 662 ms, validate 260 ms) D=2500080 sessions=[667,740,673] catch-ups=[618,615,672]
+round 1866 kill_replica [a2, in a burst] PASS 16.87 s (fault 16194 ms, validate 504 ms) D=2513559 sessions=[667,740,674] catch-ups=[619,616,673]
+round 1867 quiet [1482 ms] PASS 1.98 s (fault 1485 ms, validate 449 ms) D=2514767 sessions=[667,740,674] catch-ups=[619,616,673]
+round 1868 dup_drop [r1, drop] PASS 0.70 s (fault 241 ms, validate 406 ms) D=2514967 sessions=[667,741,674] catch-ups=[619,616,673]
+round 1869 partition [a2] PASS 0.79 s (fault 408 ms, validate 329 ms) D=2515303 sessions=[667,741,675] catch-ups=[619,616,673]
+round 1870 pause [a2] PASS 1.13 s (fault 680 ms, validate 388 ms) D=2515855 sessions=[667,741,676] catch-ups=[619,616,674]
+round 1871 cut [a2] PASS 0.86 s (fault 414 ms, validate 399 ms) D=2516191 sessions=[667,741,677] catch-ups=[619,616,674]
+round 1872 cut [r0, forced (so that the replica can checkpoint)] PASS 0.85 s (fault 548 ms, validate 250 ms) D=2516639 sessions=[668,741,677] catch-ups=[619,616,674]
+round 1873 dup_drop [] FAIL 20.74 s (fault 20011 ms, validate 646 ms) D=2532687 sessions=[668,741,678] catch-ups=[619,616,674]
+  validation at the round boundary:
+verdict: FAIL (primary durable Some(2532687), replicas [Some(2532687), Some(2532687), Some(2532687)])
+  rule 1: ok
+  rule 2: ok
+  rule 3: ok
+  rule 4: ok
+  rule 5: ok
+  rule 6: ok
+  rule 7: FAIL
+    - replica a2: the proxy duplicated or dropped a RECORD in session 676 and the replica answered 0 ERR(Contiguity), expected exactly 1
+
+    duplicate one RECORD on link 2
+    quiesce
+    control: quiesce
+    control: checkpoint
+    control: unquiesce
+replica soak: after the failing round, the stopped directories (unquiesced):
+verdict: FAIL (primary durable Some(2532695), replicas [Some(2532695), Some(2532695), Some(2532695)])
+  rule 1: ok
+  rule 2: ok
+  rule 3: ok
+  rule 4: ok
+  rule 5: n/a
+  rule 6: ok
+  rule 7: FAIL
+    - replica a2: the proxy duplicated or dropped a RECORD in session 676 and the replica answered 0 ERR(Contiguity), expected exactly 1
+  archive check: first 1 durable 2532695 records 2532695 violations []
+replica soak summary: {"gate":"replica-soak","seed":371447939391851265,"seconds_requested":14400,"seconds_run":1772,"gate_seconds":14400,"short_run":false,"rounds":1873,"rounds_per_minute":63.4,"verdict":"FAIL","reason":"validation at the round boundary:\nverdict: FAIL (primary durable Some(2532687), replicas [Some(2532687), Some(2532687), Some(2532687)])\n  rule 1: ok\n  rule 2: ok\n  rule 3: ok\n  rule 4: ok\n  rule 5: ok\n  rule 6: ok\n  rule 7: FAIL\n    - replica a2: the proxy duplicated or dropped a RECORD in session 676 and the replica answered 0 ERR(Contiguity), expected exactly 1\n","round_verdicts":{"pass":1872,"inconclusive":0,"fail":1,"inconclusive_allowed":93},"weights":{"kill_primary":8,"kill_replica":12,"pause":8,"partition":8,"slow_link":4,"blackhole":6,"cut":8,"dup_drop":8,"corrupt":4,"burst":8,"checkpoint":5,"reseed":2,"archive_lag":2,"quiet":5},"rounds_per_kind":{"kill_primary":161,"kill_replica":226,"pause":162,"partition":168,"slow_link":77,"blackhole":125,"cut":235,"dup_drop":176,"corrupt":97,"burst":168,"checkpoint":80,"reseed":50,"archive_lag":39,"quiet":109},"forced_cuts":60,"reseeds":50,"archive_lag_rounds":39,"crash_markers":226,"highest_lsn":2532687,"sessions":{"r0":668,"r1":741,"a2":678},"catch_up_episodes":{"r0":619,"r1":616,"a2":674},"validate_ms":{"count":1873,"first_ms":9,"last_ms":646,"max_ms":891,"mean_ms":162},"restart_recovery":{"primary":{"count":161,"first_ms":4,"last_ms":15,"max_ms":41,"mean_ms":10},"r0":{"count":108,"first_ms":11,"last_ms":20,"max_ms":85,"mean_ms":18},"r1":{"count":97,"first_ms":11,"last_ms":13,"max_ms":67,"mean_ms":16},"a2":{"count":71,"first_ms":8,"last_ms":7928,"max_ms":7928,"mean_ms":3500}},"gates":{"fd_slack":4,"thread_slack":2,"rss_slack_bytes":67108864,"primary_dir_bytes":262144,"replica_dir_bytes":33554432,"archive_dir_bytes":null},"monitors":{"primary":{"processes":162,"samples":1873,"baseline":{"fds":13,"rss":3665920,"threads":7},"peak":{"fds":13,"rss":5947392,"threads":7},"max_growth_over_own_basel
+
+thread 'soak' (491) panicked at crates/open-wal-replica-harness/tests/soak.rs:1341:5:
+assertion `left == right` failed: the soak did not PASS (seed 371447939391851265, 1873 rounds, directory /tmp/claude-0/s/669226678540/scratchpad/soak4h-target/tmp/rm8b/soak-371447939391851265):
+validation at the round boundary:
+verdict: FAIL (primary durable Some(2532687), replicas [Some(2532687), Some(2532687), Some(2532687)])
+  rule 1: ok
+  rule 2: ok
+  rule 3: ok
+  rule 4: ok
+  rule 5: ok
+  rule 6: ok
+  rule 7: FAIL
+    - replica a2: the proxy duplicated or dropped a RECORD in session 676 and the replica answered 0 ERR(Contiguity), expected exactly 1
+
+  left: Fail
+ right: Pass
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test soak ... FAILED
+
+failures:
+
+failures:
+    soak
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1813.83s
+
+error: test failed, to rerun pass `-p open-wal-replica-harness --test soak`
+[1;34m[m8/evidence][0m wrote evidence: /tmp/claude-0/s/669226678540/scratchpad/soak4h/target/tmp/rm8b/soak-evidence.json
+[1;34m[replica/soak][0m GATE-LENGTH RUN: 14400 s. PASS with no monitor breach is gate evidence for this commit.
+[1;31m[replica/soak] ERROR:[0m the soak did not PASS (exit 101). Evidence: /tmp/claude-0/s/669226678540/scratchpad/soak4h/target/tmp/rm8b/soak-evidence.json. The run directory is kept under target/tmp/rm8b/.

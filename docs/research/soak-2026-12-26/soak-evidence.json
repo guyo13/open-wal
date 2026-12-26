@@ -1,0 +1,234 @@
+{
+  "gate": "replica-soak",
+  "commit": "d8c140ed4d23521aee67732bae670052c7f7d7a2",
+  "tree_dirty": false,
+  "features": "",
+  "profile": "dev",
+  "seconds": 14400,
+  "gate_seconds": 14400,
+  "gate_length_run": true,
+  "exit_status": 101,
+  "verdict": "FAIL",
+  "run": {
+    "gate": "replica-soak",
+    "seed": 371447939391851265,
+    "seconds_requested": 14400,
+    "seconds_run": 1772,
+    "gate_seconds": 14400,
+    "short_run": false,
+    "rounds": 1873,
+    "rounds_per_minute": 63.4,
+    "verdict": "FAIL",
+    "reason": "validation at the round boundary:\nverdict: FAIL (primary durable Some(2532687), replicas [Some(2532687), Some(2532687), Some(2532687)])\n  rule 1: ok\n  rule 2: ok\n  rule 3: ok\n  rule 4: ok\n  rule 5: ok\n  rule 6: ok\n  rule 7: FAIL\n    - replica a2: the proxy duplicated or dropped a RECORD in session 676 and the replica answered 0 ERR(Contiguity), expected exactly 1\n",
+    "round_verdicts": {
+      "pass": 1872,
+      "inconclusive": 0,
+      "fail": 1,
+      "inconclusive_allowed": 93
+    },
+    "weights": {
+      "kill_primary": 8,
+      "kill_replica": 12,
+      "pause": 8,
+      "partition": 8,
+      "slow_link": 4,
+      "blackhole": 6,
+      "cut": 8,
+      "dup_drop": 8,
+      "corrupt": 4,
+      "burst": 8,
+      "checkpoint": 5,
+      "reseed": 2,
+      "archive_lag": 2,
+      "quiet": 5
+    },
+    "rounds_per_kind": {
+      "kill_primary": 161,
+      "kill_replica": 226,
+      "pause": 162,
+      "partition": 168,
+      "slow_link": 77,
+      "blackhole": 125,
+      "cut": 235,
+      "dup_drop": 176,
+      "corrupt": 97,
+      "burst": 168,
+      "checkpoint": 80,
+      "reseed": 50,
+      "archive_lag": 39,
+      "quiet": 109
+    },
+    "forced_cuts": 60,
+    "reseeds": 50,
+    "archive_lag_rounds": 39,
+    "crash_markers": 226,
+    "highest_lsn": 2532687,
+    "sessions": {
+      "r0": 668,
+      "r1": 741,
+      "a2": 678
+    },
+    "catch_up_episodes": {
+      "r0": 619,
+      "r1": 616,
+      "a2": 674
+    },
+    "validate_ms": {
+      "count": 1873,
+      "first_ms": 9,
+      "last_ms": 646,
+      "max_ms": 891,
+      "mean_ms": 162
+    },
+    "restart_recovery": {
+      "primary": {
+        "count": 161,
+        "first_ms": 4,
+        "last_ms": 15,
+        "max_ms": 41,
+        "mean_ms": 10
+      },
+      "r0": {
+        "count": 108,
+        "first_ms": 11,
+        "last_ms": 20,
+        "max_ms": 85,
+        "mean_ms": 18
+      },
+      "r1": {
+        "count": 97,
+        "first_ms": 11,
+        "last_ms": 13,
+        "max_ms": 67,
+        "mean_ms": 16
+      },
+      "a2": {
+        "count": 71,
+        "first_ms": 8,
+        "last_ms": 7928,
+        "max_ms": 7928,
+        "mean_ms": 3500
+      }
+    },
+    "gates": {
+      "fd_slack": 4,
+      "thread_slack": 2,
+      "rss_slack_bytes": 67108864,
+      "primary_dir_bytes": 262144,
+      "replica_dir_bytes": 33554432,
+      "archive_dir_bytes": null
+    },
+    "monitors": {
+      "primary": {
+        "processes": 162,
+        "samples": 1873,
+        "baseline": {
+          "fds": 13,
+          "rss": 3665920,
+          "threads": 7
+        },
+        "peak": {
+          "fds": 13,
+          "rss": 5947392,
+          "threads": 7
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 2318336,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 65536,
+          "peak": 65536
+        }
+      },
+      "r0": {
+        "processes": 109,
+        "samples": 1873,
+        "baseline": {
+          "fds": 10,
+          "rss": 2945024,
+          "threads": 3
+        },
+        "peak": {
+          "fds": 10,
+          "rss": 3297280,
+          "threads": 3
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 172032,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 5308416,
+          "peak": 9895936
+        }
+      },
+      "r1": {
+        "processes": 98,
+        "samples": 1873,
+        "baseline": {
+          "fds": 10,
+          "rss": 2945024,
+          "threads": 3
+        },
+        "peak": {
+          "fds": 10,
+          "rss": 3301376,
+          "threads": 3
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 180224,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 5701632,
+          "peak": 10092544
+        }
+      },
+      "a2": {
+        "processes": 72,
+        "samples": 1873,
+        "baseline": {
+          "fds": 10,
+          "rss": 2973696,
+          "threads": 3
+        },
+        "peak": {
+          "fds": 10,
+          "rss": 3608576,
+          "threads": 3
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 163840,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 711524352,
+          "peak": 711524352
+        }
+      }
+    },
+    "final_validation": {
+      "verdict": "FAIL",
+      "failed_rules": [
+        7
+      ],
+      "primary_durable": 2532695,
+      "archive": {
+        "first_lsn": 1,
+        "durable_lsn": 2532695,
+        "records_compared": 2532695,
+        "violations": []
+      }
+    }
+  },
+  "timestamp": "2026-12-26T18:49:29Z"
+}
