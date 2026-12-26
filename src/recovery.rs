@@ -520,7 +520,10 @@ fn coverage_scan(
                 }
             }
             valid_dropped = valid_dropped.saturating_add(1);
-            last_valid_dropped = q.lsn;
+            // The *highest* intact LSN removed, not the last one counted: a
+            // plausible frame inside a payload can be counted before a real
+            // record with a lower LSN.
+            last_valid_dropped = last_valid_dropped.max(q.lsn);
 
             // The walk stops at `p`: resume there, not 8 past it.
             p = p.saturating_add(q.framed);

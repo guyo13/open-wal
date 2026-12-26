@@ -84,7 +84,7 @@ RESTART=ROLL+"""                {
 def lower_bound_raised():
     sub(R,"/// What the coverage scan needs to know about a record it has just decoded.","thread_local! { static RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }\n/// What the coverage scan needs to know about a record it has just decoded.")
     sub(R,"    let window = scan_bound(ctx.max_record_size);\n    let mut zeros","    RAISED.with(|r| r.set(0));\n    let window = scan_bound(ctx.max_record_size);\n    let mut zeros")
-    sub(R,"            last_valid_dropped = q.lsn;\n","            last_valid_dropped = q.lsn;\n            RAISED.with(|r| r.set(q.lsn.0));\n")
+    sub(R,"            last_valid_dropped = last_valid_dropped.max(q.lsn);\n","            last_valid_dropped = last_valid_dropped.max(q.lsn);\n            RAISED.with(|r| r.set(q.lsn.0));\n")
     sub(R,"    if lsn.0 < lo || lsn.0 > hi {","    if lsn.0 < lo || lsn.0 > hi || lsn.0 <= RAISED.with(|r| r.get()) {")
 def request_floor_only_on_cut():
     sub(W,"            Some(request) => floor.max(request.acknowledged_floor),","            Some(request) => { REQ_FLOOR.with(|r| r.set(request.acknowledged_floor.0)); floor }")
