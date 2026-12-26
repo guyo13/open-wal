@@ -1,0 +1,66 @@
+# cargo-fuzz crate for the replica's RM8a fuzz targets (replica spec §15.6;
+# kickoff R). A SEPARATE package: its own workspace, never published, excluded
+# from the root workspace exactly as `fuzz/` (the WAL's) is.
+#
+#   cd crates/open-wal-replica
+#   cargo +nightly fuzz run wire_decode   fuzz/corpus/wire_decode   fuzz/seeds/wire_decode
+#   cargo +nightly fuzz run receiver_peer fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer
+#   cargo +nightly fuzz run model         fuzz/corpus/model         fuzz/seeds/model
+#
+# See README.md (targets, oracles, seeds, the release gate).
+[package]
+name = "open-wal-replica-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The byte cursor of the two script decoders (`u8` / `u64` / `bytes` only, so
+# the seed generator can write the same format).
+arbitrary = "1"
+tempfile = "3"
+# The shared CRC primitive of the spec-derived reference frame parser
+# (`src/refwire.rs`). Castagnoli, as everywhere in this repository.
+crc32c = "0.6"
+open-wal-replica = { path = ".." }
+# Public API only (`Wal`, `Lsn`, `WalConfig`, `DurabilityObserver`).
+open-wal = { path = "../../.." }
+
+[dev-dependencies]
+# `pthread_kill` / `sigaction` for `tests/signal.rs` (a signal delivered to a
+# real receiver thread). Already in the graph through `tempfile`.
+libc = "0.2"
+
+# Enough debug info for symbolized crash stacks (the cargo-fuzz default).
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wire_decode"
+path = "fuzz_targets/wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "receiver_peer"
+path = "fuzz_targets/receiver_peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "model"
+path = "fuzz_targets/model.rs"
+test = false
+doc = false
+bench = false

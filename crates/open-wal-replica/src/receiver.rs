@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use open_wal::{DurabilityObserver, Lsn, NullObserver, Wal, WalConfig, WalError};
 
 use crate::error::{ReplError, Result};
+use crate::timed::{Timed, TimeoutRead};
 use crate::wire::{self, ErrCode, Frame, FrameReader, Limits, PROTO_VERSION};
 
 /// Receiver configuration (§14).
@@ -357,6 +358,13 @@ impl<O: DurabilityObserver> Receiver<O> {
     }
 
     fn session(&mut self, stream: &TcpStream) -> Result<()> {
+        self.session_on(stream, stream)
+    }
+
+    /// The session proper: frames are read from `src`, answers are written to
+    /// `stream`. In production both are the same socket; the split lets a
+    /// test put a scripted source behind the same code.
+    fn session_on<S: TimeoutRead>(&mut self, stream: &TcpStream, src: S) -> Result<()> {
         self.send(
             stream,
             &Frame::Hello {
@@ -366,9 +374,10 @@ impl<O: DurabilityObserver> Receiver<O> {
             },
         )?;
         let limits = Limits::new(self.cfg.wal_config.max_record_size);
-        let mut rd = FrameReader::new(stream, limits);
+        // Every read goes through `Timed`: a signal neither ends the session
+        // nor stretches a timeout (§7, "Timeouts and signals").
+        let mut rd = FrameReader::new(Timed::new(src, self.cfg.idle_timeout)?, limits);
 
-        set_timeout(stream, self.cfg.idle_timeout)?;
         match rd.read_frame()? {
             Frame::Serving { from_lsn, .. } => {
                 let expected = next_lsn(self.wal.last_lsn())?;
@@ -409,7 +418,7 @@ impl<O: DurabilityObserver> Receiver<O> {
                     Some(deadline - now)
                 }
             };
-            set_timeout(stream, timeout)?;
+            rd.get_mut().set_timeout(timeout)?;
             match rd.read_frame() {
                 Ok(Frame::Record { lsn, payload }) => {
                     // R9 (CRC) was verified by the decoder. R3: hard contiguity
@@ -584,16 +593,135 @@ fn next_lsn(last: Lsn) -> Result<Lsn> {
     last.checked_next().ok_or(ReplError::LsnExhausted { last })
 }
 
-fn set_timeout(stream: &TcpStream, t: Option<Duration>) -> Result<()> {
-    // `set_read_timeout(Some(0))` is an error; clamp to the smallest real wait.
-    let t = t.map(|d| d.max(Duration::from_micros(1)));
-    stream.set_read_timeout(t)?;
-    Ok(())
-}
-
 fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// A scripted source: frames, then a signal (`EINTR`) that arrives only
+    /// after the read's whole timeout has passed, then more frames, then EOF.
+    struct Scripted {
+        steps: Vec<Step>,
+        applied: Vec<Option<Duration>>,
+    }
+
+    enum Step {
+        Bytes(Vec<u8>),
+        /// Sleep past the timeout currently applied, then fail with `EINTR`.
+        SignalAfterTheTimeout,
+    }
+
+    impl TimeoutRead for Scripted {
+        fn read_once(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.steps.is_empty() {
+                return Ok(0);
+            }
+            match self.steps.remove(0) {
+                Step::Bytes(b) => {
+                    buf[..b.len()].copy_from_slice(&b);
+                    Ok(b.len())
+                }
+                Step::SignalAfterTheTimeout => {
+                    let t = self
+                        .applied
+                        .last()
+                        .copied()
+                        .flatten()
+                        .expect("a timeout is set");
+                    std::thread::sleep(t + Duration::from_millis(20));
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+            }
+        }
+        fn apply_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+            self.applied.push(t);
+            Ok(())
+        }
+    }
+
+    fn frame(f: &Frame<'_>) -> Vec<u8> {
+        let mut v = Vec::new();
+        wire::encode_frame(f, &mut v);
+        v
+    }
+
+    /// §7 "Timeouts and signals": a read that `Timed` ends with `TimedOut` (a
+    /// signal arriving when nothing is left of the timeout) is a timeout like
+    /// the socket's own `WouldBlock`. With records pending it means "commit and
+    /// ACK now", and the session goes on.
+    #[test]
+    fn timed_out_with_records_pending_commits_acks_and_keeps_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ReceiverConfig::new(WalConfig {
+            segment_size: 4096,
+            max_record_size: 64,
+        });
+        cfg.batch_records = 100; // only the timer can commit one record
+        cfg.batch_interval = Duration::from_millis(50);
+        cfg.idle_timeout = Some(Duration::from_secs(30));
+        let mut rx = Receiver::open(&tmp.path().join("wal"), cfg).unwrap();
+
+        // The receiver's answers go to a real socket the test reads.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (out, _) = listener.accept().unwrap();
+
+        let src = Scripted {
+            steps: vec![
+                Step::Bytes(frame(&Frame::Serving {
+                    from_lsn: Lsn(1),
+                    primary_oldest: Lsn(1),
+                })),
+                Step::Bytes(frame(&Frame::Record {
+                    lsn: Lsn(1),
+                    payload: b"pending",
+                })),
+                Step::SignalAfterTheTimeout,
+                Step::Bytes(frame(&Frame::Heartbeat {
+                    durable_lsn: Lsn(0),
+                })),
+            ],
+            applied: Vec::new(),
+        };
+        let res = rx.session_on(&out, src);
+        // The script ran to its end: the session was not ended by the timeout.
+        match &res {
+            Err(ReplError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+            other => panic!(
+                "a TimedOut read with a record pending must commit and go on; the session \
+                 ended with {other:?}"
+            ),
+        }
+        assert_eq!(rx.durable_lsn(), Lsn(1), "the pending record was committed");
+        drop(out);
+        let mut rd = FrameReader::new(peer, Limits::new(0));
+        assert!(matches!(rd.read_frame().unwrap(), Frame::Hello { .. }));
+        assert_eq!(
+            rd.read_frame().unwrap(),
+            Frame::Ack {
+                durable_lsn: Lsn(1)
+            },
+            "the timer's commit is ACKed before anything else"
+        );
+        assert_eq!(
+            rd.read_frame().unwrap(),
+            Frame::Heartbeat {
+                durable_lsn: Lsn(1)
+            },
+            "the HEARTBEAT sent after the timeout was still answered"
+        );
+        let mut rest = Vec::new();
+        rd.get_mut().read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{rest:?}");
+    }
 }
