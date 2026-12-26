@@ -14,10 +14,25 @@
 //!     cargo test --test lazyfs_torn
 //! ```
 //! prints exactly one line on stdout,
-//! `TORN-VERDICT <case> PASS|VIOLATION(F2)|UNDECIDED(F3:<class>)|INCONCLUSIVE <detail>`
-//! (`<class>` is what `open` did in the F3 state: `TornMidLog` today)
+//! `TORN-VERDICT <case> PASS|VIOLATION(F2)|INCONCLUSIVE <detail>`
 //! (and `FAIL <detail>` for a contract failure that is not F2 — a word no
 //! manifest entry can match), and writes `<TORN_WORK>/report/<case>.md`.
+//!
+//! # The salvage cases (kickoff Q2, Part C: C2, C3, C4)
+//!
+//! A case whose crashed image is audit F3's state (a torn record at `x` and an
+//! intact record of the same write inside the scan bound) first runs a strict
+//! `open`, which must fail with `TornMidLog` at `(1, x)` and write nothing.
+//! It then opens with a `Salvage` request built from that error and a floor
+//! equal to the number of acknowledged records, and asserts, from LazyFS's
+//! **root** directory: the evidence file holds exactly the tail as that `open`
+//! found it, and `[x, segment_size)` of the segment is zero. `verify_m4` then
+//! runs on the salvaged log. The fabricated twins are in `tests/salvage.rs`.
+//!
+//! The crash cases (C4) tear the salvage's own zero write in a child process
+//! and assert G10 on the fault-free remount. One case salvages, drops the
+//! handle and clears LazyFS's cache before it reads the root (a power loss
+//! right after `open` returned).
 //!
 //! Every LazyFS torn fault kills LazyFS, so each case owns its mounts: mount,
 //! set up, arm on the FIFO at a sync point, run the faulted step, see LazyFS
@@ -60,10 +75,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use open_wal::{Lsn, Wal, WalConfig};
+use open_wal::{Lsn, Salvage, TailState, Wal, WalConfig, WalError};
 use torn_common::{
-    Dump, Outcome, Plan, SEG_HEADER, State, analyze, encode_run, error_class, framed, payload,
-    verify_m4,
+    Dump, Outcome, Plan, SEG_HEADER, State, analyze, encode_run, framed, payload, verify_m4,
 };
 
 const SEGMENT_NAME: &str = "00000000000000000001.wal";
@@ -118,6 +132,9 @@ enum Intent {
     /// `torn-seq persist=1`: the first write of the run persists, LazyFS dies
     /// at the second.
     FirstWriteOnly,
+    /// `torn-seq persist=n` (n >= 2): only the n-th write of the run persists;
+    /// LazyFS dies at it.
+    NthWriteOnly(usize),
     /// `torn-op` on the first write of the run: only its bytes up to this
     /// absolute offset persist.
     FirstWriteUpTo(u64),
@@ -143,13 +160,52 @@ struct Stage {
 enum Kind {
     /// All of kickoff M4.
     Contract,
-    /// Characterization only (audit F3): report what `open` does.
-    F3,
+    /// Kickoff Q2 C2 / C3: the crashed image is audit F3's state. A strict
+    /// `open` fails with `TornMidLog`; a salvage built from that error and the
+    /// number of acknowledged records is accepted; the evidence file and the
+    /// zero tail are read from LazyFS's root; then all of kickoff M4.
+    Salvage(Tail),
+    /// Kickoff Q2 C4: the last stage tears the zero write of a salvaging `open`
+    /// (a child process). G10 on the fault-free remount. `retry`: the crashed
+    /// image is still the F3 state, a strict `open` returns the same
+    /// `TornMidLog` and the salvage is repeated (the tail it must find is
+    /// given); `None`: the crashed image has a zero header at `x` and a strict
+    /// `open` succeeds with `durable_lsn = e - 1`.
+    SalvageCrash { retry: Option<Tail> },
+    /// Kickoff Q2 mutation row 28: salvage, drop the handle, `clear-cache`,
+    /// then read the segment and the evidence file from LazyFS's root.
+    SalvageDurable(Tail),
     /// Kickoff N5: the zeroing `open` does is durable when `open` returns, on
     /// the clean-end path (state F2) and on the torn-tail path (any other
     /// state). `open` on the crashed state, drop the handle, `clear-cache`,
     /// read the image from LazyFS's root, reopen.
     ZeroingDurable,
+}
+
+/// What a salvaging `open` must find beyond `x`, pinned by hand per case and
+/// checked against the image before the salvage runs.
+#[derive(Clone, Copy, PartialEq)]
+struct Tail {
+    /// The records of the torn batch that are whole in the image, as inclusive
+    /// LSN ranges. Their count is `valid_dropped`, the highest is
+    /// `last_valid_dropped`.
+    intact: &'static [(u64, u64)],
+    shape: Shape,
+}
+
+/// The shape of the damage, asserted from the image (anti-vacuity).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shape {
+    /// One stretch of damaged records, starting with the record at `x`.
+    OneHole,
+    /// Two stretches of damaged records with intact records between them.
+    TwoHoles,
+    /// As `OneHole`, and of the header at `x` only the first 8 bytes (CRC and
+    /// length) are there: bytes 8..20 are zero.
+    PartialHeaderAtX,
+    /// As `TwoHoles`, and the second stretch holds a run of zero bytes longer
+    /// than the scan bound.
+    HoleBeyondScanBound,
 }
 
 struct Case {
@@ -193,7 +249,42 @@ const ZEROING: Geom = Geom {
     batch: 80,
 };
 
+/// Kickoff Q2 C3, two lost blocks: the batch 4..=20 at [3136, 20544).
+const TWO_BLOCKS: Geom = Geom {
+    segment_size: 256 * 1024,
+    max_record_size: 8192,
+    payload_len: 1000,
+    committed: 3,
+    batch: 17,
+};
+
+/// Kickoff Q2 C3, the header at `x` partly persisted: 4072-byte frames put the
+/// batch at offset 12280 = 3 * 4096 - 8, so the 20-byte header at `x` has its
+/// first 8 bytes (CRC, length) in one block and the rest in the next.
+const HEADER_SPLIT: Geom = Geom {
+    segment_size: 256 * 1024,
+    max_record_size: 16384,
+    payload_len: 4052,
+    committed: 3,
+    batch: 10,
+};
+
+/// Kickoff Q2 C3, a hole longer than the scan bound inside the last write:
+/// 9024-byte frames (the largest for `max_record_size` 9000, scan bound 9028),
+/// so a whole block fits inside the record at `x` = 27136 and the next record
+/// is still inside the scan bound.
+const LONG_HOLE: Geom = Geom {
+    segment_size: 256 * 1024,
+    max_record_size: 9000,
+    payload_len: 9000,
+    committed: 3,
+    batch: 12,
+};
+
 const SAME_PROCESS: &str = "open,commit_n,append,wait,commit";
+/// Kickoff Q2 C4: a strict `open` (it must fail with `TornMidLog`), the arming
+/// point, then the salvaging `open` built from that error.
+const SALVAGE_PROCESS: &str = "strict,wait,salvage";
 
 fn cases() -> Vec<Case> {
     let one = |intent, expect| {
@@ -222,10 +313,13 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "op-f3-middle-block-lost",
-            what: "torn-op: first and last parts persist, [4096, 8192) is lost; it starts inside record 4 and record 9 is intact within the scan bound (audit F3)",
+            what: "torn-op: first and last parts persist, [4096, 8192) is lost; it starts inside record 4 and record 9 is intact within the scan bound (audit F3). Strict open: TornMidLog. Salvage with floor 3: accepted (kickoff Q2 C2)",
             geom: SMALL,
             stages: one(Intent::Persist(vec![(x, 4096), (8192, end)]), State::F3),
-            kind: Kind::F3,
+            kind: Kind::Salvage(Tail {
+                intact: &[(9, 13)],
+                shape: Shape::OneHole,
+            }),
         },
         Case {
             name: "op-hole-beyond-scan-bound",
@@ -358,6 +452,116 @@ fn cases() -> Vec<Case> {
             ],
             kind: Kind::Contract,
         },
+        Case {
+            name: "op-f3-two-blocks-lost",
+            what: "kickoff Q2 C3: two lost blocks in the last write, [4096, 8192) and [12288, 16384) of a 17-record batch; records 9..=11 and 17..=20 are whole. Strict open: TornMidLog. Salvage: accepted",
+            geom: TWO_BLOCKS,
+            stages: one(
+                Intent::Persist(vec![
+                    (TWO_BLOCKS.x(), 4096),
+                    (8192, 12288),
+                    (16384, TWO_BLOCKS.batch_end()),
+                ]),
+                State::F3,
+            ),
+            kind: Kind::Salvage(Tail {
+                intact: &[(9, 11), (17, 20)],
+                shape: Shape::TwoHoles,
+            }),
+        },
+        Case {
+            name: "op-f3-header-at-x-partly-persisted",
+            what: "kickoff Q2 C3: the torn record is the first of its batch and its header straddles a block boundary (x = 12280): the block [12288, 16384) is lost, so of the header at x only the CRC and the length persist. Strict open: TornMidLog. Salvage: accepted",
+            geom: HEADER_SPLIT,
+            stages: one(
+                Intent::Persist(vec![
+                    (HEADER_SPLIT.x(), 12288),
+                    (16384, HEADER_SPLIT.batch_end()),
+                ]),
+                State::F3,
+            ),
+            kind: Kind::Salvage(Tail {
+                intact: &[(6, 13)],
+                shape: Shape::PartialHeaderAtX,
+            }),
+        },
+        Case {
+            name: "op-f3-hole-beyond-scan-bound-in-last-write",
+            what: "kickoff Q2 C3: a lost block inside record 4 ([28672, 32768)), record 5 whole inside the scan bound, then a hole of 16384 bytes ([49152, 65536), scan bound 9028), then records 9..=15 of the same write. Strict open: TornMidLog. Salvage: accepted",
+            geom: LONG_HOLE,
+            stages: one(
+                Intent::Persist(vec![
+                    (LONG_HOLE.x(), 28672),
+                    (32768, 49152),
+                    (65536, LONG_HOLE.batch_end()),
+                ]),
+                State::F3,
+            ),
+            kind: Kind::Salvage(Tail {
+                intact: &[(5, 5), (9, 15)],
+                shape: Shape::HoleBeyondScanBound,
+            }),
+        },
+        Case {
+            name: "seq-salvage-torn-zeroing-first-chunk",
+            what: "kickoff Q2 C4: the F3 tear ([4096, 8192) of an 80-record batch lost); a child runs a strict open (TornMidLog), then torn-seq persist=1 is armed and the child salvages: the evidence file is written, the first write of the zeroing persists and LazyFS dies at the second. G10: the evidence file is complete and equals the pre-salvage tail; a strict open succeeds with durable_lsn = e - 1",
+            geom: ZEROING,
+            stages: vec![
+                Stage {
+                    procs: vec![SAME_PROCESS],
+                    intent: Intent::Persist(vec![(ZEROING.x(), 4096), (8192, ZEROING.batch_end())]),
+                    data: Data::Batch,
+                    expect: State::F3,
+                },
+                Stage {
+                    procs: vec![SALVAGE_PROCESS],
+                    intent: Intent::FirstWriteOnly,
+                    data: Data::Zeros,
+                    expect: State::F2,
+                },
+            ],
+            kind: Kind::SalvageCrash { retry: None },
+        },
+        Case {
+            name: "seq-salvage-torn-zeroing-later-chunk",
+            what: "kickoff Q2 C4: the same, with torn-seq persist=2: only the second write of the salvage's zeroing persists (it covers the end of the torn batch), so the record at x and the records after the first hole are still there. G10: a strict open returns the same TornMidLog; the salvage is repeated; evidence 0 equals the pre-salvage tail, evidence 1 equals it except where it is zero",
+            geom: ZEROING,
+            stages: vec![
+                Stage {
+                    procs: vec![SAME_PROCESS],
+                    intent: Intent::Persist(vec![(ZEROING.x(), 4096), (8192, ZEROING.batch_end())]),
+                    data: Data::Batch,
+                    expect: State::F3,
+                },
+                Stage {
+                    procs: vec![SALVAGE_PROCESS],
+                    intent: Intent::NthWriteOnly(2),
+                    data: Data::Zeros,
+                    expect: State::F3,
+                },
+            ],
+            kind: Kind::SalvageCrash {
+                retry: Some(Tail {
+                    intact: &[(9, 67)],
+                    shape: Shape::TwoHoles,
+                }),
+            },
+        },
+        Case {
+            name: "op-f3-salvage-survives-power-loss",
+            what: "kickoff Q2 mutation row 28: the F3 tear ([4096, 8192) of an 80-record batch lost); strict open TornMidLog; the salvage is accepted; after the handle is dropped and LazyFS's cache is cleared (a power loss), [x, segment_size) is zero in the backing file, the evidence file there is complete and equals the pre-salvage tail, and a reopen reports Clean",
+            geom: ZEROING,
+            stages: vec![Stage {
+                procs: vec![SAME_PROCESS],
+                intent: Intent::Persist(vec![(ZEROING.x(), 4096), (8192, ZEROING.batch_end())]),
+                data: Data::Batch,
+                expect: State::F3,
+            }],
+            kind: Kind::SalvageDurable(Tail {
+                intact: &[(9, 83)],
+                shape: Shape::OneHole,
+            }),
+        },
     ]
 }
 
@@ -397,6 +601,8 @@ fn child_main(ops: &str) {
     let (committed, batch) = (counts[0], counts[1]);
 
     let mut wal: Option<Wal> = None;
+    // The coordinates of the `TornMidLog` the `strict` op got.
+    let mut diagnosed: Option<(Lsn, u64)> = None;
     let append = |wal: &mut Wal, n: u64| {
         for _ in 0..n {
             let lsn = wal.last_lsn().0 + 1;
@@ -423,6 +629,60 @@ fn child_main(ops: &str) {
                     return;
                 }
             },
+            // A strict `open` that must fail with `TornMidLog`. Anything else
+            // ends the child before the arming point.
+            "strict" => match Wal::open(&dir, cfg) {
+                Err(WalError::TornMidLog { segment, offset }) => {
+                    append_ledger(
+                        &ledger,
+                        &format!(
+                            "strict-err TornMidLog segment={} offset={offset}",
+                            segment.0
+                        ),
+                    );
+                    diagnosed = Some((segment, offset));
+                }
+                Ok((_, r)) => {
+                    append_ledger(
+                        &ledger,
+                        &format!(
+                            "strict-ok durable={} tail={:?}",
+                            r.durable_lsn.0, r.tail_state
+                        ),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    append_ledger(&ledger, &format!("strict-err {e:?}"));
+                    return;
+                }
+            },
+            // The salvaging `open`: the request is built from the error `strict`
+            // got and from the ledger's last acknowledged LSN.
+            "salvage" => {
+                let (segment, offset) = diagnosed.expect("strict first");
+                let request = Salvage {
+                    segment,
+                    offset,
+                    acknowledged_floor: Lsn(last_ledger(Path::new(&ledger), "ack ")),
+                };
+                match Wal::options().salvage(request).open(&dir, cfg) {
+                    Ok((w, r)) => {
+                        append_ledger(
+                            &ledger,
+                            &format!(
+                                "salvage-ok durable={} tail={:?}",
+                                r.durable_lsn.0, r.tail_state
+                            ),
+                        );
+                        wal = Some(w);
+                    }
+                    Err(e) => {
+                        append_ledger(&ledger, &format!("salvage-err {e:?}"));
+                        return;
+                    }
+                }
+            }
             "commit_n" => {
                 let w = wal.as_mut().expect("open first");
                 append(w, committed);
@@ -767,6 +1027,544 @@ fn verify_zeroing_durable(
     ))
 }
 
+// --- kickoff Q2, Part C: the salvage on LazyFS --------------------------------
+
+/// Why a salvage case stopped before `PASS`.
+enum Stop {
+    /// A contract assertion failed.
+    Fail(String),
+    /// The case did not reach or prove the state it is about.
+    Inconclusive(String),
+}
+
+struct SalvageCtx<'a> {
+    mount: &'a Mount,
+    /// The WAL directory through the mount.
+    dir: &'a Path,
+    /// The same directory in LazyFS's root: what is on stable storage.
+    root_wal: PathBuf,
+    /// Where `verify_m4` puts its copy for the second pass.
+    scratch: PathBuf,
+    g: &'a Geom,
+    plan: Plan,
+    ledger: &'a Path,
+}
+
+fn names(dir: &Path) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+fn evidence_name(x: u64, n: u32) -> String {
+    format!("{SEGMENT_NAME}.salvaged.{x:020}.{n}")
+}
+
+/// The LSNs of the torn batch whose whole frame is in `img`, byte for byte as
+/// the independent encoder lays it out (batch indexes included).
+fn intact_in(img: &[u8], g: &Geom) -> Vec<u64> {
+    let batch = encode_run(
+        g.committed + 1,
+        g.committed + g.batch,
+        g.payload_len,
+        &[g.committed + 1],
+    );
+    let f = g.framed() as usize;
+    (0..g.batch as usize)
+        .filter(|i| {
+            let at = g.x() as usize + i * f;
+            img.len() >= at + f && img[at..at + f] == batch[i * f..(i + 1) * f]
+        })
+        .map(|i| g.committed + 1 + i as u64)
+        .collect()
+}
+
+/// The image holds exactly the tail the case pinned (which records of the
+/// torn batch are whole, and the shape of the damage). Returns what a salvage
+/// must report: `(valid_dropped, last_valid_dropped)`.
+fn check_tail(img: &[u8], g: &Geom, tail: Tail) -> Result<(u64, u64), String> {
+    let intact = intact_in(img, g);
+    let pinned: Vec<u64> = tail.intact.iter().flat_map(|&(a, b)| a..=b).collect();
+    if intact != pinned {
+        return Err(format!(
+            "the records of the torn batch that are whole in the image are {intact:?}; the case pins {:?}",
+            tail.intact
+        ));
+    }
+    let (first, last) = (g.committed + 1, g.committed + g.batch);
+    // Stretches of damaged records, as inclusive LSN ranges.
+    let mut holes: Vec<(u64, u64)> = Vec::new();
+    for lsn in (first..=last).filter(|l| !intact.contains(l)) {
+        match holes.last_mut() {
+            Some(h) if h.1 + 1 == lsn => h.1 = lsn,
+            _ => holes.push((lsn, lsn)),
+        }
+    }
+    if holes.first().map(|h| h.0) != Some(first) {
+        return Err(format!(
+            "the record at x (LSN {first}) is whole in the image"
+        ));
+    }
+    let x = g.x() as usize;
+    let want_holes = match tail.shape {
+        Shape::OneHole | Shape::PartialHeaderAtX => 1,
+        Shape::TwoHoles | Shape::HoleBeyondScanBound => 2,
+    };
+    if holes.len() != want_holes {
+        return Err(format!(
+            "the damaged records are {holes:?}: {} stretch(es), the case ({:?}) needs {want_holes}",
+            holes.len(),
+            tail.shape
+        ));
+    }
+    match tail.shape {
+        Shape::OneHole | Shape::TwoHoles => {}
+        Shape::PartialHeaderAtX => {
+            let h = &img[x..x + 20];
+            if h[..8].iter().all(|&b| b == 0) || h[8..].iter().any(|&b| b != 0) {
+                return Err(format!(
+                    "the header at x = {x} is {h:?}: the case needs its first 8 bytes there and bytes 8..20 zero"
+                ));
+            }
+        }
+        Shape::HoleBeyondScanBound => {
+            let off = |lsn: u64| (g.x() + (lsn - first) * g.framed()) as usize;
+            let (a, b) = (off(holes[1].0), off(holes[1].1 + 1));
+            let longest = img[a..b]
+                .split(|&v| v != 0)
+                .map(<[u8]>::len)
+                .max()
+                .unwrap_or(0) as u64;
+            let bound = torn_common::scan_bound(g.max_record_size);
+            if longest <= bound {
+                return Err(format!(
+                    "the longest run of zero bytes in the second damaged stretch is {longest} bytes, not longer than the scan bound {bound}"
+                ));
+            }
+        }
+    }
+    let highest = *intact
+        .last()
+        .ok_or("no record of the torn batch is whole in the image")?;
+    Ok((intact.len() as u64, highest))
+}
+
+/// G10 on the evidence files, read from LazyFS's root: exactly the files
+/// `.0 ..= .(want - 1)` for the coordinates `(1, x)` exist; each is complete
+/// (`segment_size - x` bytes); the lowest-numbered one equals the pre-salvage
+/// tail; each later one equals it except where it is zero. No `.salvaging`
+/// file is left. Returns a description and the bytes of every file.
+fn check_evidence(
+    ctx: &SalvageCtx,
+    pre_tail: &[u8],
+    want: u32,
+) -> Result<(String, Vec<Vec<u8>>), Stop> {
+    let x = ctx.g.x();
+    let listing = names(&ctx.root_wal).map_err(Stop::Inconclusive)?;
+    if let Some(n) = listing.iter().find(|n| n.ends_with(".salvaging")) {
+        return Err(Stop::Fail(format!(
+            "a temporary evidence file is left in the directory: {n} (listing {listing:?})"
+        )));
+    }
+    let found: Vec<&String> = listing
+        .iter()
+        .filter(|n| n.contains(".salvaged."))
+        .collect();
+    let expected: Vec<String> = (0..want).map(|n| evidence_name(x, n)).collect();
+    if found
+        .iter()
+        .map(|n| n.as_str())
+        .ne(expected.iter().map(String::as_str))
+    {
+        return Err(Stop::Fail(format!(
+            "evidence files in LazyFS's root: {found:?}, expected {expected:?}"
+        )));
+    }
+    let mut text = Vec::new();
+    let mut all = Vec::new();
+    for (n, name) in expected.iter().enumerate() {
+        let bytes = std::fs::read(ctx.root_wal.join(name))
+            .map_err(|e| Stop::Fail(format!("cannot read {name} from LazyFS's root: {e}")))?;
+        if bytes.len() != pre_tail.len() {
+            return Err(Stop::Fail(format!(
+                "the evidence file {name} is not complete in LazyFS's root: {} bytes, the tail [{x}, {}) is {} bytes (G6 / G10)",
+                bytes.len(),
+                ctx.g.segment_size,
+                pre_tail.len()
+            )));
+        }
+        if n == 0 {
+            if let Some(at) = bytes.iter().zip(pre_tail).position(|(a, b)| a != b) {
+                return Err(Stop::Fail(format!(
+                    "the lowest-numbered evidence file {name} differs from the pre-salvage tail at tail offset {at} (G6 / G10)"
+                )));
+            }
+            text.push(format!(".0=pre-salvage-tail({} B)", bytes.len()));
+        } else {
+            if let Some(at) = bytes
+                .iter()
+                .zip(pre_tail)
+                .position(|(a, b)| a != b && *a != 0)
+            {
+                return Err(Stop::Fail(format!(
+                    "the evidence file {name} differs from the pre-salvage tail at tail offset {at}, where it is not zero (G10)"
+                )));
+            }
+            let zeroed = bytes.iter().zip(pre_tail).filter(|(a, b)| a != b).count();
+            text.push(format!(
+                ".{n}=pre-salvage-tail-except-{zeroed}-zeroed-bytes"
+            ));
+        }
+        all.push(bytes);
+    }
+    Ok((format!("evidence=[{}]", text.join(",")), all))
+}
+
+/// A strict `open` on the image `img`: it must fail with `TornMidLog` at
+/// `(1, x)`, and leave the listing and the segment's bytes as they were.
+fn strict_tornmidlog(ctx: &SalvageCtx, img: &[u8]) -> Result<String, Stop> {
+    let x = ctx.g.x();
+    let before = names(ctx.dir).map_err(Stop::Inconclusive)?;
+    let text = match Wal::open(ctx.dir, ctx.g.cfg()) {
+        Err(e @ WalError::TornMidLog { .. }) => {
+            let ok = matches!(e, WalError::TornMidLog { segment, offset } if segment == Lsn(1) && offset == x);
+            if !ok {
+                return Err(Stop::Fail(format!(
+                    "strict open: expected TornMidLog at (1, {x}), got {e:?}"
+                )));
+            }
+            format!("strict=Err({e:?})")
+        }
+        Err(e) => {
+            return Err(Stop::Fail(format!(
+                "strict open: expected TornMidLog at (1, {x}), got {e:?}"
+            )));
+        }
+        Ok((_, rep)) => {
+            return Err(Stop::Fail(format!(
+                "strict open: expected TornMidLog at (1, {x}), got Ok(durable={},tail={:?})",
+                rep.durable_lsn.0, rep.tail_state
+            )));
+        }
+    };
+    let after = names(ctx.dir).map_err(Stop::Inconclusive)?;
+    if after != before {
+        return Err(Stop::Fail(format!(
+            "{text}: the failed strict open changed the directory listing: {before:?} -> {after:?}"
+        )));
+    }
+    for (what, dir) in [
+        ("through the mount", ctx.dir),
+        ("in LazyFS's root", ctx.root_wal.as_path()),
+    ] {
+        let now = std::fs::read(dir.join(SEGMENT_NAME))
+            .map_err(|e| Stop::Inconclusive(format!("cannot read the segment {what}: {e}")))?;
+        if now != img {
+            return Err(Stop::Fail(format!(
+                "{text}: the failed strict open changed the segment's bytes {what}"
+            )));
+        }
+    }
+    Ok(text)
+}
+
+/// The salvaging `open` on the image `found`, with the request built from the
+/// strict error (`(1, x)`) and a floor equal to the acknowledged count.
+///
+/// The report must be `Salvaged` with the pinned counts and evidence number
+/// `seq`, and `durable_lsn` the acknowledged count (`e - 1`). Then, from
+/// LazyFS's **root** (what is on stable storage): the segment is
+/// `segment_size` long, unchanged below `x` and zero over `[x, segment_size)`
+/// (G5, G7); the evidence file `seq` holds exactly `found[x..]` (G6).
+///
+/// With `power_loss` the handle is dropped and LazyFS's cache cleared before
+/// the root is read, and no handle is returned.
+fn salvage(
+    ctx: &SalvageCtx,
+    found: &[u8],
+    counts: (u64, u64),
+    seq: u32,
+    power_loss: bool,
+) -> Result<(Option<Wal>, String), Stop> {
+    let (g, x, acked) = (ctx.g, ctx.g.x(), ctx.plan.acked);
+    let request = Salvage {
+        segment: Lsn(1),
+        offset: x,
+        acknowledged_floor: Lsn(acked),
+    };
+    let (wal, rep) = match Wal::options().salvage(request).open(ctx.dir, g.cfg()) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(Stop::Fail(format!(
+                "salvage=Err({e:?}): the salvage of a torn last write, with floor {acked}, must be accepted"
+            )));
+        }
+    };
+    let text = format!(
+        "salvage=Ok(durable={},tail={:?})",
+        rep.durable_lsn.0, rep.tail_state
+    );
+    let want = TailState::Salvaged {
+        segment_base: Lsn(1),
+        offset: x,
+        first_dropped: Lsn(acked + 1),
+        last_valid_dropped: Lsn(counts.1),
+        valid_dropped: counts.0,
+        evidence_seq: seq,
+    };
+    if rep.durable_lsn.0 != acked || rep.tail_state != want {
+        return Err(Stop::Fail(format!(
+            "{text}: expected durable {acked} and {want:?} (G5, G8)"
+        )));
+    }
+    let (wal, when) = if power_loss {
+        drop(wal);
+        ctx.mount.clear_cache().map_err(Stop::Inconclusive)?;
+        (None, "after the handle was dropped and the cache cleared")
+    } else {
+        (Some(wal), "when the salvaging open returned")
+    };
+    let img = std::fs::read(ctx.root_wal.join(SEGMENT_NAME))
+        .map_err(|e| Stop::Fail(format!("{text}: cannot read the root image: {e}")))?;
+    if img.len() as u64 != g.segment_size {
+        return Err(Stop::Fail(format!(
+            "{text}: {when} the root image is {} bytes, expected {}",
+            img.len(),
+            g.segment_size
+        )));
+    }
+    if let Some(at) = img.iter().skip(x as usize).position(|&b| b != 0) {
+        return Err(Stop::Fail(format!(
+            "{text}: {when}, [{x}, {}) of the backing file is not all zero: first non-zero byte at {} (G7 / D10: the zeroing of the salvage was not durable when open returned)",
+            g.segment_size,
+            x + at as u64
+        )));
+    }
+    if img[..x as usize] != found[..x as usize] {
+        return Err(Stop::Fail(format!(
+            "{text}: bytes below x = {x} changed (G5)"
+        )));
+    }
+    let name = evidence_name(x, seq);
+    let evidence = std::fs::read(ctx.root_wal.join(&name)).map_err(|e| {
+        Stop::Fail(format!(
+            "{text}: {when} the evidence file {name} cannot be read from LazyFS's root: {e} (G6)"
+        ))
+    })?;
+    if evidence != found[x as usize..] {
+        return Err(Stop::Fail(format!(
+            "{text}: {when} the evidence file {name} in LazyFS's root ({} bytes) is not the tail [{x}, {}) as the salvaging open found it ({} bytes) (G6)",
+            evidence.len(),
+            g.segment_size,
+            found.len() - x as usize
+        )));
+    }
+    Ok((
+        wal,
+        format!(
+            "{text}{} root-image-zero=[{x},{})",
+            if power_loss { " clear-cache" } else { "" },
+            g.segment_size
+        ),
+    ))
+}
+
+/// A reader on `wal` returns exactly the acknowledged records, byte-identical.
+fn replay_acked(wal: &Wal, g: &Geom, acked: u64) -> Result<(), Stop> {
+    let mut r = wal
+        .reader_from(Lsn(0))
+        .map_err(|e| Stop::Fail(format!("reader_from(0): {e:?}")))?;
+    let mut n = 0u64;
+    while let Some(item) = r.next() {
+        let (lsn, bytes) = item.map_err(|e| Stop::Fail(format!("reader: {e:?}")))?;
+        n += 1;
+        if lsn != Lsn(n) || bytes != payload(0, n, g.payload_len).as_slice() {
+            return Err(Stop::Fail(format!(
+                "replay after the salvage: record {n} is wrong (D6)"
+            )));
+        }
+    }
+    if n != acked {
+        return Err(Stop::Fail(format!(
+            "replay after the salvage ends at {n}, expected {acked} (G5)"
+        )));
+    }
+    Ok(())
+}
+
+/// All of kickoff M4 through `verify_m4`; the recovering `open` inside it must
+/// report `durable_lsn` = the acknowledged count and the tail state `tail`.
+fn m4(ctx: &SalvageCtx, tail: TailState) -> Result<String, Stop> {
+    let v = verify_m4(ctx.dir, &ctx.scratch, &ctx.plan);
+    let open = match (&v.recovered, &v.outcome) {
+        (Some((d, t)), _) => format!("Ok(durable={d},tail={t:?})"),
+        (None, Outcome::OpenErr(e)) => format!("Err({e})"),
+        (None, _) => "not-reached".to_string(),
+    };
+    match v.outcome {
+        Outcome::Pass { new_commits } => {
+            if v.recovered != Some((ctx.plan.acked, tail)) {
+                return Err(Stop::Fail(format!(
+                    "the open after it reports {open}, expected durable {} and {tail:?} (G9 / G10)",
+                    ctx.plan.acked
+                )));
+            }
+            Ok(format!(
+                "{open} new-commits={new_commits} m4-holds(tail-zero,both-passes)"
+            ))
+        }
+        Outcome::F2 { at_lsn, detail } => Err(Stop::Fail(format!(
+            "open={open}: stale records survive (D10 / D6) at-lsn={at_lsn}: {detail}"
+        ))),
+        Outcome::Fail(m) => Err(Stop::Fail(format!("open={open} {m}"))),
+        Outcome::OpenErr(e) => Err(Stop::Fail(format!("the open after it failed: {e}"))),
+    }
+}
+
+/// Kickoff Q2 C2 / C3 (and, with `power_loss`, mutation row 28) on the
+/// fault-free remount of the crashed state `img`.
+fn verify_salvage(
+    ctx: &SalvageCtx,
+    img: &[u8],
+    tail: Tail,
+    power_loss: bool,
+) -> Result<String, Stop> {
+    let (g, x, acked) = (ctx.g, ctx.g.x() as usize, ctx.plan.acked);
+    let counts = check_tail(img, g, tail).map_err(Stop::Inconclusive)?;
+    let strict = strict_tornmidlog(ctx, img)?;
+    let (wal, salvaged) = salvage(ctx, img, counts, 0, power_loss)?;
+    if let Some(wal) = wal {
+        replay_acked(&wal, g, acked)?;
+    }
+    let (evidence, files) = check_evidence(ctx, &img[x..], 1)?;
+    if power_loss {
+        // A reopen through the just-cleared mount: Clean, the same durable_lsn.
+        let (wal, rep) = Wal::open(ctx.dir, g.cfg())
+            .map_err(|e| Stop::Fail(format!("reopen after clear-cache failed: {e:?}")))?;
+        if rep.durable_lsn.0 != acked || rep.tail_state != TailState::Clean {
+            return Err(Stop::Fail(format!(
+                "{salvaged}: the reopen after clear-cache reports durable {} tail {:?}, expected {acked} Clean (G9, D7)",
+                rep.durable_lsn.0, rep.tail_state
+            )));
+        }
+        replay_acked(&wal, g, acked)?;
+        return Ok(format!(
+            "{strict} {salvaged} {evidence} reopen=Ok(durable={acked},tail=Clean)"
+        ));
+    }
+    let after = m4(ctx, TailState::Clean)?;
+    // Nothing touched the evidence file while new records were written.
+    if check_evidence(ctx, &img[x..], 1)?.1 != files {
+        return Err(Stop::Fail(
+            "the evidence file changed after the salvage".into(),
+        ));
+    }
+    Ok(format!("{strict} {salvaged} {evidence} reopen={after}"))
+}
+
+/// Kickoff Q2 C4 on the fault-free remount: `images[0]` is the F3 state the
+/// salvaging child found, `images[1]` the state its torn zero write left.
+///
+/// G10: every `.salvaged.` file is complete; the lowest-numbered one equals
+/// the pre-salvage tail; each later one equals it except where it is zero;
+/// and a strict `open` returns the same `TornMidLog` (then the salvage is
+/// repeated) or `Ok` with `durable_lsn = e - 1`.
+fn verify_salvage_crash(
+    ctx: &SalvageCtx,
+    images: &[Vec<u8>],
+    state: State,
+    retry: Option<Tail>,
+) -> Result<String, Stop> {
+    let (g, x, acked) = (ctx.g, ctx.g.x() as usize, ctx.plan.acked);
+    let [pre, crashed] = images else {
+        return Err(Stop::Inconclusive(format!(
+            "the case needs two faulted stages, it has {}",
+            images.len()
+        )));
+    };
+    // What the child did before LazyFS died.
+    let ledger = std::fs::read_to_string(ctx.ledger).unwrap_or_default();
+    let diagnosed = format!("strict-err TornMidLog segment=1 offset={x}");
+    if !ledger.lines().any(|l| l == diagnosed) {
+        return Err(Stop::Inconclusive(format!(
+            "before the crash the child's strict open did not return TornMidLog at (1, {x}); ledger: {:?}",
+            ledger
+                .lines()
+                .filter(|l| l.starts_with("strict"))
+                .collect::<Vec<_>>()
+        )));
+    }
+    let Some(crash) = ledger.lines().find_map(|l| l.strip_prefix("salvage-err ")) else {
+        return Err(Stop::Inconclusive(
+            "the salvaging open did not fail in the child although LazyFS died inside it".into(),
+        ));
+    };
+    let head = format!("before-crash: strict=TornMidLog(1,{x}) salvage=Err({crash});");
+    // The evidence the crashed salvage left, before anything else runs.
+    let (evidence, _) = check_evidence(ctx, &pre[x..], 1)?;
+    match (state, retry) {
+        (State::F3, Some(tail)) => {
+            let counts = check_tail(crashed, g, tail).map_err(Stop::Inconclusive)?;
+            let strict = strict_tornmidlog(ctx, crashed)?;
+            let (wal, salvaged) = salvage(ctx, crashed, counts, 1, false)?;
+            if let Some(wal) = wal {
+                replay_acked(&wal, g, acked)?;
+            }
+            let (evidence2, files) = check_evidence(ctx, &pre[x..], 2)?;
+            if files[1] == files[0] {
+                return Err(Stop::Inconclusive(
+                    "the second evidence file equals the first: the torn zero write left nothing to tell them apart".into(),
+                ));
+            }
+            let after = m4(ctx, TailState::Clean)?;
+            if check_evidence(ctx, &pre[x..], 2)?.1 != files {
+                return Err(Stop::Fail(
+                    "an evidence file changed after the salvage".into(),
+                ));
+            }
+            Ok(format!(
+                "{head} after-crash: {evidence} {strict} {salvaged} {evidence2} reopen={after}"
+            ))
+        }
+        (State::F2, None) => {
+            let first_stale = crashed
+                .iter()
+                .enumerate()
+                .skip(x)
+                .find(|&(_, &b)| b != 0)
+                .map(|(i, _)| i as u64)
+                .ok_or_else(|| {
+                    Stop::Inconclusive("the crashed image holds no non-zero byte beyond x".into())
+                })?;
+            // The strict open is the recovering open inside `verify_m4`.
+            let after = m4(
+                ctx,
+                TailState::StaleBytesCleared {
+                    segment_base: Lsn(1),
+                    offset: x as u64,
+                    first_stale,
+                },
+            )?;
+            let (evidence2, _) = check_evidence(ctx, &pre[x..], 1)?;
+            Ok(format!(
+                "{head} after-crash: {evidence} strict={after} then {evidence2}"
+            ))
+        }
+        (state, retry) => Err(Stop::Inconclusive(format!(
+            "the crashed image is {state:?} and the case {} a second salvage",
+            if retry.is_some() {
+                "expects"
+            } else {
+                "does not expect"
+            }
+        ))),
+    }
+}
+
 /// `(offset, size)` of every `lfs_write` to `seg` in a piece of LazyFS log.
 fn writes_in(log: &str, seg: &Path) -> Vec<(u64, u64)> {
     let needle = format!("lfs_write(path={},size=", seg.display());
@@ -941,6 +1739,15 @@ fn derive(dry: &[(u64, u64)], intent: &Intent, geom: &Geom) -> Result<Derived, S
     };
     match intent {
         Intent::FirstWriteOnly => seq(vec![1]),
+        Intent::NthWriteOnly(n) => {
+            if *n < 2 || *n > dry.len() {
+                return Err(format!(
+                    "the run {} has no write {n} to persist alone",
+                    shapes(dry)
+                ));
+            }
+            seq(vec![*n])
+        }
         Intent::FirstWriteUpTo(end) => {
             let (a, b) = whole(0);
             if !(a < *end && *end < b) {
@@ -1251,9 +2058,6 @@ struct Report {
 enum Verdict {
     Pass,
     ViolationF2,
-    /// Audit F3, with the observed class of `open`'s result (`TornMidLog`,
-    /// `Ok`, …): part of the verdict the manifest is compared with.
-    UndecidedF3(String),
     Inconclusive,
     Fail,
 }
@@ -1263,7 +2067,6 @@ impl Verdict {
         match self {
             Verdict::Pass => "PASS".into(),
             Verdict::ViolationF2 => "VIOLATION(F2)".into(),
-            Verdict::UndecidedF3(class) => format!("UNDECIDED(F3:{class})"),
             Verdict::Inconclusive => "INCONCLUSIVE".into(),
             Verdict::Fail => "FAIL".into(),
         }
@@ -1295,6 +2098,8 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
     let mut faults: Vec<Derived> = Vec::new();
     let mut final_dump: Option<Dump> = None;
     let mut final_image: Vec<u8> = Vec::new();
+    // The image after each faulted stage of the last pass.
+    let mut images: Vec<Vec<u8>> = Vec::new();
     let mut final_root = PathBuf::new();
     let mut final_ledger = PathBuf::new();
     let n = case.stages.len();
@@ -1396,6 +2201,9 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
                         );
                     }
                     final_dump = Some(dump);
+                    if pass == n {
+                        images.push(res.image.clone());
+                    }
                     final_image = res.image;
                     mount = None; // LazyFS is dead; the next stage remounts.
                 }
@@ -1474,6 +2282,43 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
             Err(m) => (Verdict::Fail, format!("{detail_head} {m}")),
         };
     }
+    let tail_kind = match case.kind {
+        Kind::Salvage(_) | Kind::SalvageCrash { .. } | Kind::SalvageDurable(_) => true,
+        Kind::Contract | Kind::ZeroingDurable => false,
+    };
+    if tail_kind {
+        let ctx = SalvageCtx {
+            mount: &mount,
+            dir: &dir,
+            root_wal: run.root.join("wal"),
+            scratch: env.mnt.join("wal-copy"),
+            g,
+            plan,
+            ledger: &run.ledger,
+        };
+        let r = if dump.x != g.x() {
+            Err(Stop::Inconclusive(format!(
+                "the case needs the torn batch at x = {}; the image is {}",
+                g.x(),
+                dump.describe()
+            )))
+        } else {
+            match case.kind {
+                Kind::Salvage(tail) => verify_salvage(&ctx, &final_image, tail, false),
+                Kind::SalvageDurable(tail) => verify_salvage(&ctx, &final_image, tail, true),
+                Kind::SalvageCrash { retry } => {
+                    verify_salvage_crash(&ctx, &images, dump.state, retry)
+                }
+                Kind::Contract | Kind::ZeroingDurable => unreachable!(),
+            }
+        };
+        mount.unmount();
+        return match r {
+            Ok(m) => (Verdict::Pass, format!("{detail_head} {m}")),
+            Err(Stop::Fail(m)) => (Verdict::Fail, format!("{detail_head} {m}")),
+            Err(Stop::Inconclusive(m)) => (Verdict::Inconclusive, format!("{detail_head} {m}")),
+        };
+    }
     // Both passes of `verify_m4` run on the fault-free remount; the second
     // works on a copy of the crashed log taken before the first `open`.
     let v = verify_m4(&dir, &env.mnt.join("wal-copy"), &plan);
@@ -1488,42 +2333,17 @@ fn run_case(env: &Env, case: &Case, report: &mut Report) -> (Verdict, String) {
     } else {
         "d10=not-exercised(no stale record in this state)"
     };
-    let (verdict, tail) = if case.kind == Kind::F3 {
-        // Characterization (audit F3): the compared verdict carries the class
-        // of what `open` did, as an observation. If `open` succeeded, the
-        // contract applies in full before anything is reported.
-        let acked_on_disk = format!(
-            "nothing-acknowledged-lost-on-disk=yes(dump run 1..={})",
-            dump.run_last
-        );
-        match v.outcome {
-            Outcome::OpenErr(e) => (
-                Verdict::UndecidedF3(error_class(&e).to_string()),
-                format!("{open} {acked_on_disk}"),
-            ),
-            Outcome::Pass { new_commits } => (
-                Verdict::UndecidedF3("Ok".into()),
-                format!("{open} {acked_on_disk} new-commits={new_commits} m4-holds"),
-            ),
-            Outcome::F2 { at_lsn, detail } => (
-                Verdict::Fail,
-                format!("{open} stale records survive in the F3 state, at-lsn={at_lsn}: {detail}"),
-            ),
-            Outcome::Fail(m) => (Verdict::Fail, format!("{open} {m}")),
-        }
-    } else {
-        match v.outcome {
-            Outcome::Pass { new_commits } => (
-                Verdict::Pass,
-                format!("{open} {d10} new-commits={new_commits} m4-holds(tail-zero,both-passes)"),
-            ),
-            Outcome::F2 { at_lsn, detail } => (
-                Verdict::ViolationF2,
-                format!("{open} at-lsn={at_lsn}: {detail}"),
-            ),
-            Outcome::Fail(m) => (Verdict::Fail, format!("{open} {m}")),
-            Outcome::OpenErr(e) => (Verdict::Fail, format!("open failed (D9): {e}")),
-        }
+    let (verdict, tail) = match v.outcome {
+        Outcome::Pass { new_commits } => (
+            Verdict::Pass,
+            format!("{open} {d10} new-commits={new_commits} m4-holds(tail-zero,both-passes)"),
+        ),
+        Outcome::F2 { at_lsn, detail } => (
+            Verdict::ViolationF2,
+            format!("{open} at-lsn={at_lsn}: {detail}"),
+        ),
+        Outcome::Fail(m) => (Verdict::Fail, format!("{open} {m}")),
+        Outcome::OpenErr(e) => (Verdict::Fail, format!("open failed (D9): {e}")),
     };
     mount.unmount();
     (verdict, format!("{detail_head} {tail}"))
@@ -1593,6 +2413,33 @@ fn selftest_derive() {
     assert_eq!(d.text(), "torn-op parts_bytes=960,64576 persist=1");
     assert_eq!(d.observed, vec![(3136, 65536)]);
     assert!(derive(&z[..1], &Intent::FirstWriteOnly, &ZEROING).is_err());
+    // Kickoff Q2 C4: only the third write of the zeroing persists.
+    let d = derive(&z, &Intent::NthWriteOnly(3), &ZEROING).unwrap();
+    assert_eq!(d.text(), "torn-seq op=write persist=3");
+    assert_eq!(
+        (d.persisted.clone(), d.observed.len()),
+        (vec![(69632, 134208)], 3)
+    );
+    assert!(derive(&z, &Intent::NthWriteOnly(4), &ZEROING).is_err());
+    assert!(derive(&z, &Intent::NthWriteOnly(1), &ZEROING).is_err());
+    // Kickoff Q2 C3: several lost parts of one request.
+    let t = TWO_BLOCKS;
+    let two = Intent::Persist(vec![(t.x(), 4096), (8192, 12288), (16384, t.batch_end())]);
+    assert_eq!(
+        derive(&[(t.x(), t.batch_end() - t.x())], &two, &t)
+            .unwrap()
+            .text(),
+        "torn-op parts_bytes=960,4096,4096,4096,4160 persist=1,3,5"
+    );
+    let h = HEADER_SPLIT;
+    assert_eq!(h.x(), 12280);
+    let split = Intent::Persist(vec![(h.x(), 12288), (16384, h.batch_end())]);
+    assert_eq!(
+        derive(&[(h.x(), h.batch_end() - h.x())], &split, &h)
+            .unwrap()
+            .text(),
+        "torn-op parts_bytes=8,4096,36616 persist=1,3"
+    );
 }
 
 fn main() {
