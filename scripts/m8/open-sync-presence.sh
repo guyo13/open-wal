@@ -65,6 +65,30 @@
 #        50 records (20 + 20 + 10): the same assertions as case 2 — in
 #        particular NO pwrite64 on a sealed segment (D12).
 #   Cases 2–6 all assert the parent fsync the same way (exactly one, last).
+#   No case creates a directory (every directory pre-exists; the mkdir that
+#   §8.4.1's creation walk issues on an existing directory fails with EEXIST
+#   and is not counted).
+#
+# Kickoff Q1-7 (spec §8.1.1, `OpenOptions::acknowledged_floor`): `open`
+# decides first and writes second, so an `open` the floor refuses has written
+# NOTHING. The workload passes `WAL_ACK_FLOOR` to `open` and exits 9 when the
+# open is refused.
+#   7. FLOOR REFUSED, CLEAN / TORN / DISCARD — the states of cases 2, 4 and 5
+#        (fresh copies), opened with a floor one above the LSN the log ends at:
+#        the process issues NO pwrite64, fdatasync, fsync, rename or unlink at
+#        all and no mkdir that succeeds (the EEXIST probe of the existing
+#        directory is the base's and creates nothing), it did open every segment (the read phase ran), and the
+#        segment files are byte-identical afterwards. The clean case is the one
+#        that sees a zero write issued before the floor check (the tail is
+#        already zero, so no byte comparison can).
+#   8. FLOOR REFUSED, MISSING DIR — a directory that does not exist, floor 1:
+#        the same, and no openat with O_CREAT; the directory still does not
+#        exist.
+#   9. FLOOR PASS, CLEAN / TORN / DISCARD — the same three states opened with
+#        the floor AT the LSN the log ends at: every assertion of case 2 / 4 / 5
+#        holds, and the ordered sequence of write-class calls (pwrite64 with
+#        offset and length, fdatasync, fsync, rename, unlink, mkdir, segment
+#        creation) is IDENTICAL to the no-floor trace of that state.
 #
 # Needs only strace + python3 — no privileges, no specific filesystem — so it runs
 # per-PR (.github/workflows/ci.yml). A missing strace is a FAILURE, never a skip.
@@ -95,6 +119,7 @@ ROOT="$(realpath "$WORK")/root"
 mkdir -p "$ROOT"
 
 export WAL_SEGMENT_SIZE=4096 WAL_MAX_RECORD_SIZE=256
+TRACE_SET=openat,fsync,fdatasync,pwrite64,rename,renameat,renameat2,unlink,unlinkat,mkdir,mkdirat,exit_group
 PAYLOAD=200   # frames to 224 bytes; 18 records fill a 4096-byte segment exactly
 
 # run <dir> <total> <batch>: an untraced workload run (used to populate a log).
@@ -107,9 +132,146 @@ run() {
 # $WORK/trace_<tag>.txt.
 trace_run() {
   local tag="$1" dir="$2" total="$3" batch="$4" payload="${5:-$PAYLOAD}"
-  strace -y -f -e trace=openat,fsync,fdatasync,pwrite64,rename,renameat,renameat2,unlink,unlinkat,exit_group -o "$WORK/trace_${tag}.txt" \
+  strace -y -f -e trace="$TRACE_SET" -o "$WORK/trace_${tag}.txt" \
     "$BIN" "$dir" stdout "$total" "$batch" "$payload" >/dev/null 2>&1 \
     || die "${tag}: the traced workload exited non-zero (see $WORK/trace_${tag}.txt)"
+}
+
+# trace_refused <tag> <dir> <floor>: one traced workload run whose `open` must be
+# refused by the acknowledged floor (the workload then exits 9), into
+# $WORK/trace_<tag>.txt.
+trace_refused() {
+  local tag="$1" dir="$2" floor="$3" rc=0
+  WAL_ACK_FLOOR="$floor" strace -y -f -e trace="$TRACE_SET" -o "$WORK/trace_${tag}.txt" \
+    "$BIN" "$dir" stdout 1000 9 "$PAYLOAD" >/dev/null 2>"$WORK/stderr_${tag}.txt" || rc=$?
+  if [ "$rc" -ne 9 ]; then
+    cat "$WORK/stderr_${tag}.txt" >&2
+    die "${tag}: expected the open to be refused by the floor (workload exit 9), got exit $rc"
+  fi
+}
+
+# segments_digest <dir>: names and SHA-256 of every entry but LOCK (a refused
+# open may create LOCK, nothing else).
+segments_digest() {
+  ( cd "$1" && find . -mindepth 1 ! -name LOCK -print0 | sort -z | xargs -0 -r sha256sum )
+}
+
+# check_refused <case> <trace> <dir>: a refused open issued no write-class call.
+check_refused() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import os, re, sys
+
+case, trace, wal_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [l.rstrip("\n") for l in open(trace, encoding="utf-8", errors="replace")]
+
+def fail(msg):
+    print(f"FAIL [{case}]: {msg}", file=sys.stderr)
+    print("  trace:", file=sys.stderr)
+    for l in lines:
+        if "ENOENT" in l and "openat" in l and wal_dir not in l:
+            continue
+        print(f"    {l}", file=sys.stderr)
+    sys.exit(1)
+
+if sum(1 for l in lines if re.search(r'\bexit_group\(9\)', l)) != 1:
+    fail("expected exactly one exit_group(9) — the workload's refused-open exit")
+
+# Every write-class call the trace selects, whatever its path and result.
+WRITE_CLASS = re.compile(r'\b(pwrite64|fdatasync|fsync|rename|renameat|renameat2|'
+                         r'unlink|unlinkat|mkdir|mkdirat)\(')
+def creates_nothing(l):
+    # §8.4.1's creation walk probes an existing directory with a mkdir that
+    # fails with EEXIST. It creates nothing; any other mkdir result counts.
+    return re.search(r'\bmkdir(?:at)?\(', l) and re.search(r'= -1 EEXIST\b', l)
+issued = [l for l in lines if WRITE_CLASS.search(l) and not creates_nothing(l)]
+if issued:
+    names = sorted({WRITE_CLASS.search(l).group(1) for l in issued})
+    fail(f"a refused open issued write-class calls ({names}): with a floor, open "
+         f"must compare first and write nothing — no zero write, no sync, no "
+         f"rename, no mkdir (§8.1.1 steps 4–6); the calls: {issued}")
+
+creates = [l for l in lines if re.search(r'\bopenat\(', l) and "O_CREAT" in l]
+if case == "floor-refused-missing-dir":
+    if creates:
+        fail(f"openat with O_CREAT for a missing directory under an unsatisfiable "
+             f"floor: nothing may be created (§8.1.1 step 2); the calls: {creates}")
+    if os.path.lexists(wal_dir):
+        fail("the WAL directory exists after the refused open")
+else:
+    # The one thing a refused open may create is LOCK, in an existing directory.
+    not_lock = [l for l in creates if f'"{wal_dir}/LOCK"' not in l]
+    if not_lock:
+        fail(f"a refused open created something other than LOCK: {not_lock}")
+    # Anti-vacuity: the read phase ran — every segment file was opened.
+    on_disk = sorted(n for n in os.listdir(wal_dir) if n.endswith(".wal"))
+    if not on_disk:
+        fail("fixture broken: no .wal file in the directory")
+    for n in on_disk:
+        if not any(re.search(r'\bopenat\(', l) and f'"{wal_dir}/{n}"' in l for l in lines):
+            fail(f"the refused open never opened {n}: the floor check must come "
+                 f"after the whole read phase")
+    if any(n.endswith(".discarded") for n in os.listdir(wal_dir)):
+        fail("a .discarded file is in the directory after a refused open")
+
+print(f"ok [{case}]: no pwrite64 / fdatasync / fsync / rename / unlink, nothing created by mkdir",
+      file=sys.stderr)
+PY
+}
+
+# same_writes <case> <trace A> <dir A> <trace B> <dir B>: the ordered sequence of
+# write-class calls of the two traces is identical (paths taken relative to each
+# run's WAL directory).
+same_writes() {
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import os, re, sys
+
+case = sys.argv[1]
+QUOTED = re.compile(r'"([^"]*)"')
+
+def sequence(trace, wal_dir):
+    parent = os.path.dirname(wal_dir)
+    def rel(p):
+        p = os.path.normpath(p)
+        if p == wal_dir:
+            return "<dir>"
+        if p == parent:
+            return "<parent>"
+        if os.path.dirname(p) == wal_dir:
+            return os.path.basename(p)
+        return p
+    out = []
+    for line in open(trace, encoding="utf-8", errors="replace"):
+        m = re.search(r'\b(fsync|fdatasync)\(\d+<([^>]+)>\)\s+= (-?\d+)', line)
+        if m:
+            out.append((m.group(1), rel(m.group(2)), int(m.group(3))))
+            continue
+        m = re.search(r'\bpwrite64\(\d+<([^>]+)>, .*, (\d+), (\d+)\)\s+= (-?\d+)', line)
+        if m:
+            out.append(("pwrite64", rel(m.group(1)), int(m.group(3)), int(m.group(2)), int(m.group(4))))
+            continue
+        m = re.search(r'\b(rename|renameat|renameat2|unlink|unlinkat|mkdir|mkdirat)\(.*\)\s+= (-?\d+)', line)
+        if m:
+            out.append((m.group(1), tuple(rel(q) for q in QUOTED.findall(line)), int(m.group(2))))
+            continue
+        m = re.search(r'\bopenat\([^"]*"([^"]+)", [^)]*O_CREAT[^)]*\)\s+= (-?\d+)', line)
+        if m and not m.group(1).endswith("/LOCK"):
+            out.append(("create", rel(m.group(1))))
+    return out
+
+a = sequence(sys.argv[2], sys.argv[3])
+b = sequence(sys.argv[4], sys.argv[5])
+if not a:
+    print(f"FAIL [{case}]: no write-class call parsed from the no-floor trace — "
+          f"the comparison would be vacuous", file=sys.stderr)
+    sys.exit(1)
+if a != b:
+    print(f"FAIL [{case}]: an open whose floor is satisfied must issue the same "
+          f"write-class calls, in the same order, as the open without a floor "
+          f"(§8.1.1 step 6).\n  no floor:   {a}\n  with floor: {b}", file=sys.stderr)
+    sys.exit(1)
+print(f"ok [{case}]: {len(a)} write-class calls, identical with and without the floor",
+      file=sys.stderr)
+PY
 }
 
 # check <case> <trace> <dir>: parse the trace into ordered events and assert.
@@ -134,8 +296,10 @@ EXIT = re.compile(r'\bexit_group\(')
 # renameat2(…, "old", …, "new", flags); unlink("path") / unlinkat(AT_FDCWD<…>, "path", flags).
 RENAME = re.compile(r'\brename(?:at2?)?\(.*\)\s+= (-?\d+)')
 UNLINK = re.compile(r'\bunlink(?:at)?\(.*\)\s+= (-?\d+)')
+MKDIR = re.compile(r'\bmkdir(?:at)?\(.*\)\s+= (-?\d+)')
 QUOTED = re.compile(r'"([^"]*)"')
 
+mkdirs = []  # every mkdir / mkdirat that succeeded, whatever its path
 events = []  # (kind, path, rc) in trace order
 pw = {}      # event index of a pwrite -> (offset, length, returned)
 renamed_to = {}  # event index of a rename -> the new path
@@ -152,6 +316,13 @@ for line in open(trace, encoding="utf-8", errors="replace"):
             sys.exit(1)
         renamed_to[len(events)] = os.path.normpath(names[1])
         events.append(("rename", os.path.normpath(names[0]), int(m.group(1))))
+        continue
+    m = MKDIR.search(line)
+    if m:
+        # `open` probes an existing directory with a mkdir that fails (EEXIST,
+        # §8.4.1's creation walk); only a mkdir that CREATES something counts.
+        if int(m.group(1)) == 0:
+            mkdirs.append(line)
         continue
     m = UNLINK.search(line)
     if m:
@@ -200,6 +371,10 @@ if bad:
     fail(f"a sync call did not return 0: {bad}")
 if any(i > exits[0] for i, *_ in syncs):
     fail("a sync call follows exit_group")
+
+# Every directory of every case pre-exists: `open` creates none.
+if mkdirs:
+    fail(f"unexpected mkdir: {mkdirs}")
 
 creates = [p for k, p, _ in events if k == "walcreate" and in_dir(p)]
 opened = {p for k, p, _ in events if k == "walopen" and in_dir(p)}
@@ -456,6 +631,60 @@ run "$SLACK" 50 10 180
 trace_run reopen_slack "$SLACK" 50 10 180
 check reopen-sealed-slack "$WORK/trace_reopen_slack.txt" "$SLACK" || fail=1
 
+# ---- Kickoff Q1-7: the acknowledged floor ----------------------------------
+
+# fresh_state <state> <dir>: an unopened copy of the state of case 2 (clean),
+# case 4 (torn) or case 5 (discard). $MULTI is unchanged by its traced reopen (a
+# clean tail is rewritten with the zeros it already held).
+fresh_state() {
+  local state="$1" dir="$2"
+  mkdir -p "$dir"
+  cp "$MULTI/$SEG1" "$MULTI/$SEG19" "$MULTI/$SEG37" "$dir/"
+  case "$state" in
+    clean) ;;
+    torn) printf '\377\377\377\377\377\377\377\377' | dd of="$dir/$SEG37" bs=1 seek=1900 conv=notrunc status=none ;;
+    discard) : > "$dir/$(printf '%020d.wal' 46)" ;;
+    *) die "unknown state $state" ;;
+  esac
+}
+
+# state: the LSN the log ends at (k) and the existing no-floor case of that state.
+for spec in "clean 45 reopen reopen" "torn 44 reopen-torn reopen_torn" "discard 45 reopen-discard reopen_discard"; do
+  # shellcheck disable=SC2086
+  set -- $spec
+  state="$1" k="$2" base_case="$3" base_tag="$4"
+  case "$state" in
+    clean) base_dir="$MULTI" ;;
+    torn) base_dir="$TORN" ;;
+    *) base_dir="$DISCARD" ;;
+  esac
+
+  log "case 7 FLOOR REFUSED, ${state}: floor $((k + 1)) on a log that ends at $k"
+  REFUSED="$ROOT/refused_${state}/wal"
+  fresh_state "$state" "$REFUSED"
+  before="$(segments_digest "$REFUSED")"
+  trace_refused "floor_refused_${state}" "$REFUSED" "$((k + 1))"
+  check_refused "floor-refused-${state}" "$WORK/trace_floor_refused_${state}.txt" "$REFUSED" || fail=1
+  if [ "$before" != "$(segments_digest "$REFUSED")" ]; then
+    log "FAIL [floor-refused-${state}]: the directory's files changed across a refused open"
+    fail=1
+  fi
+
+  log "case 9 FLOOR PASS, ${state}: floor $k on a log that ends at $k"
+  PASSDIR="$ROOT/pass_${state}/wal"
+  fresh_state "$state" "$PASSDIR"
+  WAL_ACK_FLOOR="$k" trace_run "floor_pass_${state}" "$PASSDIR" "$k" 9
+  check "$base_case" "$WORK/trace_floor_pass_${state}.txt" "$PASSDIR" || fail=1
+  same_writes "floor-pass-${state}" "$WORK/trace_${base_tag}.txt" "$base_dir" \
+    "$WORK/trace_floor_pass_${state}.txt" "$PASSDIR" || fail=1
+done
+
+log "case 8 FLOOR REFUSED, MISSING DIR: a directory that does not exist, floor 1"
+MISSING="$ROOT/missing/wal"
+trace_refused floor_refused_missing "$MISSING" 1
+check_refused floor-refused-missing-dir "$WORK/trace_floor_refused_missing.txt" "$MISSING" || fail=1
+[ ! -e "$ROOT/missing" ] || { log "FAIL [floor-refused-missing-dir]: $ROOT/missing exists after the refused open"; fail=1; }
+
 [ "$fail" -eq 0 ] || die "§8.1 step 5 K2 / §8.2.1 N4 (open zeroes the active tail and syncs the recovered log) FAILED — see the case output above."
 
-log "PASS: a recovering open zeroes the active segment from the end of records to the end of the segment and writes no sealed segment, syncs every retained segment once (the active one after its zeroing) and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — an incomplete highest file is renamed aside (never unlinked) before the first directory fsync, and a cold start's syncs and writes are unchanged."
+log "PASS: a recovering open zeroes the active segment from the end of records to the end of the segment and writes no sealed segment, syncs every retained segment once (the active one after its zeroing) and the directory, then fsyncs the directory's parent as its last sync — clean, empty-active, torn-tail and after a discard alike — an incomplete highest file is renamed aside (never unlinked) before the first directory fsync, and a cold start's syncs and writes are unchanged. An open that the acknowledged floor refuses issues no write-class call at all (clean, torn, discard, missing directory), and an open whose floor is satisfied issues exactly the calls of the open without a floor."

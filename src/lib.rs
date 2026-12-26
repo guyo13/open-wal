@@ -27,6 +27,10 @@
 //! **Spec v7.2** adds a resumable reader position: [`Reader::position`] reports
 //! where a reader is as an opaque [`ReaderPos`], and [`Wal::reader_at`] starts a
 //! later reader exactly there without rescanning the segment prefix.
+//! **Spec v7.3 (first part)** adds an open-time acknowledged floor:
+//! [`OpenOptions::acknowledged_floor`] makes `open` refuse, **before it writes
+//! anything**, a log that ends below an LSN the caller knows was acknowledged
+//! ([`WalError::BelowAcknowledgedFloor`]).
 
 // This is an embeddable library; every public item must be documented. With
 // CI's `clippy -D warnings`, an undocumented public item fails the build.

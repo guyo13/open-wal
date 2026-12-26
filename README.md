@@ -91,6 +91,26 @@ let mut reader = wal.reader_at(pos)?; // continues at `pos.next_lsn()`
 
 See the book's "Writing and reading → Resuming a reader" for the rules.
 
+### An acknowledged floor at open
+
+If you know an LSN that was acknowledged (one `commit` returned, a replica's
+durable LSN, a snapshot's LSN), pass it to `open`. A log that ends below it is
+refused **before recovery writes anything**, instead of being opened with its
+tail cleared:
+
+```rust,ignore
+match Wal::options().acknowledged_floor(acked).open(dir, config) {
+    Ok((wal, report)) => { /* report.durable_lsn >= acked */ }
+    Err(WalError::BelowAcknowledgedFloor { floor, recovered, tail_state }) => {
+        // Acknowledged records are missing; the directory is untouched.
+    }
+    Err(e) => return Err(e),
+}
+```
+
+The WAL cannot check the floor, and an LSN returned by `append` is not
+acknowledged. See the book's "Getting started → The acknowledged floor".
+
 ## The durability model in 30 seconds
 
 The write path has two halves. `append` sequences and buffers a record in
