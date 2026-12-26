@@ -442,6 +442,7 @@ new = '''
     }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "k-open-no-dir-fsync"
 origin = "pr67"
@@ -455,9 +456,11 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     fsync_dir(dir)
 '''
 new = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     Ok(())
 '''
 
@@ -574,6 +577,7 @@ new = '''
     segment::sync_data_fully(active)?;
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr67-open-fsyncs-parent-not-dir"
 origin = "pr67"
@@ -587,9 +591,11 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     fsync_dir(dir)
 '''
 new = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     fsync_dir(dir.parent().unwrap())
 '''
 
@@ -615,6 +621,7 @@ new = '''
     segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr67-open-dir-fsync-before-data"
 origin = "pr67"
@@ -641,9 +648,11 @@ new = '''
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     fsync_dir(dir)
 '''
 new = '''
+    segment::sync_data_fully(active).map_err(WalError::FsyncFailed)?;
     Ok(())
 '''
 
@@ -732,6 +741,7 @@ new = '''
         fsync_parent_of(dir, dir_existed)?;
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr69-parent-fsync-before-recovery"
 origin = "pr69"
@@ -746,45 +756,30 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 file = "src/wal.rs"
 old = '''
         let rec = if bases.is_empty() {
-            Self::cold_start(dir, config.segment_size, seed)?
-        } else {
-            Self::recover_all(dir, &bases, config)?
-        };
-
-        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
-        // before it returns, as its last sync. After a cold start that is once
-        // the first segment exists and `dir` is fsynced; after a recovery it is
-        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
-        // step 5). The recovery case covers a directory whose own entry was
-        // never made durable: one an earlier `open` cold-started before dying
-        // short of this call, or a log copied in by a restore (§15.6). A
-        // failure here returns `Io` with no handle; a torn-tail truncation that
-        // recovery already made durable stays, which is harmless (D7).
-        fsync_parent_of(dir, dir_existed)?;
-'''
+            // Floor check'''
 new = '''
         if !bases.is_empty() {
             fsync_parent_of(dir, dir_existed)?;
         }
         let rec = if bases.is_empty() {
-            let r = Self::cold_start(dir, config.segment_size, seed)?;
-            fsync_parent_of(dir, dir_existed)?;
-            r
-        } else {
-            Self::recover_all(dir, &bases, config)?
-        };
+            // Floor check'''
 
-        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
-        // before it returns, as its last sync. After a cold start that is once
-        // the first segment exists and `dir` is fsynced; after a recovery it is
-        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
-        // step 5). The recovery case covers a directory whose own entry was
-        // never made durable: one an earlier `open` cold-started before dying
-        // short of this call, or a log copied in by a restore (§15.6). A
-        // failure here returns `Io` with no handle; a torn-tail truncation that
-        // recovery already made durable stays, which is harmless (D7).
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+
+        let durable_lsn = rec.last_lsn;
+'''
+new = '''
+        if bases.is_empty() {
+            fsync_parent_of(dir, dir_existed)?;
+        }
+
+        let durable_lsn = rec.last_lsn;
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "l-parent-fsync-before-recover-all"
 origin = "kickoff-L"
@@ -798,37 +793,28 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-            Self::recover_all(dir, &bases, config)?
+            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
         };
-
-        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
-        // before it returns, as its last sync. After a cold start that is once
-        // the first segment exists and `dir` is fsynced; after a recovery it is
-        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
-        // step 5). The recovery case covers a directory whose own entry was
-        // never made durable: one an earlier `open` cold-started before dying
-        // short of this call, or a log copied in by a restore (§15.6). A
-        // failure here returns `Io` with no handle; a torn-tail truncation that
-        // recovery already made durable stays, which is harmless (D7).
-        fsync_parent_of(dir, dir_existed)?;
 '''
 new = '''
             fsync_parent_of(dir, dir_existed)?;
-            Self::recover_all(dir, &bases, config)?
+            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
         };
+'''
 
-        // §8.4.1 rules 2 and 3: every successful `open` fsyncs `dir`'s parent
-        // before it returns, as its last sync. After a cold start that is once
-        // the first segment exists and `dir` is fsynced; after a recovery it is
-        // once `recover_all` has synced every segment and fsynced `dir` (§8.1
-        // step 5). The recovery case covers a directory whose own entry was
-        // never made durable: one an earlier `open` cold-started before dying
-        // short of this call, or a log copied in by a restore (§15.6). A
-        // failure here returns `Io` with no handle; a torn-tail truncation that
-        // recovery already made durable stays, which is harmless (D7).
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        fsync_parent_of(dir, dir_existed)?;
+
+        let durable_lsn = rec.last_lsn;
+'''
+new = '''
         if bases.is_empty() {
             fsync_parent_of(dir, dir_existed)?;
         }
+
+        let durable_lsn = rec.last_lsn;
 '''
 
 [[mutant]]
@@ -1149,6 +1135,7 @@ new = '''
         }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr72-report-without-zeroing"
 origin = "pr72"
@@ -1159,12 +1146,17 @@ expect = "(b): [3136, 262144) must be all zero after the recovering open (D10, �
 watch = ["tests/stale_tail.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
-new = ""
+new = '''
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
+'''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-no-clean-end-zeroing"
 origin = "kickoff-N"
@@ -1185,13 +1177,24 @@ old = '''
                 first_stale,
             };
         }
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
     }
 '''
 new = '''
     let _ = (file, ctx.is_active);
 '''
 
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
+'''
+
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-zero-only-if-found"
 origin = "pr72"
@@ -1203,16 +1206,17 @@ requires = ["strace"]
 watch = ["scripts/m8/open-sync-presence.sh"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        }
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-            segment::zero_to_eof(file, x, ctx.segment_size)?;
+        if seg.tail_state != TailState::Clean {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
         }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr72-clean-end-zeroing-64k"
 origin = "pr72"
@@ -1223,14 +1227,19 @@ expect = "(a): [3136, 262144) must be all zero after the recovering open (D10, �
 watch = ["tests/stale_tail.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-        segment::zero_to_eof(file, x, std::cmp::min(ctx.segment_size, x + 65536))?;
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        } else {
+            segment::zero_to_eof(&active, seg.write_offset, std::cmp::min(config.segment_size, seg.write_offset + 65536))?;
+        }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-clean-end-zeroing-bounded"
 origin = "kickoff-N"
@@ -1241,12 +1250,16 @@ expect = "(d): [64, 262144) must be all zero after the recovering open (D10, §8
 watch = ["tests/stale_tail.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-        segment::zero_to_eof(file, x, std::cmp::min(ctx.segment_size, x + scan_bound(ctx.max_record_size)))?;
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        } else {
+            segment::zero_to_eof(&active, seg.write_offset, std::cmp::min(config.segment_size, seg.write_offset + u64::from(config.max_record_size) + 28))?;
+        }
 '''
 
 [[mutant]]
@@ -1419,6 +1432,7 @@ new = '''
     {
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-torn-tail-not-zeroed"
 origin = "pr72"
@@ -1429,15 +1443,14 @@ expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn
 watch = ["tests/torn_fabricated.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size)?;
-    Ok(SegmentRecovery {
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-    // step 5 issues the one sync of the active segment.
-    Ok(SegmentRecovery {
+        if !matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
 '''
 
 [[mutant]]
@@ -1528,6 +1541,7 @@ new = '''
             tail_state = TailState::StaleBytesCleared {
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr72-zeroing-from-x-plus-8"
 origin = "pr72"
@@ -1539,14 +1553,19 @@ requires = ["strace"]
 watch = ["scripts/m8/open-sync-presence.sh"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-        segment::zero_to_eof(file, x + 8, ctx.segment_size)?;
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        } else {
+            segment::zero_to_eof(&active, seg.write_offset + 8, config.segment_size)?;
+        }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-verify-and-zero-from-x-plus-20"
 origin = "kickoff-N"
@@ -1567,12 +1586,16 @@ new = '''
 '''
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-        segment::zero_to_eof(file, x + 20, ctx.segment_size)?;
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        } else {
+            segment::zero_to_eof(&active, seg.write_offset + 20, config.segment_size)?;
+        }
 '''
 
 [[mutant]]
@@ -1670,6 +1693,7 @@ new = '''
             return Ok(Some(off));
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-zeroing-from-x-minus-8"
 origin = "kickoff-N"
@@ -1680,12 +1704,16 @@ expect = "recovery must be idempotent"
 watch = ["tests/recovery_resurrection.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-        segment::zero_to_eof(file, x - 8, ctx.segment_size)?;
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        } else {
+            segment::zero_to_eof(&active, seg.write_offset - 8, config.segment_size)?;
+        }
 '''
 
 [[mutant]]
@@ -1747,6 +1775,7 @@ new = '''
     if forward_scan_finds_valid(file, ctx, x, expected, buf)? && x == u64::MAX {
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr68-torn-zeroing-64k"
 origin = "pr68"
@@ -1757,18 +1786,19 @@ expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn
 watch = ["tests/torn_fabricated.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size)?;
-    Ok(SegmentRecovery {
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size.min(x + 65536))?;
-    Ok(SegmentRecovery {
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            segment::zero_to_eof(&active, seg.write_offset, config.segment_size.min(seg.write_offset + 65536))?;
+        } else {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr68-torn-zeroing-window-only"
 origin = "pr68"
@@ -1779,16 +1809,16 @@ expect = "M4 assertion failed: recovery reported TruncatedAt { segment_base: Lsn
 watch = ["tests/torn_fabricated.rs"]
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size)?;
-    Ok(SegmentRecovery {
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, (x + 8 + scan_bound(ctx.max_record_size)).min(ctx.segment_size))?;
-    Ok(SegmentRecovery {
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            segment::zero_to_eof(&active, seg.write_offset, (seg.write_offset + 8 + u64::from(config.max_record_size) + 28).min(config.segment_size))?;
+        } else {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
 '''
 
 [[mutant]]
@@ -2501,6 +2531,7 @@ new = '''
                 if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size.min(HEADER_SIZE + 64 * 1024))?.is_some() {
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "o-f10-unlink-instead-of-rename"
 origin = "kickoff-O"
@@ -2512,12 +2543,13 @@ expect = "O3d: a size-0 highest file is renamed to <name>.wal.discarded, not unl
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
 '''
 new = '''
-        std::fs::remove_file(&path)?;
+    std::fs::remove_file(dir.join(name))?;
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "o-f10-no-dir-fsync-after-rename"
 origin = "kickoff-O"
@@ -2531,13 +2563,14 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
-        fsync_dir(dir)?;
-        bases.pop();
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
+    fsync_dir(dir)
+}
 '''
 new = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
-        bases.pop();
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
+    Ok(())
+}
 '''
 
 [[mutant]]
@@ -2619,6 +2652,7 @@ new = '''
                 if segment::first_nonzero(&file, HEADER_SIZE, config.segment_size - 1)?.is_some() {
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr73-f10-unlink-when-discarded-exists"
 origin = "pr73"
@@ -2630,17 +2664,18 @@ expect = "expected Io, got Ok(Lsn(2))"
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
 '''
 new = '''
-        let dst = dir.join(discarded_name(&name));
-        if dst.exists() {
-            std::fs::remove_file(&path)?;
-        } else {
-            std::fs::rename(&path, dst)?;
-        }
+    let dst = dir.join(discarded_name(name));
+    if dst.exists() {
+        std::fs::remove_file(dir.join(name))?;
+    } else {
+        std::fs::rename(dir.join(name), dst)?;
+    }
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr73-f10-fsync-before-rename"
 origin = "pr73"
@@ -2654,25 +2689,15 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        drop(file);
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
+    fsync_dir(dir)
+}
 '''
 new = '''
-        drop(file);
-        fsync_dir(dir)?;
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
-'''
-
-[[mutant.edit]]
-file = "src/wal.rs"
-old = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
-        fsync_dir(dir)?;
-        bases.pop();
-'''
-new = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
-        bases.pop();
+    fsync_dir(dir)?;
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
+    Ok(())
+}
 '''
 
 [[mutant]]
@@ -2696,6 +2721,7 @@ old = '''
 '''
 new = ""
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr73-f10-copy-then-unlink"
 origin = "pr73"
@@ -2709,11 +2735,11 @@ watch = ["scripts/m8/open-sync-presence.sh"]
 [[mutant.edit]]
 file = "src/wal.rs"
 old = '''
-        std::fs::rename(&path, dir.join(discarded_name(&name)))?;
+    std::fs::rename(dir.join(name), dir.join(discarded_name(name)))?;
 '''
 new = '''
-        std::fs::copy(&path, dir.join(discarded_name(&name)))?;
-        std::fs::remove_file(&path)?;
+    std::fs::copy(dir.join(name), dir.join(discarded_name(name)))?;
+    std::fs::remove_file(dir.join(name))?;
 '''
 
 [[mutant]]
@@ -4548,6 +4574,7 @@ new = '''
     let _ = active;
 '''
 
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "n-no-clean-end-zeroing-lazyfs-torn"
 origin = "kickoff-N"
@@ -4570,13 +4597,24 @@ old = '''
                 first_stale,
             };
         }
-        segment::zero_to_eof(file, x, ctx.segment_size)?;
     }
 '''
 new = '''
     let _ = (file, ctx.is_active);
 '''
 
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
+'''
+
+# Anchors re-derived for kickoff Q1 (the write moved to `Wal::recover_all` / `set_aside`); same bug, same test.
 [[mutant]]
 id = "pr68-torn-zeroing-64k-lazyfs-torn"
 origin = "pr68"
@@ -4589,16 +4627,16 @@ watch = ["scripts/lazyfs-torn.sh", "tests/lazyfs_torn.rs", "scripts/lazyfs-torn.
 exclusive = "lazyfs"
 
 [[mutant.edit]]
-file = "src/recovery.rs"
+file = "src/wal.rs"
 old = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size)?;
-    Ok(SegmentRecovery {
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
 '''
 new = '''
-    // step 5 issues the one sync of the active segment.
-    segment::zero_to_eof(file, x, ctx.segment_size.min(x + 65536))?;
-    Ok(SegmentRecovery {
+        if matches!(seg.tail_state, TailState::TruncatedAt { .. }) {
+            segment::zero_to_eof(&active, seg.write_offset, config.segment_size.min(seg.write_offset + 65536))?;
+        } else {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
 '''
 
 [[mutant]]
