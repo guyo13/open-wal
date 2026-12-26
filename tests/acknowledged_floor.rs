@@ -771,7 +771,7 @@ fn q1_5_read_phase_errors_take_precedence_over_the_floor() {
                 dir,
                 max - 2,
                 SEG_HEADER + 3 * FRAMED,
-                &encode(max, &payload(0, max, PAYLOAD)),
+                &encode(max, 0, &payload(0, max, PAYLOAD)),
             );
         }),
     ];
@@ -814,9 +814,14 @@ fn q1_torn_first_record_after_a_roll_is_zeroed_from_offset_64() {
         build(State::EmptyActive, dir);
         // Record `base` cut after 500 bytes (non-zero header, CRC cannot
         // match), and a CRC-valid stale record far beyond the scan bound.
-        let rec = encode(base, &payload(0, base, PAYLOAD));
+        let rec = encode(base, 0, &payload(0, base, PAYLOAD));
         poke(dir, base, SEG_HEADER, &rec[..500]);
-        poke(dir, base, STALE_AT, &encode(900, &payload(0, 900, PAYLOAD)));
+        poke(
+            dir,
+            base,
+            STALE_AT,
+            &encode(900, 0, &payload(0, 900, PAYLOAD)),
+        );
     };
     let torn = TailState::TruncatedAt {
         segment_base: Lsn(base),
