@@ -4796,3 +4796,616 @@ new = '''
         self.shared.released.store(lsn, Ordering::Release);
         if target != self.slot_buf[i] {
 '''
+
+# ---- Kickoff Q1 (PR #80): `OpenOptions::acknowledged_floor`; `open` decides first and
+# writes second. `kickoff-Q1` = the implementing agent's rows (docs/mutation-rows/seed/m_q1.py),
+# `pr80` = the reviewer's rows that survived at 6c03f87 and the tests added for them.
+
+[[mutant]]
+id = "q1-floor-check-removed-recovery"
+origin = "kickoff-Q1"
+description = "The acknowledged-floor check is missing on the recovery arm."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_clean_tail"
+expect = "CleanTail, k = 5, floor = 6: open succeeded although the log ends below the floor"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        let _ = floor;
+'''
+
+[[mutant]]
+id = "q1-floor-check-removed-cold-start"
+origin = "kickoff-Q1"
+description = "The acknowledged-floor check is missing on the cold-start arm."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_3_existing_empty_directory_is_refused_and_holds_only_lock"
+expect = "existing empty dir: expected a refusal, got Ok("
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase'''
+new = '''
+            // ---- Write phase'''
+
+[[mutant]]
+id = "q1-floor-compares-le"
+origin = "kickoff-Q1"
+description = "With a floor set, a log that ends exactly at the floor is refused (`k <= floor`)."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_clean_tail"
+expect = "CleanTail, k = 5, floor = 5: open refused a log that ends at or above the floor"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    if k < floor {'''
+new = '''
+    if !floor.is_none() && k <= floor {'''
+
+[[mutant]]
+id = "q1-floor-compares-k-plus-one"
+origin = "kickoff-Q1"
+description = "The floor check passes a log that ends one below the floor (`k + 1 < floor`)."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_clean_tail"
+expect = "CleanTail, k = 5, floor = 6: open succeeded although the log ends below the floor"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    if k < floor {'''
+new = '''
+    if k.0.saturating_add(1) < floor.0 {'''
+
+[[mutant]]
+id = "q1-cold-start-compares-seed"
+origin = "kickoff-Q1"
+description = "The cold-start arm compares `seed` with the floor instead of `seed - 1`."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_3_cold_start_compares_seed_minus_one"
+expect = "existing dir: seed = floor: expected a refusal, got Ok("
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase'''
+new = '''
+            check_floor(floor, seed, TailState::Clean)?;
+            // ---- Write phase'''
+
+[[mutant]]
+id = "q1-precheck-ignores-seed"
+origin = "kickoff-Q1"
+description = "The pre-check refuses every missing directory under any floor, whatever the seed."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_3_cold_start_compares_seed_minus_one"
+expect = "missing dir: seed = floor + 1 must cold-start, got BelowAcknowledgedFloor"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        {
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+        }
+'''
+new = '''
+        {
+            check_floor(floor, Lsn::NONE, TailState::Clean)?;
+        }
+'''
+
+[[mutant]]
+id = "q1-precheck-removed"
+origin = "kickoff-Q1"
+description = "No pre-check: a missing directory is created before the floor refuses the open."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_3_missing_directory_is_refused_and_nothing_is_created"
+expect = "the WAL directory must not have been created"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        {
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+        }
+'''
+new = '''
+        {
+        }
+'''
+
+[[mutant]]
+id = "q1-zero-write-before-floor-check"
+origin = "kickoff-Q1"
+description = "The zero write over the active segment's tail is issued before the floor check."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_2_refusal_leaves_no_trace_stale_bytes"
+expect = "StaleBytes: a refused open must write nothing (no zero write, no rename): the directory changed"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant]]
+id = "q1-step5-before-floor-check"
+origin = "kickoff-Q1"
+description = "§8.1 step 5 (the syncs of the recovered log) runs before the floor check."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [floor-refused-clean]: a refused open issued write-class calls (['fdatasync', 'fsync'])"
+requires = ["strace"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        sync_recovered_log(dir, bases, &active)?;
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant]]
+id = "q1-rename-before-floor-check"
+origin = "kickoff-Q1"
+description = "The §8.4 rename of an incomplete highest file is applied before the floor check."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_4a_incomplete_highest_is_not_renamed_when_refused"
+expect = "a refused open must not rename the incomplete highest file"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        set_aside(dir, pending_discard)?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+new = '''
+        set_aside(dir, pending_discard)?;
+        check_floor(floor, seg.max_lsn, seg.tail_state)?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            set_aside(dir, pending_discard.as_deref())?;
+'''
+new = '''
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase'''
+new = '''
+            set_aside(dir, pending_discard.as_deref())?;
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase'''
+
+[[mutant]]
+id = "q1-rename-before-read-phase"
+origin = "kickoff-Q1"
+description = "The §8.4 rename is applied before the read phase (its place before kickoff Q1)."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_4c_a_failed_open_does_not_rename_the_incomplete_highest_file"
+expect = "an open that fails in the read phase must leave the incomplete highest"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let pending_discard = Self::discard_incomplete_highest(dir, &mut bases, config)?;
+'''
+new = '''
+        let pending_discard = Self::discard_incomplete_highest(dir, &mut bases, config)?;
+        set_aside(dir, pending_discard.as_deref())?;
+        let pending_discard: Option<String> = None;
+'''
+
+[[mutant]]
+id = "q1-pending-rename-dropped-recovery"
+origin = "kickoff-Q1"
+description = "The pending §8.4 rename is never applied on the recovery arm."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_4b_incomplete_highest_is_renamed_when_the_floor_passes"
+expect = "an open whose floor passes sets the incomplete highest file aside"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        set_aside(dir, pending_discard)?;
+'''
+new = '''
+        let _ = pending_discard;
+'''
+
+[[mutant]]
+id = "q1-pending-rename-dropped-cold-start"
+origin = "kickoff-Q1"
+description = "The pending §8.4 rename is never applied on the cold-start arm."
+package = "open-wal"
+command = "cargo test --lib wal::tests::v7_crash_after_create_before_fallocate_recovers"
+expect = "code: 17,"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            set_aside(dir, pending_discard.as_deref())?;
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "q1-zero-write-dropped"
+origin = "kickoff-Q1"
+description = "The write phase issues no zero write over the active segment's tail."
+package = "open-wal"
+command = "cargo test --test stale_tail n3a_stale_record_far_beyond_the_scan_bound_is_reported_and_cleared"
+expect = "(a): [3136, 262144) must be all zero after the recovering open (D10, §8.2.1)"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "q1-zero-write-from-write-offset-plus-8"
+origin = "kickoff-Q1"
+description = "`zero_tail` starts 8 bytes after the end of records, for every tail state."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: the first pwrite64 on the active segment is at offset 2088, expected the end of records X = 2080"
+requires = ["strace"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    segment::zero_to_eof(file, seg.write_offset, segment_size)
+'''
+new = '''
+    segment::zero_to_eof(file, seg.write_offset + 8, segment_size)
+'''
+
+[[mutant]]
+id = "q1-zero-write-on-every-segment"
+origin = "kickoff-Q1"
+description = "The read phase zeroes the tail of every segment it scans, sealed ones included."
+package = "open-wal"
+command = "cargo test --test stale_tail n3f_sealed_segment_with_nonzero_bytes_beyond_its_clean_end_is_not_written"
+expect = "open wrote to a sealed segment (D12)"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            if is_active {
+                active = Some((file, seg));
+            } else {'''
+new = '''
+            recovery::zero_tail(&file, &seg, config.segment_size)?;
+            if is_active {
+                active = Some((file, seg));
+            } else {'''
+
+[[mutant]]
+id = "q1-error-tail-state-always-clean"
+origin = "kickoff-Q1"
+description = "`BelowAcknowledgedFloor` always carries `tail_state: Clean`."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_torn_tail"
+expect = "`tail_state` must be the one a no-floor open reports"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        return Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered: k,
+            tail_state,
+        });'''
+new = '''
+        return Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered: k,
+            tail_state: {
+                let _ = tail_state;
+                TailState::Clean
+            },
+        });'''
+
+[[mutant]]
+id = "q1-error-recovered-is-the-floor"
+origin = "kickoff-Q1"
+description = "`BelowAcknowledgedFloor::recovered` is the floor, not the LSN the log ends at."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_clean_tail"
+expect = "`recovered` must be the durable_lsn a no-floor open reports"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        return Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered: k,
+            tail_state,
+        });'''
+new = '''
+        return Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered: {
+                let _ = k;
+                floor
+            },
+            tail_state,
+        });'''
+
+[[mutant]]
+id = "q1-floor-replaces-read-phase-error"
+origin = "kickoff-Q1"
+description = "With a floor set, a read-phase error is replaced by the refusal."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_5_read_phase_errors_take_precedence_over_the_floor"
+expect = "with a floor, open must return the error it"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let (active, seg) = Self::scan_all(dir, bases, config)?;
+'''
+new = '''
+        let (active, seg) = match Self::scan_all(dir, bases, config) {
+            Ok(v) => v,
+            Err(_) if !floor.is_none() => {
+                return Err(WalError::BelowAcknowledgedFloor {
+                    floor,
+                    recovered: Lsn::NONE,
+                    tail_state: TailState::Clean,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+'''
+
+[[mutant]]
+id = "q1-observer-drops-the-floor"
+origin = "kickoff-Q1"
+description = "`OpenOptions::observer` resets the acknowledged floor."
+package = "open-wal"
+command = "cargo test --lib options::tests::q1_floor_is_kept_by_observer_and_seed_in_any_order"
+expect = "left: (Lsn(0), Lsn(9))"
+
+[[mutant.edit]]
+file = "src/options.rs"
+old = '''
+            floor: self.floor,
+'''
+new = '''
+            floor: {
+                let _ = self.floor;
+                Lsn::NONE
+            },
+'''
+
+[[mutant]]
+id = "pr80-scan-stops-when-floor-satisfied"
+origin = "pr80"
+description = "Once a sealed segment's last LSN satisfies the floor, later sealed segments are not opened and continuity is not checked."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_5_read_phase_errors_take_precedence_over_the_floor"
+expect = "BadSegmentHeader, floor 1: with a floor, open must return the error it"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+/// Result of recovering one segment's record run (§8.2).'''
+new = '''
+thread_local! {
+    pub(crate) static M80_FLOOR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Result of recovering one segment's record run (§8.2).'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // Pre-check (v7.3, §8.1.1 step 2). A missing directory can only become a
+'''
+new = '''
+        recovery::M80_FLOOR.with(|f| f.set(floor.0));
+        // Pre-check (v7.3, §8.1.1 step 2). A missing directory can only become a
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            let is_active = i == last_idx;
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(segment::filename_for(base)))?;
+            // §8.1 step 1a (audit F1): release this segment's cached pages
+'''
+new = '''
+            let is_active = i == last_idx;
+            let m80_floor = recovery::M80_FLOOR.with(|f| f.get());
+            let m80_sat = m80_floor != 0 && prev_max.is_some_and(|pm| pm.0 >= m80_floor);
+            if m80_sat && !is_active {
+                continue;
+            }
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(segment::filename_for(base)))?;
+            // §8.1 step 1a (audit F1): release this segment's cached pages
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            if prev_max.is_some_and(|pm| pm.checked_next() != Some(base)) {
+'''
+new = '''
+            if !m80_sat && prev_max.is_some_and(|pm| pm.checked_next() != Some(base)) {
+'''
+
+[[mutant]]
+id = "pr80-small-floor-masks-read-error"
+origin = "pr80"
+description = "A read-phase error is replaced by the refusal for any floor below `u64::MAX`."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_5_read_phase_errors_take_precedence_over_the_floor"
+expect = "TornMidLog, floor 1: with a floor, open must return the error it"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let (active, seg) = Self::scan_all(dir, bases, config)?;
+'''
+new = '''
+        let (active, seg) = match Self::scan_all(dir, bases, config) {
+            Ok(v) => v,
+            Err(_) if !floor.is_none() && floor.0 != u64::MAX => {
+                return Err(WalError::BelowAcknowledgedFloor {
+                    floor,
+                    recovered: Lsn::NONE,
+                    tail_state: TailState::Clean,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+'''
+
+[[mutant]]
+id = "pr80-floor-before-at-capacity-rule"
+origin = "pr80"
+description = "With a floor set, the scan stops at a `u64::MAX` record before the nothing-but-the-sentinel rule."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_5_read_phase_errors_take_precedence_over_the_floor"
+expect = "bytes after the u64::MAX record, floor 1: with a floor, open must return the error it"
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+/// Result of recovering one segment's record run (§8.2).'''
+new = '''
+thread_local! {
+    pub(crate) static M80_FLOOR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Result of recovering one segment's record run (§8.2).'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // Pre-check (v7.3, §8.1.1 step 2). A missing directory can only become a
+'''
+new = '''
+        recovery::M80_FLOOR.with(|f| f.set(floor.0));
+        // Pre-check (v7.3, §8.1.1 step 2). A missing directory can only become a
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+                expected = lsn.checked_next();
+'''
+new = '''
+                expected = lsn.checked_next();
+                if expected.is_none() && M80_FLOOR.with(|f| f.get()) != 0 {
+                    return Ok(SegmentRecovery {
+                        max_lsn: last_valid,
+                        write_offset: offset,
+                        tail_state: TailState::Clean,
+                    });
+                }
+'''
+
+[[mutant]]
+id = "pr80-zero-tail-sealed-offset-on-empty-active"
+origin = "pr80"
+description = "When the active segment holds no record, the zero write starts at the previous sealed segment's end-of-records offset."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_torn_first_record_after_a_roll_is_zeroed_from_offset_64"
+expect = "of the empty active segment must be all zero"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                prev_max = Some(seg.max_lsn);
+'''
+new = '''
+                prev_max = Some(seg.max_lsn);
+                M80_PREV_WO.with(|c| c.set(seg.write_offset));
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+        {
+            let mut zt = recovery::SegmentRecovery {
+                max_lsn: seg.max_lsn,
+                write_offset: seg.write_offset,
+                tail_state: seg.tail_state,
+            };
+            if bases.len() > 1 && seg.max_lsn.0 < bases[bases.len() - 1] {
+                zt.write_offset = M80_PREV_WO.with(|c| c.get());
+            }
+            recovery::zero_tail(&active, &zt, config.segment_size)?;
+        }
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+/// The acknowledged-floor check (v7.3, §8.1.1 step 5): `k` is the `durable_lsn`
+'''
+new = '''
+thread_local! {
+    static M80_PREV_WO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The acknowledged-floor check (v7.3, §8.1.1 step 5): `k` is the `durable_lsn`
+'''
