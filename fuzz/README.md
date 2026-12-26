@@ -9,10 +9,10 @@ tail-vs-corruption classifier (D4/D5/D10).
 
 | Target | Slice | What it fuzzes |
 |---|---|---|
-| `recovery` | F1 | A whole **directory of segment files** (adversarial filenames + `base_lsn`s) driven through the real public `Wal::open`, plus a secondary single-file `recover_segment` probe. Asserts the bounded forward scan never exceeds `scan_bound(max_record_size)`. |
+| `recovery` | F1 | A whole **directory of segment files** (adversarial filenames + `base_lsn`s) driven through the real public `Wal::open`, plus a secondary single-file `recover_segment` probe. Asserts the bounded forward scan never exceeds `scan_bound(max_record_size)`. Kickoff Q1: a fuzzer-chosen acknowledged floor. Kickoff Q2: a fuzzer-chosen salvage request checked against a reference `open` of a copy (G3), refusals leave no trace, a cut reopens `Clean`, the coverage scan's budget probe. |
 | `decode` | F2 | The **single-record decoder** in isolation: raw bytes as the decode buffer × a boundary-biased `max_record_size` set. Asserts bounds-soundness of any returned record (payload ≤ max, framed ≤ buf, ≥ 20, 8-aligned, header+payload ≤ framed). Corpus seeded with genuine CRC-valid frames so the Record path is reached. |
-| `structure` | F3 | **Structure-aware classifier**: a valid dense segment + one localized mutation (flip CRC/body, zero `rec_type`, extend length, tamper padding, reserved type) driving the real `Wal::open`. Sharp oracle: interior corruption fatal (D5), last corruption truncates (D4), surviving suffix dense + byte-identical (D6/D10), idempotent reopen (D7). |
-| `model` | F4 | **Op-script oracle**: decodes fuzzer bytes into a `WalConfig` + `Vec<Op>` and drives the M6 stateful executor (`tests/model/mod.rs::run`, reused verbatim) against an independent oracle — panics on any D1/D2/D3/D6/D7/D8 breach. Process-crash model only (page cache survives), not power loss. Slowest target (real `fdatasync` per `Commit`). |
+| `structure` | F3 | **Structure-aware classifier**: a valid dense segment + one localized mutation (flip CRC/body, zero `rec_type`, extend length, tamper padding, reserved type) driving the real `Wal::open`. Sharp oracle: interior corruption fatal (D5), last corruption truncates (D4), surviving suffix dense + byte-identical (D6/D10), idempotent reopen (D7). Kickoff Q2: records under a fuzzer-chosen batch layout, up to four damaged ranges, and on `TornMidLog` a salvage request whose verdict is asserted against that layout (accepted only if no intact record of a later batch follows the damage; evidence file; refusals leave no trace). |
+| `model` | F4 | **Op-script oracle**: decodes fuzzer bytes into a `WalConfig` + `Vec<Op>` and drives the M6 stateful executor (`tests/model/mod.rs::run`, reused verbatim) against an independent oracle — panics on any D1/D2/D3/D6/D7/D8 breach. Process-crash model only (page cache survives), not power loss, except the Kickoff Q2 op `TearLastBatchAndSalvage` (bytes of one record of an unacknowledged last batch are flipped; on `TornMidLog` the log is salvaged). Slowest target (real `fdatasync` per `Commit`). |
 
 ## Running
 
@@ -120,6 +120,44 @@ so the next format change has a precedent:
   changes for every `open`, which F1 drives, so the **F1 `recovery` clock resets to this
   change's merge commit**; F2 `decode`, F3 `structure` and F4 `model` carry over. The
   `baseline_recovery` default in `fuzz-gate.yml` is moved by the designer after the merge.
+
+- **Kickoff Q2 (batch index in every record, §5.3; one-shot salvage of a diagnosed
+  `TornMidLog`, §8.2 step 5a)** — `recovery`, `structure` and `model`; `decode` untouched
+  (the decoder is byte-identical, its clock carries over).
+  - **What changed in the targets.** F3 `structure`: records carry the `batch_index` of a
+    fuzzer-chosen batch layout, up to 12 records (was 6), three new trailing fields
+    (`more_cuts`, `ranges`, `floor_sel`): up to four damaged ranges after the localized
+    mutation, then, on `TornMidLog`, a salvage request whose verdict is asserted against
+    the layout. F1 `recovery`: five new trailing fields (a fuzzer-chosen request: arbitrary
+    coordinates, or those of the `TornMidLog` a reference `open` of a copy returned), and
+    structured records take a `batch_index` (0..=4) from their first payload byte. F4
+    `model`: one new op (`TearLastBatchAndSalvage`, selector value 7, taken from `Append`).
+    Each change re-maps how the committed corpus bytes decode, so all three were regrown on
+    top of the old corpus (`-max_total_time=300`, one job) and `cargo fuzz cmin`'d.
+  - **Numbers** (entries before → after `cmin`; executions of the regrow run; edges of the
+    re-decoded old corpus → after the regrow, features in brackets; crashes):
+    | Target | Entries | Executions | Coverage | Crashes |
+    |---|---|---|---|---|
+    | `recovery` | 319 → 391 (+1 seed, below) = 392 | 165 479 | 1616 → 1667 (5416 → 5733) | none |
+    | `structure` | 142 → 337 | 145 539 | 1323 → 1391 (2945 → 3780) | none |
+    | `model` | 348 → 527 | 55 118 | 1341 → 1400 (6873 → 7812) | none |
+  - **Reach, counted by replaying the minimized corpora with temporary `eprintln!` lines.**
+    `structure`: 97 entries reach the salvage request (39 accepted, 49
+    `AcknowledgedDataFollows`, 9 refused by the floor), all in the "clean" case (no valid
+    frame other than an untouched record); **none reaches `TooDamaged` or
+    `NoBatchInformation`**. `recovery`: 185 entries carry a request; 154 have no effect
+    (G3), 31 are at the diagnosed coordinates (13 accepted, 13 `NoBatchInformation`, 5
+    floor). One more `recovery` seed was added by hand after `cmin`:
+    `corpus/recovery/23d34619e16fcef37baf9bd32e33b1b11fd010ff`, the input that reaches the
+    ninth budget unit (found with the budget refusal removed from `src/`; on the unmodified
+    tree it passes).
+  - **Presence check** (`structure`, the ritual below, after `cmin`): `ZeroRecType
+    interior=true` with no damaged range: 2 entries. No seed had to be re-added.
+  - **Gate clock (designer ruling, to confirm at merge):** F1 `recovery`, F3 `structure`
+    and F4 `model` reset to **this PR's merge commit (not yet known; the PR awaits the
+    owner's confirmation of the format extension, so no fuzz hours count toward §14.13 for
+    F1, F3, F4 until it merges)**. F2 `decode` carries over from `2b198e7`. The baseline
+    defaults in `fuzz-gate.yml` are moved by the designer after the merge.
 
 ## Coverage & regression trust model
 
