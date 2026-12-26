@@ -697,13 +697,22 @@ fn error_text(res: Result<(Wal, RecoveryReport), WalError>) -> String {
     }
 }
 
-/// Q1-5: every read-phase error takes precedence over the floor. With
-/// `acknowledged_floor(Lsn(u64::MAX))` each state returns what it returns
-/// without a floor (compared on identical copies), and nothing is written.
+/// Q1-5: every read-phase error takes precedence over the floor. With a floor
+/// each state returns what it returns without one (compared on identical
+/// copies), and nothing is written.
+///
+/// The floors matter (review of PR #80): `u64::MAX` is a floor no segment
+/// satisfies, so it cannot see a read phase that stops checking once a sealed
+/// segment has satisfied the floor, nor a refusal that replaces the error only
+/// for ordinary floors. So each state is also opened with floor 1, with the
+/// first sealed segment's last LSN, and with one above it. The states put the
+/// fault **after** the first sealed segment (second sealed segment, a missing
+/// middle segment), where a floor that the first segment satisfies could hide
+/// it; and one state ends at `u64::MAX` with bytes after the last record.
 #[test]
 fn q1_5_read_phase_errors_take_precedence_over_the_floor() {
     type Build = fn(&Path);
-    let cases: [(&str, &str, Build); 4] = [
+    let cases: [(&str, &str, Build); 7] = [
         ("TornMidLog", "TornMidLog", |dir| {
             committed_log(dir, 5);
             // Record 2 damaged, records 3..=5 valid after it.
@@ -721,6 +730,50 @@ fn q1_5_read_phase_errors_take_precedence_over_the_floor() {
             three_segments(dir);
             std::fs::remove_file(seg_path(dir, PER_SEGMENT + 1)).unwrap();
         }),
+        (
+            "Corruption in the second sealed segment",
+            "Corruption",
+            |dir| {
+                three_segments(dir);
+                poke(
+                    dir,
+                    PER_SEGMENT + 1,
+                    SEG_HEADER + FRAMED + 100,
+                    &[0x5A, 0x5A, 0x5A],
+                );
+            },
+        ),
+        (
+            "TornMidLog in the active segment of three",
+            "TornMidLog",
+            |dir| {
+                // The active segment (base 511) holds records 511..=520; damage
+                // 512, with 513.. valid after it.
+                three_segments(dir);
+                poke(
+                    dir,
+                    2 * PER_SEGMENT + 1,
+                    SEG_HEADER + FRAMED + 100,
+                    &[0x5A, 0x5A, 0x5A],
+                );
+            },
+        ),
+        ("bytes after the u64::MAX record", "Corruption", |dir| {
+            // A log that ends at u64::MAX, then a CRC-valid duplicate of the
+            // last record right after it: only the sentinel may follow the
+            // last LSN (v7.1), whatever the floor — including a floor the
+            // u64::MAX record itself satisfies.
+            let max = u64::MAX;
+            let (mut wal, _) = Wal::options().seed(Lsn(max - 2)).open(dir, CFG).unwrap();
+            commit_run(&mut wal, max - 2, max);
+            drop(wal);
+            poke(
+                dir,
+                max - 2,
+                SEG_HEADER + 3 * FRAMED,
+                &encode(max, &payload(0, max, PAYLOAD)),
+            );
+        }),
     ];
     for (name, variant, build) in cases {
         let tmp = tempfile::tempdir().unwrap();
@@ -735,13 +788,106 @@ fn q1_5_read_phase_errors_take_precedence_over_the_floor() {
             "{name}: the state is not what the test meant to build: {without}"
         );
         let before = snapshot(&dir);
-        let with = error_text(open_floor(&dir, u64::MAX));
-        assert_eq!(
-            with, without,
-            "{name}: with a floor, open must return the error it returns without one"
-        );
-        assert_same(&before, &snapshot(&dir), name);
+        for floor in [1, PER_SEGMENT, PER_SEGMENT + 1, u64::MAX] {
+            let with = error_text(open_floor(&dir, floor));
+            assert_eq!(
+                with, without,
+                "{name}, floor {floor}: with a floor, open must return the error it \
+                 returns without one"
+            );
+            assert_same(&before, &snapshot(&dir), &format!("{name}, floor {floor}"));
+        }
     }
+}
+
+/// Review of PR #80, item 3: the zero write of an **empty** active segment
+/// starts at that segment's own end of records (offset 64), not at an offset
+/// taken from the sealed segment before it. Deterministic: after a roll, the
+/// active segment holds a valid header, a torn first record and stale bytes;
+/// `open` must report `TruncatedAt { offset: 64 }`, leave `[64, segment_size)`
+/// of the active segment all zero, and not touch the sealed segment. The same
+/// with a floor the log satisfies; and a floor above `k` leaves the torn bytes.
+#[test]
+fn q1_torn_first_record_after_a_roll_is_zeroed_from_offset_64() {
+    let base = PER_SEGMENT + 1;
+    let build = |dir: &Path| {
+        build(State::EmptyActive, dir);
+        // Record `base` cut after 500 bytes (non-zero header, CRC cannot
+        // match), and a CRC-valid stale record far beyond the scan bound.
+        let rec = encode(base, &payload(0, base, PAYLOAD));
+        poke(dir, base, SEG_HEADER, &rec[..500]);
+        poke(dir, base, STALE_AT, &encode(900, &payload(0, 900, PAYLOAD)));
+    };
+    let torn = TailState::TruncatedAt {
+        segment_base: Lsn(base),
+        offset: SEG_HEADER,
+    };
+
+    for floor in [0, PER_SEGMENT] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        build(dir);
+        let sealed_before = std::fs::read(seg_path(dir, 1)).unwrap();
+        let active_before = std::fs::read(seg_path(dir, base)).unwrap();
+        assert!(active_before[SEG_HEADER as usize..].iter().any(|&b| b != 0));
+
+        let (wal, rep) = open_floor(dir, floor).unwrap();
+        assert_eq!(
+            (rep.oldest_lsn, rep.durable_lsn, rep.tail_state),
+            (Lsn(1), Lsn(PER_SEGMENT), torn),
+            "floor {floor}"
+        );
+        drop(wal);
+
+        let active = std::fs::read(seg_path(dir, base)).unwrap();
+        assert_eq!(active.len() as u64, SEGMENT_SIZE);
+        assert_eq!(
+            active[..SEG_HEADER as usize],
+            active_before[..SEG_HEADER as usize],
+            "floor {floor}: the active segment's header must be untouched"
+        );
+        assert_eq!(
+            active[SEG_HEADER as usize..].iter().position(|&b| b != 0),
+            None,
+            "floor {floor}: [64, segment_size) of the empty active segment must be all \
+             zero after the recovering open (D10, §8.2.1): the zero write starts at this \
+             segment's own end of records"
+        );
+        assert!(
+            std::fs::read(seg_path(dir, 1)).unwrap() == sealed_before,
+            "floor {floor}: open wrote to the sealed segment (D12)"
+        );
+
+        // D7: a second open is clean and the handle appends at `base`.
+        let (mut wal, rep) = Wal::open(dir, CFG).unwrap();
+        assert_eq!(
+            (rep.durable_lsn, rep.tail_state),
+            (Lsn(PER_SEGMENT), TailState::Clean)
+        );
+        commit_run(&mut wal, base, base);
+    }
+
+    // A floor above k: refused, and the torn first record is still there.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    build(dir);
+    let before = snapshot(dir);
+    match open_floor(dir, base) {
+        Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered,
+            tail_state,
+        }) => assert_eq!(
+            (floor, recovered, tail_state),
+            (Lsn(base), Lsn(PER_SEGMENT), torn)
+        ),
+        other => panic!("expected a refusal, got {}", error_text(other)),
+    }
+    assert_same(
+        &before,
+        &snapshot(dir),
+        "refused: torn first record after a roll",
+    );
 }
 
 #[test]
