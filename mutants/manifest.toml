@@ -634,7 +634,7 @@ command = "scripts/m8/open-sync-presence.sh"
 requires = ["strace"]
 watch = ["scripts/m8/open-sync-presence.sh"]
 expected = "survives"
-reason = "No order between the data syncs and the directory fsync of §8.1 step 5 is specified; K2 asserts counts (accepted at review of #67)."
+reason = "No order between the data syncs and the directory fsync of §8.1 step 5 is specified; K2 asserts counts (accepted at review of #67). Checked again on d8c140e (2026-12-29), after kickoff Q1 moved the code: still a survivor. Under it K2 passes, and so do `cargo test`, the presence scripts parent-dirfsync, dirfsync and cache-drop, `scripts/m8/fsync-fault.sh`, the LazyFS tests `lazyfs_recovered_tail` (4) and `lazyfs_gate` (7), and the 12 cases of `scripts/lazyfs-torn.sh run`."
 
 [[mutant.edit]]
 file = "src/wal.rs"
@@ -3985,9 +3985,15 @@ origin = "pr65"
 description = "The receiver does not commit at the end of a session. (Independent reviewer of #65.)"
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+# Which check sees it first differs from run to run. 20 runs on d8c140e: the proxy oracle's
+# ERR(Contiguity) 14 times (at a Settle), the stopped-receiver check 6 times (at a Reseed).
 expect = [
     "model_corpus_covers_every_mechanism",
     "replica model breach at",
+]
+expect_any = [
+    "ERR(Contiguity) from the replica",
+    "a stopped receiver has uncommitted records",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
@@ -4110,9 +4116,12 @@ origin = "pr65"
 description = "A chunk request at `cursor == released` waits instead of being read. (Independent reviewer of #65.)"
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+# One check, 20 runs of 20 on d8c140e (19 at the end-of-script sequence, 1 at a Settle step).
 expect = [
     "model_corpus_covers_every_mechanism",
     "replica model breach at",
+    "Settle timed out after",
+    "a reachable replica neither converged nor was told to re-seed",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
@@ -4452,10 +4461,12 @@ origin = "pr66"
 description = "The live stream sends every 97th record twice."
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test model_oracle model_corpus_covers_every_mechanism"
+# 20 runs of 20 on d8c140e print the density violation (17 of them also the replica's ERR(Contiguity)).
 expect = [
     "model_corpus_covers_every_mechanism",
     "replica model breach at",
     "proxy oracle violations",
+    "is not dense (expected Some(",
 ]
 watch = ["crates/open-wal-replica/tests/model_oracle.rs", "crates/open-wal-replica/tests/model"]
 
@@ -5539,3 +5550,3004 @@ new = '''
     let _ = primary.shutdown(Shutdown::Both);
     let _ = replica.shutdown(Shutdown::Both);
 '''
+
+# ---- Kickoff P (PR #76): every recovering `open` drops the segment files' cached pages
+# before it reads them (§8.1 step 1a, audit F1). `kickoff-P` = the implementing agent's
+# rows (docs/mutation-rows/seed/m_p.py), `pr76` = the independent reviewer's (m76.py, on the
+# designer branch). All are judged by the strace presence script P3. The seed files also name
+# the behavioural test P1 (scripts/m8/f1-reopen.sh: root, a loop device on a tmpfs) for some
+# rows; that detector is recorded for two rows only (`requires = ["root"]`).
+# Not ported: m_p `len_file_minus_page` and m76 `d_len_minus_4096` (the row
+# `f1-followup-fadvise-len-file-minus-page` above), m_p `recover_all_after_recover` (its
+# anchor is gone since kickoff Q1; `pr80-cache-drop-after-scan` below is the same bug).
+
+[[mutant]]
+id = "p-no-call"
+origin = "kickoff-P"
+description = "`segment::drop_cached_pages` issues no call."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed) {
+        Ok(()) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => {
+            let os = io::Error::from(e);
+            Err(io::Error::new(os.kind(), CacheDropError(os)))
+        }
+    }
+'''
+new = '''
+    let _ = file;
+    Ok(())
+'''
+
+[[mutant]]
+id = "p-recover-all-only"
+origin = "kickoff-P"
+description = "The cache drop is issued in `scan_all` only: the §8.4 site reads the highest file's header without it."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+'''
+
+[[mutant]]
+id = "p-discard-only"
+origin = "kickoff-P"
+description = "The cache drop is issued at the §8.4 site only: `scan_all` reads every segment without it."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000001.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+'''
+
+[[mutant]]
+id = "p-active-only"
+origin = "kickoff-P"
+description = "`scan_all` drops the cached pages of the active segment only; sealed segments are read from the cache."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000001.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant]]
+id = "p-highest-neither"
+origin = "kickoff-P"
+description = "The highest file is advised at neither site (the §8.4 call removed, `scan_all` skips the active segment)."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if !is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant]]
+id = "p-recover-all-skips-active"
+origin = "kickoff-P"
+description = "`scan_all` skips the active segment (the §8.4 site advised that file on another descriptor)."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if !is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant]]
+id = "p-discard-after-header-read"
+origin = "kickoff-P"
+description = "At the §8.4 site the cache drop comes after the header read."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: the fadvise64 on 00000000000000000037.wal comes after the first pread64 on that descriptor"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let mut header = [0u8; HEADER_SIZE as usize];
+        match file.read_exact_at(&mut header, 0) {
+            Ok(()) => {
+                // Header valid + matching its filename'''
+new = '''
+        let mut header = [0u8; HEADER_SIZE as usize];
+        let header_read = file.read_exact_at(&mut header, 0);
+        segment::drop_cached_pages(&file)?;
+        match header_read {
+            Ok(()) => {
+                // Header valid + matching its filename'''
+
+[[mutant]]
+id = "p-recover-all-after-header-read"
+origin = "kickoff-P"
+description = "In `scan_all` the cache drop comes after the header read."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: the fadvise64 on 00000000000000000001.wal comes after the first pread64 on that descriptor"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            let mut header = [0u8; HEADER_SIZE as usize];
+            match file.read_exact_at(&mut header, 0) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(WalError::BadSegmentHeader);'''
+new = '''
+            let mut header = [0u8; HEADER_SIZE as usize];
+            let header_read = file.read_exact_at(&mut header, 0);
+            segment::drop_cached_pages(&file)?;
+            match header_read {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(WalError::BadSegmentHeader);'''
+
+[[mutant]]
+id = "p-len-bounded"
+origin = "kickoff-P"
+description = "The cache drop covers the first 64 KiB only."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "(offset 0, length 65536, POSIX_FADV_DONTNEED), expected (offset 0, length 0, POSIX_FADV_DONTNEED)"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''
+rustix::fs::fadvise(file, 0, std::num::NonZeroU64::new(65536), rustix::fs::Advice::DontNeed)'''
+
+[[mutant]]
+id = "p-offset-64"
+origin = "kickoff-P"
+description = "The cache drop starts at offset 64 (the header's page is kept)."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "(offset 64, length 0, POSIX_FADV_DONTNEED), expected (offset 0, length 0, POSIX_FADV_DONTNEED)"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''
+rustix::fs::fadvise(file, 64, None, rustix::fs::Advice::DontNeed)'''
+
+[[mutant]]
+id = "p-advice-normal"
+origin = "kickoff-P"
+description = "The advice is `POSIX_FADV_NORMAL`."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "(offset 0, length 0, POSIX_FADV_NORMAL), expected (offset 0, length 0, POSIX_FADV_DONTNEED)"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''
+rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Normal)'''
+
+[[mutant]]
+id = "p-advice-willneed"
+origin = "kickoff-P"
+description = "The advice is `POSIX_FADV_WILLNEED`."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "(offset 0, length 0, POSIX_FADV_WILLNEED), expected (offset 0, length 0, POSIX_FADV_DONTNEED)"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''
+rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::WillNeed)'''
+
+[[mutant]]
+id = "p-every-errno-tolerated"
+origin = "kickoff-P"
+description = "Every errno of the cache drop is ignored."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = [
+    "FAIL [fatal_all_EIO]",
+    "the workload exited 0: open succeeded although fadvise64 returned an error that is not tolerated",
+]
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+        Err(e) => {
+            let os = io::Error::from(e);
+            Err(io::Error::new(os.kind(), CacheDropError(os)))
+        }
+'''
+new = '''
+        Err(_) => Ok(()),
+'''
+
+[[mutant]]
+id = "p-tolerated-recover-all-only"
+origin = "kickoff-P"
+description = "`scan_all` discards the result of the cache drop (the §8.4 site still returns it)."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = [
+    "FAIL [fatal_2_EIO]",
+    "the workload exited 0: open succeeded although fadvise64 returned an error that is not tolerated",
+]
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            let _ = segment::drop_cached_pages(&file);
+'''
+
+[[mutant]]
+id = "p-tolerated-discard-only"
+origin = "kickoff-P"
+description = "The §8.4 site discards the result of the cache drop (`scan_all` still returns it)."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [fatal-all-EIO]: rule 8: expected the trace to hold exactly 1 fadvise64 call(s) (open must stop at the first one that fails), got 2"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+        let _ = segment::drop_cached_pages(&file);
+'''
+
+[[mutant]]
+id = "p-enosys-fatal"
+origin = "kickoff-P"
+description = "`ENOSYS` / `EOPNOTSUPP` from the cache drop fail `open`."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = [
+    "FAIL [tolerated-ENOSYS]",
+    "rule 7: open failed although fadvise64 returned ENOSYS, which must be ignored",
+]
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+        Ok(()) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+'''
+new = '''
+        Ok(()) => Ok(()),
+'''
+
+[[mutant]]
+id = "p-sync-before-drop"
+origin = "kickoff-P"
+description = "A sync is issued before the cache drop."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "rule 5: an fdatasync on 00000000000000000001.wal precedes its last fadvise64"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''
+    file.sync_data()?;
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+
+[[mutant]]
+id = "p-sync-before-drop-k2"
+origin = "kickoff-P"
+description = "A sync is issued before the cache drop (the same bug as `p-sync-before-drop`, seen by K2: the active segment's sync precedes the zeroing)."
+package = "open-wal"
+command = "scripts/m8/open-sync-presence.sh"
+expect = "FAIL [reopen]: the fdatasync of the active segment precedes its last pwrite64"
+requires = ["strace"]
+watch = ["scripts/m8/open-sync-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+new = '''
+    file.sync_data()?;
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed)'''
+
+[[mutant]]
+id = "p-cold-start-too"
+origin = "kickoff-P"
+description = "A cold start advises the segment it has just created."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [cold]: a cold start issued fadvise64"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        let active = segment::create(dir, seed, segment_size)?;
+'''
+new = '''
+        let active = segment::create(dir, seed, segment_size)?;
+        segment::drop_cached_pages(&active)?;
+'''
+
+[[mutant]]
+id = "p-in-sync-recovered-log"
+origin = "kickoff-P"
+description = "`sync_recovered_log` advises the descriptors it reopens only to sync."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "rule 4: fadvise64 on a descriptor of 00000000000000000001.wal that never reads"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+    }
+'''
+new = '''
+        segment::drop_cached_pages(&file)?;
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+    }
+'''
+
+[[mutant]]
+id = "p-error-not-named"
+origin = "kickoff-P"
+description = "The error of a failed cache drop does not name `posix_fadvise`."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [fatal-all-EIO]: rule 8: the error must name posix_fadvise"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+        Err(e) => {
+            let os = io::Error::from(e);
+            Err(io::Error::new(os.kind(), CacheDropError(os)))
+        }
+'''
+new = '''
+        Err(e) => Err(io::Error::from(e)),
+'''
+
+[[mutant]]
+id = "p-feature-default"
+origin = "kickoff-P"
+description = "The negative-control feature `inject_no_cache_drop` is in `default`."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "Cargo.toml"
+old = '''
+inject_no_cache_drop = []
+'''
+new = '''
+inject_no_cache_drop = []
+default = ["inject_no_cache_drop"]
+'''
+
+[[mutant]]
+id = "pr76-drop-on-another-descriptor"
+origin = "pr76"
+description = "The cache drop is issued on a second descriptor that is closed at once, not on the one recovery reads through (both sites). Behaviourally equivalent (the advice acts on the inode); the presence rule pins the descriptor."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            {
+                let other = File::open(dir.join(segment::filename_for(base)))?;
+                segment::drop_cached_pages(&other)?;
+            }
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+        {
+            let other = File::open(&path)?;
+            segment::drop_cached_pages(&other)?;
+        }
+'''
+
+[[mutant]]
+id = "pr76-active-only"
+origin = "pr76"
+description = "`scan_all` drops the cached pages of the active segment only. (The same edit as `p-active-only`, kept as the reviewer's row.)"
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000001.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant]]
+id = "pr76-fsyncfailed"
+origin = "pr76"
+description = "A failed cache drop is reported as `FsyncFailed`, not `Io`."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [fatal-all-EIO]: rule 8: open must fail with WalError::Io"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file).map_err(WalError::FsyncFailed)?;
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file).map_err(WalError::FsyncFailed)?;
+'''
+
+[[mutant]]
+id = "pr76-einval-tolerated"
+origin = "pr76"
+description = "`EINVAL` from the cache drop is ignored too."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = [
+    "FAIL [fatal_all_EINVAL]",
+    "the workload exited 0: open succeeded although fadvise64 returned an error that is not tolerated",
+]
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => {
+            let os'''
+new = '''
+Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL) => Ok(()),
+        Err(e) => {
+            let os'''
+
+[[mutant]]
+id = "pr76-only-full-size"
+origin = "pr76"
+description = "Only a file of exactly `segment_size` bytes is advised: the size-0 highest file of the discard case gets no call."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-discard]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000046.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if file.metadata()?.len() == config.segment_size {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+        if file.metadata()?.len() == config.segment_size {
+            segment::drop_cached_pages(&file)?;
+        }
+'''
+
+[[mutant]]
+id = "pr76-drop-in-scan-segment"
+origin = "pr76"
+description = "The `scan_all` call moves into `recovery::scan_segment`, after the header read and the continuity check."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: the fadvise64 on 00000000000000000001.wal comes after the first pread64 on that descriptor"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    let mut buf = Vec::new();
+    let mut offset = HEADER_SIZE;
+    // `None` once'''
+new = '''
+    segment::drop_cached_pages(file)?;
+    let mut buf = Vec::new();
+    let mut offset = HEADER_SIZE;
+    // `None` once'''
+
+[[mutant]]
+id = "pr76-reopen-after-drop"
+origin = "pr76"
+description = "At the §8.4 site: drop, close, reopen, and read through the new descriptor."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+        drop(file);
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+'''
+
+# ---- PR #80, the independent reviewer's remaining rows (m80.py on the designer branch).
+# Rows b, d, g and l of that file are `pr80-*` rows above; row c (`set_aside` without the
+# directory fsync) is the edit of `o-f10-no-dir-fsync-after-rename`.
+
+[[mutant]]
+id = "pr80-scan-zeroes-torn"
+origin = "pr80"
+description = "The read phase writes: `classify` zeroes the torn tail itself, before the floor check."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_2_refusal_leaves_no_trace_torn_tail"
+expect = "TornTail: a refused open must write nothing (no zero write, no rename): the directory changed"
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+    // Torn tail at `x`. The caller's `zero_tail` invalidates `[x, EOF)`
+'''
+new = '''
+    segment::zero_to_eof(file, x, ctx.segment_size)?;
+    // Torn tail at `x`. The caller's `zero_tail` invalidates `[x, EOF)`
+'''
+
+[[mutant]]
+id = "pr80-floor-skipped-on-stale-bytes"
+origin = "pr80"
+description = "No floor check when the tail state is `StaleBytesCleared`."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_stale_bytes_in_the_last_chunk"
+expect = "open succeeded although the log ends below the floor"
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    if k < floor {
+        return Err(WalError::BelowAcknowledgedFloor {'''
+new = '''
+    if k < floor && !matches!(tail_state, TailState::StaleBytesCleared { .. }) {
+        return Err(WalError::BelowAcknowledgedFloor {'''
+
+[[mutant]]
+id = "pr80-cold-start-creates-before-floor"
+origin = "pr80"
+description = "The cold-start arm renames and creates the first segment, then checks the floor."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_3_incomplete_sole_segment_keeps_its_name_when_refused"
+expect = "the incomplete file must keep its name when open is refused"
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase (§8.1.1 step 6). ----
+            set_aside(dir, pending_discard.as_deref())?;
+            Self::cold_start(dir, config.segment_size, seed)?
+'''
+new = '''
+            set_aside(dir, pending_discard.as_deref())?;
+            let rec = Self::cold_start(dir, config.segment_size, seed)?;
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            rec
+'''
+
+[[mutant]]
+id = "pr80-cache-drop-after-scan"
+origin = "pr80"
+description = "In `scan_all` the cache drop comes after the segment was read (header and record scan). (Also m_p.py `recover_all_after_recover`, whose anchor is gone.) The whole `cargo test` suite passes under it."
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen]: rule 1: the fadvise64 on 00000000000000000001.wal comes after the first pread64 on that descriptor"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                config.max_record_size,
+            )?;
+
+            if is_active {
+                active = Some((file, seg));'''
+new = '''
+                config.max_record_size,
+            )?;
+            segment::drop_cached_pages(&file)?;
+
+            if is_active {
+                active = Some((file, seg));'''
+
+[[mutant]]
+id = "pr80-lock-held-after-refusal"
+origin = "pr80"
+description = "A refused open keeps the directory lock (recovery arm)."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_2_refusal_leaves_no_trace_torn_tail"
+expect = [
+    "---- q1_2_refusal_leaves_no_trace_torn_tail stdout ----",
+    "on an `Err` value: Locked",
+]
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref())?
+'''
+new = '''
+            match Self::recover_all(dir, &bases, config, floor, pending_discard.as_deref()) {
+                Ok(r) => r,
+                Err(e) => {
+                    if matches!(e, WalError::BelowAcknowledgedFloor { .. }) {
+                        std::mem::forget(lock.try_clone());
+                    }
+                    return Err(e);
+                }
+            }
+'''
+
+[[mutant]]
+id = "pr80-lock-held-after-cold-refusal"
+origin = "pr80"
+description = "A refused open keeps the directory lock (cold-start arm)."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_10_refusal_releases_the_lock"
+expect = "lock released after a cold-start refusal: Locked"
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            check_floor(floor, Lsn(seed.0 - 1), TailState::Clean)?;
+            // ---- Write phase (§8.1.1 step 6). ----
+'''
+new = '''
+            if let Err(e) = check_floor(floor, Lsn(seed.0 - 1), TailState::Clean) {
+                std::mem::forget(lock.try_clone());
+                return Err(e);
+            }
+            // ---- Write phase (§8.1.1 step 6). ----
+'''
+
+[[mutant]]
+id = "pr80-floor-reported-as-corruption"
+origin = "pr80"
+description = "The refusal is reported as `Corruption`."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_clean_tail"
+expect = "CleanTail, k = 5, floor = 6: unexpected error Corruption"
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        return Err(WalError::BelowAcknowledgedFloor {
+            floor,
+            recovered: k,
+            tail_state,
+        });
+'''
+new = '''
+        let _ = tail_state;
+        return Err(WalError::Corruption {
+            segment: floor,
+            offset: k.0,
+            detail: "below the acknowledged floor",
+        });
+'''
+
+[[mutant]]
+id = "pr80-no-zero-tail-when-floor-set"
+origin = "pr80"
+description = "A satisfied floor skips the zero write of §8.2.1."
+package = "open-wal"
+command = "cargo test --test acknowledged_floor q1_1_table_torn_tail"
+expect = "TornTail, k = 4, floor = 4: bytes after open vs the no-floor open: the directory changed"
+watch = ["tests/acknowledged_floor.rs"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        recovery::zero_tail(&active, &seg, config.segment_size)?;
+'''
+new = '''
+        if floor.is_none() {
+            recovery::zero_tail(&active, &seg, config.segment_size)?;
+        }
+'''
+
+[[mutant]]
+id = "pr76-drop-after-verify-read"
+origin = "pr76"
+description = "`scan_all` no longer advises the active segment; the drop is issued in `recovery::zero_tail`, after the verify read and before the zeroing. (Re-derived: the seed's anchor in `recovery.rs` is gone since kickoff Q1.)"
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: the fadvise64 on 00000000000000000019.wal comes after the first pread64 on that descriptor"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if !is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+pub(crate) fn zero_tail(file: &File, seg: &SegmentRecovery, segment_size: u64) -> Result<()> {
+    segment::zero_to_eof(file, seg.write_offset, segment_size)
+'''
+new = '''
+pub(crate) fn zero_tail(file: &File, seg: &SegmentRecovery, segment_size: u64) -> Result<()> {
+    segment::drop_cached_pages(file)?;
+    segment::zero_to_eof(file, seg.write_offset, segment_size)
+'''
+
+[[mutant]]
+id = "pr76-drop-after-verify-read-only"
+origin = "pr76"
+description = "As `pr76-drop-after-verify-read`, with the §8.4 call removed too. (Re-derived.)"
+package = "open-wal"
+command = "scripts/m8/cache-drop-presence.sh"
+expect = "FAIL [reopen-empty-active]: rule 1: expected exactly 1 fadvise64 on the descriptor that open reads 00000000000000000019.wal through, got 0"
+requires = ["strace"]
+watch = ["scripts/m8/cache-drop-presence.sh"]
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if !is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+[[mutant.edit]]
+file = "src/recovery.rs"
+old = '''
+pub(crate) fn zero_tail(file: &File, seg: &SegmentRecovery, segment_size: u64) -> Result<()> {
+    segment::zero_to_eof(file, seg.write_offset, segment_size)
+'''
+new = '''
+pub(crate) fn zero_tail(file: &File, seg: &SegmentRecovery, segment_size: u64) -> Result<()> {
+    segment::drop_cached_pages(file)?;
+    segment::zero_to_eof(file, seg.write_offset, segment_size)
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        // header that the device does not have.
+        segment::drop_cached_pages(&file)?;
+'''
+new = '''
+        // header that the device does not have.
+'''
+
+[[mutant]]
+id = "p-no-call-f1-reopen"
+origin = "kickoff-P"
+description = "`segment::drop_cached_pages` issues no call (the bug of `p-no-call`, seen by the behavioural test P1: after a failed sync a same-boot reopen reports what only the page cache holds)."
+package = "open-wal"
+command = "scripts/m8/f1-reopen.sh"
+expect = [
+    "ext4 b default [required]: FAIL",
+    "ext4 c default [required]: FAIL",
+    "a required case did not print its expected class",
+]
+requires = ["root"]
+watch = ["scripts/m8/f1-reopen.sh", "tests/f1_reopen_after_failed_sync.rs"]
+exclusive = "f1-reopen"
+timeout = 1200
+
+[[mutant.edit]]
+file = "src/segment.rs"
+old = '''
+    match rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed) {
+        Ok(()) | Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => {
+            let os = io::Error::from(e);
+            Err(io::Error::new(os.kind(), CacheDropError(os)))
+        }
+    }
+'''
+new = '''
+    let _ = file;
+    Ok(())
+'''
+
+[[mutant]]
+id = "p-discard-only-f1-reopen"
+origin = "kickoff-P"
+description = "The cache drop is issued at the §8.4 site only (the bug of `p-discard-only`, seen by P1 case c)."
+package = "open-wal"
+command = "scripts/m8/f1-reopen.sh"
+expect = [
+    "ext4 c default [required]: FAIL",
+    "a required case did not print its expected class",
+]
+requires = ["root"]
+watch = ["scripts/m8/f1-reopen.sh", "tests/f1_reopen_after_failed_sync.rs"]
+exclusive = "f1-reopen"
+timeout = 1200
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+'''
+
+[[mutant]]
+id = "pr76-active-only-f1-reopen"
+origin = "pr76"
+description = "`scan_all` drops the cached pages of the active segment only (the bug of `pr76-active-only`, seen by P1 case c: a sealed segment's header comes from the cache)."
+package = "open-wal"
+command = "scripts/m8/f1-reopen.sh"
+expect = [
+    "ext4 c default [required]: FAIL",
+    "a required case did not print its expected class",
+]
+requires = ["root"]
+watch = ["scripts/m8/f1-reopen.sh", "tests/f1_reopen_after_failed_sync.rs"]
+exclusive = "f1-reopen"
+timeout = 1200
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            // precedes this: step 5 issues the only one.
+            segment::drop_cached_pages(&file)?;
+'''
+new = '''
+            // precedes this: step 5 issues the only one.
+            if is_active {
+                segment::drop_cached_pages(&file)?;
+            }
+'''
+
+# ---- PR #78 (replica RM7b: power loss, failed commits, replica poison, a driven re-seed).
+# `pr78` = the independent reviewer's rows (m78.py on the designer branch), `kickoff-J` = the
+# implementing agent's (docs/mutation-rows/seed/m_rm7b.py). The cells of tests/lazyfs.rs need
+# a LazyFS mount and the preload shim; the others run without FUSE.
+
+[[mutant]]
+id = "pr78-wal-durable-before-sync-of-rolled-segment"
+origin = "pr78"
+description = "WAL: in a split batch, `durable_lsn` (and the observer) advance before the `fdatasync` of the rolled-into segment."
+package = "open-wal"
+command = "cargo test -p open-wal-replica-harness --test commit_failure c2_a_failed_data_sync"
+expect = [
+    "commit_err durable=",
+    "expected the split LSN",
+]
+requires = ["cc"]
+watch = ["crates/open-wal-replica-harness/tests/commit_failure.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if let Err(e) = segment::sync_data_fully(&self.active) {
+                    self.poisoned = true;
+                    return Err(WalError::FsyncFailed(e));
+                }
+                self.write_offset += (scan - pos) as u64;
+'''
+new = '''
+                if pos > 0 {
+                    self.durable_lsn = prefix_last_lsn;
+                    self.observer.on_durable(self.durable_lsn);
+                }
+                if let Err(e) = segment::sync_data_fully(&self.active) {
+                    self.poisoned = true;
+                    return Err(WalError::FsyncFailed(e));
+                }
+                self.write_offset += (scan - pos) as u64;
+'''
+
+[[mutant]]
+id = "pr78-wal-durable-before-sync-of-rolled-segment-lazyfs"
+origin = "pr78"
+description = "The same bug as `pr78-wal-durable-before-sync-of-rolled-segment`, in cell C1 (a failed data sync, then power loss)."
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test -p open-wal-replica-harness --test lazyfs -- --ignored --test-threads=1 --nocapture c1_a_failed_data_sync"
+expect = [
+    "commit_err durable=",
+    "expected the split LSN",
+]
+requires = ["lazyfs", "cc"]
+watch = ["crates/open-wal-replica-harness/tests/lazyfs.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+                if let Err(e) = segment::sync_data_fully(&self.active) {
+                    self.poisoned = true;
+                    return Err(WalError::FsyncFailed(e));
+                }
+                self.write_offset += (scan - pos) as u64;
+'''
+new = '''
+                if pos > 0 {
+                    self.durable_lsn = prefix_last_lsn;
+                    self.observer.on_durable(self.durable_lsn);
+                }
+                if let Err(e) = segment::sync_data_fully(&self.active) {
+                    self.poisoned = true;
+                    return Err(WalError::FsyncFailed(e));
+                }
+                self.write_offset += (scan - pos) as u64;
+'''
+
+[[mutant]]
+id = "pr78-wal-open-skips-sealed-segment-sync-harness"
+origin = "pr78"
+description = "WAL: a recovering open syncs the active segment and the directory, but no sealed segment. (The bug of `k-open-active-only`, which K1d and K2 catch; this row records that the harness cells A4 and A3 do not.)"
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test -p open-wal-replica-harness --test lazyfs -- --ignored --test-threads=1 --nocapture a4_ a3_"
+requires = ["lazyfs", "cc"]
+watch = ["crates/open-wal-replica-harness/tests/lazyfs.rs"]
+exclusive = "lazyfs"
+timeout = 1200
+expected = "survives"
+reason = "No harness cell leaves an unsynced sealed segment behind (observed by the reviewer of #78 at 7c23612 and again on main d8c140e: A4 and A3 PASS). The WAL's own guards catch the bug: row `k-open-active-only`."
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        segment::sync_data_fully(&file).map_err(WalError::FsyncFailed)?;
+    }
+'''
+new = '''
+        let _ = &file;
+    }
+'''
+
+[[mutant]]
+id = "pr78-rx-ack-before-commit-on-interval-path"
+origin = "pr78"
+description = "Receiver: on the `batch_interval` path only, ACK `last_lsn` before the commit."
+package = "open-wal-replica"
+command = "scripts/mutants/with-lazyfs.sh cargo test -p open-wal-replica-harness --test lazyfs -- --ignored --test-threads=1 --nocapture b1_"
+expect = [
+    "rule 3: FAIL",
+    "it recovered after power cut #1 (R4)",
+]
+requires = ["lazyfs", "cc"]
+watch = ["crates/open-wal-replica-harness/tests/lazyfs.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if now >= deadline {
+                        self.commit_and_ack(stream)?;
+'''
+new = '''
+                    if now >= deadline {
+                        let l = self.wal.last_lsn();
+                        let _ = self.send(stream, &Frame::Ack { durable_lsn: l });
+                        self.commit_and_ack(stream)?;
+'''
+
+[[mutant]]
+id = "pr78-rx-failed-commit-not-poisoned"
+origin = "pr78"
+description = "Receiver: a failed commit is reported as a transport error and the receiver is not poisoned. (Also m_rm7b.py `rx_failed_commit_not_poisoned`. INCONCLUSIVE at 7c23612; a FAIL since review round 1 of #78.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test commit_failure d_a_poisoned"
+expect = "but it did not exit as poisoned"
+requires = ["cc"]
+watch = ["crates/open-wal-replica-harness/tests/commit_failure.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+            Err(e) => {
+                self.poisoned = true;
+                return Err(ReplError::Wal(e));
+'''
+new = '''
+            Err(e) => {
+                return Err(ReplError::Io(io::Error::other(e.to_string())));
+'''
+
+[[mutant]]
+id = "pr78-shipper-capture-releases-previous"
+origin = "pr78"
+description = "Shipper: `capture` releases every record but the newest before any commit."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test commit_failure c2_a_failed_data_sync"
+expect = [
+    "inside the failed batch",
+    "before the restart (R1)",
+]
+requires = ["cc"]
+watch = ["crates/open-wal-replica-harness/tests/commit_failure.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.w.producer.capture(lsn, payload);
+    }
+'''
+new = '''
+        self.w.producer.capture(lsn, payload);
+        self.w.producer.release(Lsn(lsn.0.saturating_sub(1)));
+    }
+'''
+
+[[mutant]]
+id = "pr78-shipper-capture-releases-previous-lazyfs"
+origin = "pr78"
+description = "The same bug as `pr78-shipper-capture-releases-previous`, in cell A1 (power loss with a commit in flight)."
+package = "open-wal-replica"
+command = "scripts/mutants/with-lazyfs.sh cargo test -p open-wal-replica-harness --test lazyfs -- --ignored --test-threads=1 --nocapture a1_"
+expect = [
+    "inside the batch in flight",
+    "before the restart (R1)",
+]
+requires = ["lazyfs", "cc"]
+watch = ["crates/open-wal-replica-harness/tests/lazyfs.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.w.producer.capture(lsn, payload);
+    }
+'''
+new = '''
+        self.w.producer.capture(lsn, payload);
+        self.w.producer.release(Lsn(lsn.0.saturating_sub(1)));
+    }
+'''
+
+[[mutant]]
+id = "pr78-open-seeded-cold-starts-at-s"
+origin = "pr78"
+description = "`Receiver::open_seeded` sets the stale log aside but cold-starts at `s`, not `s + 1`. Two checks see it, depending on the run (12 runs on d8c140e: the step check on the HELLO 10 times, validator rule 6 twice)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e1_a_driven_reseed"
+expect = [
+    "---- e1_a_driven_reseed_is_served_at_s stdout ----",
+]
+expect_any = [
+    "the re-seeded replica said HELLO{Some(",
+    "but its new log's base is",
+]
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let stale = set_aside(dir)?;
+        // `dir` is gone: the WAL creates it again (parent fsynced first) and
+        // cold-starts at the seed.
+        let (wal, _report) = Wal::options()
+            .seed(seed)
+'''
+new = '''
+        let stale = set_aside(dir)?;
+        // `dir` is gone: the WAL creates it again (parent fsynced first) and
+        // cold-starts at the seed.
+        let (wal, _report) = Wal::options()
+            .seed(s)
+'''
+
+[[mutant]]
+id = "pr78-open-seeded-cold-starts-at-s-seeded-kills"
+origin = "pr78"
+description = "The same bug as `pr78-open-seeded-cold-starts-at-s`, in E3's seeded kills."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e3_seeded_kills"
+expect = "after the kill, expected HELLO{"
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let stale = set_aside(dir)?;
+        // `dir` is gone: the WAL creates it again (parent fsynced first) and
+        // cold-starts at the seed.
+        let (wal, _report) = Wal::options()
+            .seed(seed)
+'''
+new = '''
+        let stale = set_aside(dir)?;
+        // `dir` is gone: the WAL creates it again (parent fsynced first) and
+        // cold-starts at the seed.
+        let (wal, _report) = Wal::options()
+            .seed(s)
+'''
+
+[[mutant]]
+id = "pr78-hold-released-at-d-ge-s"
+origin = "pr78"
+description = "Shipper: the re-seed hold is released by a Serve with `d >= s` (RM4's first rule)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e4a_the_hold_survives"
+expect = [
+    "rule 6: FAIL",
+    "was in force, but the primary's oldest_lsn is",
+]
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                if self.holds[id] == Some(d) {'''
+new = '''
+                if self.holds[id].is_some_and(|s| d >= s) {'''
+
+[[mutant]]
+id = "pr78-checkpoint-bound-ignores-hold-when-needs-reseed"
+origin = "pr78"
+description = "Shipper: `checkpoint_bound` ignores the hold of a replica that is `needs_reseed`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e1_a_driven_reseed"
+expect = [
+    "rule 6: FAIL",
+    "RESEED_REQUIRED after the reseed_installed marker",
+]
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+            let term = if let Some(s) = self.reseed.holds[id] {'''
+new = '''
+            let term = if let Some(s) = self.reseed.holds[id].filter(|_| !self.reseed.needs_reseed[id]) {'''
+
+[[mutant]]
+id = "pr78-join-below-oldest-is-served"
+origin = "pr78"
+description = "Shipper: a HELLO below `oldest` is not answered RESEED_REQUIRED at the join. (Also m_rm7b.py `join_below_oldest_is_served`. INCONCLUSIVE at 7c23612; a FAIL since review round 1 of #78.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e1_a_driven_reseed"
+expect = "and was not answered RESEED_REQUIRED within"
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if cursor < oldest {
+            return Answer::Reseed { oldest };
+        }
+'''
+new = '''
+        if cursor < oldest && false {
+            return Answer::Reseed { oldest };
+        }
+'''
+
+[[mutant]]
+id = "pr78-validator-rule3-ignores-powercut-markers"
+origin = "pr78"
+description = "Validator: rule 3 ignores the powercut markers (the final recovered value only)."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test validator_rm7b n10_a_value_before_a_powercut_marker_above_recovered_fails_rule_3"
+expect = [
+    "---- n10_a_value_before_a_powercut_marker_above_recovered_fails_rule_3 stdout ----",
+    "assertion `left == right` failed: verdict: PASS",
+]
+watch = ["crates/open-wal-replica-harness/tests/validator_rm7b.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+let (bound, of) = if let Some(c) = link.powercuts.get(a.cuts_before) {'''
+new = '''
+let (bound, of) = if let Some(c) = link.powercuts.get(a.cuts_before).filter(|_| false) {'''
+
+[[mutant]]
+id = "pr78-validator-rule1-start-durable-may-decrease"
+origin = "pr78"
+description = "Validator: rule 1 no longer checks that `START.durable` never decreases."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test validator_rm7b n10_a_decreasing_start_durable_fails_rule_1"
+expect = [
+    "---- n10_a_decreasing_start_durable_fails_rule_1 stdout ----",
+    "rule 1 must mention 'incarnation 3 recovered durable_lsn 119, below incarnation 2's START.durable 120'",
+]
+watch = ["crates/open-wal-replica-harness/tests/validator_rm7b.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+                    if durable < pd {
+                        rules.fail(
+                            1,'''
+new = '''
+                    if durable < pd && false {
+                        rules.fail(
+                            1,'''
+
+[[mutant]]
+id = "pr78-validator-poison-window-without-err-passes"
+origin = "pr78"
+description = "Validator: a poison window that is closed with no `ERR(Poisoned)` passes."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test validator_rm7b n10_no_err_poisoned_in_a_closed_window_fails_rule_7"
+expect = [
+    "---- n10_no_err_poisoned_in_a_closed_window_fails_rule_7 stdout ----",
+    "assertion `left == right` failed: verdict: PASS",
+]
+watch = ["crates/open-wal-replica-harness/tests/validator_rm7b.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+                Some(1) => {}
+                Some(n) => l.poison_violations.push(format!('''
+new = '''
+                Some(0 | 1) => {}
+                Some(n) => l.poison_violations.push(format!('''
+
+[[mutant]]
+id = "pr78-validator-rule6-any-stale-count"
+origin = "pr78"
+description = "Validator: rule 6 accepts any number (>= 1) of `.stale.` directories. (Survived at 7c23612: no hand-made case had two; the case was added in review round 1.)"
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test validator_rm7b n10_two_stale_directories_fail_rule_6"
+expect = [
+    "---- n10_two_stale_directories_fail_rule_6 stdout ----",
+    "assertion `left == right` failed: verdict: PASS",
+]
+watch = ["crates/open-wal-replica-harness/tests/validator_rm7b.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+            Some(s) if stale.len() != 1 => rules.fail('''
+new = '''
+            Some(s) if stale.is_empty() => rules.fail('''
+
+[[mutant]]
+id = "pr78-validator-rule6-hold-at-end-unchecked"
+origin = "pr78"
+description = "Validator: rule 6 does not check `oldest_lsn` against a hold in force at the end. (Survived at 7c23612; the hand-made case was added in review round 1.)"
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test validator_rm7b n10_a_hold_in_force_with_the_log_past_it_fails_rule_6"
+expect = [
+    "---- n10_a_hold_in_force_with_the_log_past_it_fails_rule_6 stdout ----",
+    "assertion `left == right` failed: verdict: PASS",
+]
+watch = ["crates/open-wal-replica-harness/tests/validator_rm7b.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+            let oldest = p.oldest_lsn().0;
+            if oldest > s.saturating_add(1) {
+                rules.fail(
+                    6,'''
+new = '''
+            let oldest = p.oldest_lsn().0;
+            if oldest > s.saturating_add(1) && false {
+                rules.fail(
+                    6,'''
+
+[[mutant]]
+id = "pr78-validator-rule6-reseed-after-marker-uncounted"
+origin = "pr78"
+description = "Validator: rule 6 does not count a RESEED_REQUIRED after the marker."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test validator_rm7b n10_reseed_required_after_the_marker_fails_rule_6"
+expect = [
+    "---- n10_reseed_required_after_the_marker_fails_rule_6 stdout ----",
+    "assertion `left == right` failed: verdict: PASS",
+]
+watch = ["crates/open-wal-replica-harness/tests/validator_rm7b.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+        if link.reseeds_after > 0 {'''
+new = '''
+        if link.reseeds_after > 0 && false {'''
+
+[[mutant]]
+id = "pr78-validator-rule6-reseed-after-marker-uncounted-n9"
+origin = "pr78"
+description = "The same bug as `pr78-validator-rule6-reseed-after-marker-uncounted`: the negative control N9 then ends PASS."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test reseed n9_without_the_reseed_hold"
+expect = "N9 must FAIL:"
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/validate.rs"
+old = '''
+        if link.reseeds_after > 0 {'''
+new = '''
+        if link.reseeds_after > 0 && false {'''
+
+[[mutant]]
+id = "j-open-seeded-keeps-stale-log"
+origin = "kickoff-J"
+description = "`Receiver::open_seeded` keeps a log that predates the snapshot."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e1_a_driven_reseed"
+expect = [
+    "rule 6: FAIL",
+    "expected exactly one .stale. directory, found []",
+]
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        if wal.durable_lsn() >= s {'''
+new = '''
+        if wal.durable_lsn() >= s || s.0 > 0 {'''
+
+[[mutant]]
+id = "j-receiver-no-err-poisoned"
+origin = "kickoff-J"
+description = "The receiver sends no `ERR(Poisoned)`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test commit_failure d_a_poisoned"
+expect = [
+    "rule 7: FAIL",
+    "0 ERR(Poisoned) from the replica between poison_armed and poison_done, expected exactly 1",
+]
+requires = ["cc"]
+watch = ["crates/open-wal-replica-harness/tests/commit_failure.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let code = if self.poisoned {
+            Some(ErrCode::Poisoned)'''
+new = '''
+        let code = if self.poisoned {
+            None'''
+
+[[mutant]]
+id = "j-receiver-rejoins-on-reseed-required"
+origin = "kickoff-J"
+description = "The receiver answers a RESEED_REQUIRED frame with a protocol error and joins again."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e1_a_driven_reseed"
+expect = [
+    "rule 6: FAIL",
+    "times before its re-seed was installed, expected at most 1",
+]
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                return Err(ReplError::ReseedRequired {
+                    oldest: primary_oldest,
+                });'''
+new = '''
+                let _ = primary_oldest;
+                return Err(ReplError::Protocol("mutation: RESEED_REQUIRED"));'''
+
+[[mutant]]
+id = "j-hold-released-on-any-serve-harness"
+origin = "kickoff-J"
+description = "The re-seed hold is released by any Serve. (The edit of `pr65-hold-released-on-any-serve`, seen by the harness cell E4a.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica-harness --test reseed e4a_the_hold_survives"
+expect = [
+    "rule 6: FAIL",
+    "was in force, but the primary's oldest_lsn is",
+]
+watch = ["crates/open-wal-replica-harness/tests/reseed.rs"]
+exclusive = "harness"
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                if self.holds[id] == Some(d) {'''
+new = '''
+                if self.holds[id].is_some() {'''
+
+[[mutant]]
+id = "j-open-no-sync-harness-lazyfs"
+origin = "kickoff-J"
+description = "Kickoff K reverted: a recovering open reports `durable_lsn` without syncing anything. (The edit of `k-open-no-sync`, seen by the harness cell A4 on LazyFS.)"
+package = "open-wal"
+command = "scripts/mutants/with-lazyfs.sh cargo test -p open-wal-replica-harness --test lazyfs -- --ignored --test-threads=1 --nocapture a4_"
+expect = [
+    "rule 1: FAIL",
+    "what an open reported durable did not stay durable (WAL §8.1 step 5)",
+]
+requires = ["lazyfs", "cc"]
+watch = ["crates/open-wal-replica-harness/tests/lazyfs.rs"]
+exclusive = "lazyfs"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        sync_recovered_log(dir, bases, &active)?;
+'''
+new = '''
+        let _ = sync_recovered_log;
+'''
+
+# ---- PR #75 (replica RM8a: fuzz targets; socket reads go through `timed::Timed`).
+# `pr75` = the independent reviewer's rows (m75.py on the designer branch), `kickoff-R` = the
+# implementing agent's (docs/mutation-rows/seed/m_r.py). The seed files judge most rows by
+# fuzzing a target for 120 s from the committed seeds and corpus. Here a fuzz row REPLAYS those
+# inputs (`-runs=0`): the same inputs every run, a few seconds, no exploration
+# (`requires = ["cargo-fuzz"]`: not run by CI). A row whose bug only exploration finds is a
+# recorded survivor of the replay. Where a test of the stable suite also fails, a second row
+# names it, so CI re-proves the bug as well.
+# Not ported: m75 `eintr_swallows_timeouts` (its text is gone; `pr75-reader-retries-timeouts`
+# is the same bug on today's code), m75 `unseen_replica_does_not_pin` (row
+# `pr65-unseen-does-not-pin`), m_r `catchup_one_late` (named in the file's header, no patch).
+
+[[mutant]]
+id = "pr75-crc-header-only"
+origin = "pr75"
+description = "The record CRC no longer covers the payload, in the encoder and the decoder alike."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "decoder says WireCrc, reference says Frame(Record",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    crc32c::crc32c_append(crc32c::crc32c(&lsn.0.to_le_bytes()), payload)
+'''
+new = '''
+    let _ = payload;
+    crc32c::crc32c(&lsn.0.to_le_bytes())
+'''
+
+[[mutant]]
+id = "pr75-crc-header-only-unit"
+origin = "pr75"
+description = "The bug of `pr75-crc-header-only`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::record_crc_covers_lsn_and_payload"
+expect = [
+    "---- wire::tests::record_crc_covers_lsn_and_payload stdout ----",
+    "assertion `left != right` failed",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    crc32c::crc32c_append(crc32c::crc32c(&lsn.0.to_le_bytes()), payload)
+'''
+new = '''
+    let _ = payload;
+    crc32c::crc32c(&lsn.0.to_le_bytes())
+'''
+
+[[mutant]]
+id = "pr75-max-len-plus-one"
+origin = "pr75"
+description = "Off by one in the frame length limit."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "an incomplete frame announces",
+    "bytes, above the limit",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    if u64::from(len) > limits.max_len() {
+        return Err(ReplError::Protocol("frame exceeds length limit"));
+    }
+'''
+new = '''
+    if u64::from(len) > limits.max_len() + 1 {
+        return Err(ReplError::Protocol("frame exceeds length limit"));
+    }
+'''
+
+[[mutant]]
+id = "pr75-max-len-plus-one-unit"
+origin = "pr75"
+description = "The bug of `pr75-max-len-plus-one`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::oversize_len_is_rejected_from_the_prefix_alone"
+expect = [
+    "---- wire::tests::oversize_len_is_rejected_from_the_prefix_alone stdout ----",
+    "assertion failed: matches!(decode_frame(&over.to_le_bytes(), &LIM), Err(ReplError::Protocol(_)))",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    if u64::from(len) > limits.max_len() {
+        return Err(ReplError::Protocol("frame exceeds length limit"));
+    }
+'''
+new = '''
+    if u64::from(len) > limits.max_len() + 1 {
+        return Err(ReplError::Protocol("frame exceeds length limit"));
+    }
+'''
+
+[[mutant]]
+id = "pr75-crc-decoder-accepts-header-only"
+origin = "pr75"
+description = "The decoder also accepts a record CRC computed over the LSN alone (the encoder is correct)."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+expected = "survives"
+reason = "No committed input holds a RECORD whose CRC covers the LSN alone: the replay of the seeds and the corpus passes, and so does every test of the stable suite (`cargo test -p open-wal-replica`). The reviewer's exploration at fc74c3f found it in 4 s; a 120 s exploration on d8c140e (`-seed=1`, 55,065 executions) did not. `receiver_peer` has no step for a RECORD with a chosen wrong CRC. A seed or a unit test for this shape is missing."
+finding = true
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            if u32_at(body, 8) != record_crc(lsn, payload) {
+                return Err(ReplError::WireCrc);
+            }
+'''
+new = '''
+            if u32_at(body, 8) != record_crc(lsn, payload)
+                && u32_at(body, 8) != crc32c::crc32c(&lsn.0.to_le_bytes())
+            {
+                return Err(ReplError::WireCrc);
+            }
+'''
+
+[[mutant]]
+id = "pr75-reader-loses-bytes-at-prefix"
+origin = "pr75"
+description = "`FrameReader`: when exactly the 4-byte length prefix of the next frame is buffered behind a consumed frame, the prefix is not moved to the front. The replay of the committed inputs passes under it and so does the stable suite; this row EXPLORES from them with a fixed libFuzzer seed (found after 1,273 executions, 6 s, on d8c140e; the limit is 120 s)."
+package = "open-wal-replica"
+command = '''cd crates/open-wal-replica && d=$(mktemp -d) && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu "$d" fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -seed=1 -max_total_time=120 -rss_limit_mb=4096'''
+expect = [
+    "FrameReader returned",
+    "decode_frame over the same bytes consumed",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+timeout = 600
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+        if self.start > 0 {
+            self.buf.copy_within(self.start..self.end, 0);
+'''
+new = '''
+        if self.start > 0 {
+            if self.end - self.start != LEN_PREFIX {
+                self.buf.copy_within(self.start..self.end, 0);
+            }
+'''
+
+[[mutant]]
+id = "pr75-dup-lsn-appended"
+origin = "pr75"
+description = "A RECORD whose LSN equals `last_lsn` is appended (as last + 1)."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "and the model has accepted records up to",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+new = '''
+                    if lsn != expected && lsn != self.wal.last_lsn() {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if got != lsn {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+new = '''
+                    if got != lsn && got.0 != lsn.0.wrapping_add(1) {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+
+[[mutant]]
+id = "pr75-dup-lsn-appended-p2"
+origin = "pr75"
+description = "The bug of `pr75-dup-lsn-appended`, seen by the receiver's fault property test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test receiver p2_faults_are_never_appended_and_reconnect_converges"
+expect = [
+    "---- p2_faults_are_never_appended_and_reconnect_converges stdout ----",
+    "expected ERR(Contiguity), got",
+]
+watch = ["crates/open-wal-replica/tests/receiver.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+new = '''
+                    if lsn != expected && lsn != self.wal.last_lsn() {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if got != lsn {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+new = '''
+                    if got != lsn && got.0 != lsn.0.wrapping_add(1) {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+
+[[mutant]]
+id = "pr75-ack-early-on-interval-path"
+origin = "pr75"
+description = "ACK before commit on the `batch_interval` (timer) path only."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "was sent when the replica WAL had certified durable_lsn",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if now >= deadline {
+                        self.commit_and_ack(stream)?;
+'''
+new = '''
+                    if now >= deadline {
+                        let early = self.wal.last_lsn();
+                        if early != self.wal.durable_lsn() {
+                            let _ = self.send(stream, &Frame::Ack { durable_lsn: early });
+                            if let Err(e) = self.wal.commit() {
+                                self.poisoned = true;
+                                return Err(ReplError::Wal(e));
+                            }
+                            self.watermarks.durable.store(early.0, Ordering::Release);
+                        }
+'''
+
+[[mutant]]
+id = "pr75-heartbeat-durable-plus-one"
+origin = "pr75"
+description = "A HEARTBEAT is answered with `durable + 1`."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "R4: a HEARTBEAT answer carries",
+    "but the replica WAL has certified durable_lsn",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    let durable_lsn = self.wal.durable_lsn();
+                    self.send(stream, &Frame::Heartbeat { durable_lsn })?;
+'''
+new = '''
+                    let durable_lsn = Lsn(self.wal.durable_lsn().0.saturating_add(1));
+                    self.send(stream, &Frame::Heartbeat { durable_lsn })?;
+'''
+
+[[mutant]]
+id = "pr75-no-err-on-protocol-violation"
+origin = "pr75"
+description = "No ERR frame for a protocol violation (the session still ends)."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "ERR frame on the wire: None, expected code Some(3)",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        } else {
+            e.err_code()
+        };
+'''
+new = '''
+        } else {
+            e.err_code().filter(|c| !matches!(c, ErrCode::Protocol))
+        };
+'''
+
+[[mutant]]
+id = "pr75-no-err-on-protocol-violation-unit"
+origin = "pr75"
+description = "The bug of `pr75-no-err-on-protocol-violation`, seen by a receiver test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test receiver unexpected_and_oversize_frames_are_protocol_errors"
+expect = [
+    "---- unexpected_and_oversize_frames_are_protocol_errors stdout ----",
+    "right: [Err(Protocol)]",
+]
+watch = ["crates/open-wal-replica/tests/receiver.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        } else {
+            e.err_code()
+        };
+'''
+new = '''
+        } else {
+            e.err_code().filter(|c| !matches!(c, ErrCode::Protocol))
+        };
+'''
+
+[[mutant]]
+id = "pr75-final-batch-not-acked"
+origin = "pr75"
+description = "The end-of-session commit happens; its ACK is never sent."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "ACKs of the session",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let res = match (res, self.commit_and_ack(&stream)) {
+'''
+new = '''
+        let fin = if self.wal.last_lsn() == self.wal.durable_lsn() {
+            Ok(())
+        } else {
+            match self.wal.commit() {
+                Ok(w) => {
+                    self.watermarks.durable.store(w.0, Ordering::Release);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.poisoned = true;
+                    Err(ReplError::Wal(e))
+                }
+            }
+        };
+        let res = match (res, fin) {
+'''
+
+[[mutant]]
+id = "pr75-final-batch-not-acked-unit"
+origin = "pr75"
+description = "The bug of `pr75-final-batch-not-acked`, seen by a receiver test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test receiver primary_err_frame_ends_the_session_without_echo"
+expect = [
+    "---- primary_err_frame_ends_the_session_without_echo stdout ----",
+    "right: [Ack(1)]",
+]
+watch = ["crates/open-wal-replica/tests/receiver.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let res = match (res, self.commit_and_ack(&stream)) {
+'''
+new = '''
+        let fin = if self.wal.last_lsn() == self.wal.durable_lsn() {
+            Ok(())
+        } else {
+            match self.wal.commit() {
+                Ok(w) => {
+                    self.watermarks.durable.store(w.0, Ordering::Release);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.poisoned = true;
+                    Err(ReplError::Wal(e))
+                }
+            }
+        };
+        let res = match (res, fin) {
+'''
+
+[[mutant]]
+id = "pr75-hello-durable-big-endian"
+origin = "pr75"
+description = "HELLO's durable LSN is encoded big-endian."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "Hello { proto_ver",
+    "bytes that differ from the",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            out.extend_from_slice(&replica_id.to_le_bytes());
+            out.extend_from_slice(&durable_lsn.0.to_le_bytes());
+'''
+new = '''
+            out.extend_from_slice(&replica_id.to_le_bytes());
+            out.extend_from_slice(&durable_lsn.0.to_be_bytes());
+'''
+
+[[mutant]]
+id = "pr75-catchup-truncates-long-payload"
+origin = "pr75"
+description = "Shipper, catch-up path only: a payload longer than 48 bytes is shipped truncated (with a valid CRC, computed at send)."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run model --target x86_64-unknown-linux-gnu fuzz/corpus/model fuzz/seeds/model -- -runs=0 -rss_limit_mb=4096 -timeout=300"
+expect = [
+    "differs from the committed one",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                    chunk_push(buf, lsn, payload);
+                    bytes = bytes.saturating_add(payload.len() + CHUNK_RECORD_OVERHEAD);
+'''
+new = '''
+                    chunk_push(buf, lsn, &payload[..payload.len().min(48)]);
+                    bytes = bytes.saturating_add(payload.len() + CHUNK_RECORD_OVERHEAD);
+'''
+
+[[mutant]]
+id = "pr75-reader-retries-timeouts"
+origin = "pr75"
+description = "`FrameReader::fill` retries a timed-out or interrupted read itself: no timeout can fire."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "read_frame reported 0 timeouts and 0 interruptions",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+        let n = self.inner.read(&mut self.buf[self.end..])?;
+'''
+new = '''
+        let n = loop {
+            match self.inner.read(&mut self.buf[self.end..]) {
+                Ok(n) => break n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
+'''
+
+[[mutant]]
+id = "pr75-reader-retries-timeouts-unit"
+origin = "pr75"
+description = "The bug of `pr75-reader-retries-timeouts`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::frame_reader_keeps_partial_bytes_across_a_timeout"
+expect = [
+    "---- wire::tests::frame_reader_keeps_partial_bytes_across_a_timeout stdout ----",
+    "Ok(Record { lsn: Lsn(3)",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+        let n = self.inner.read(&mut self.buf[self.end..])?;
+'''
+new = '''
+        let n = loop {
+            match self.inner.read(&mut self.buf[self.end..]) {
+                Ok(n) => break n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
+'''
+
+[[mutant]]
+id = "pr75-timed-retry-full-timeout"
+origin = "pr75"
+description = "`Timed`: a retry after a signal waits the caller's full timeout again."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::an_interrupted_read_is_retried_and_waits_only_for_the_rest"
+expect = [
+    "---- timed::tests::an_interrupted_read_is_retried_and_waits_only_for_the_rest stdout ----",
+    "after 30 ms at most 470 ms are left",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    if let Err(e) = self.inner.apply_timeout(Some(left.max(MIN_TIMEOUT))) {
+'''
+new = '''
+                    let _ = left;
+                    if let Err(e) = self.inner.apply_timeout(Some(timeout)) {
+'''
+
+[[mutant]]
+id = "pr75-timed-never-times-out"
+origin = "pr75"
+description = "`Timed`: `TimedOut` is never returned (a used-up timeout starts over). (At 7b7c645 only the signal test saw it; the unit test was added in review round 2. On d8c140e the signal test passed under it in one run.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::a_signal_after_the_timeout_is_used_up_is_timed_out"
+expect = [
+    "---- timed::tests::a_signal_after_the_timeout_is_used_up_is_timed_out stdout ----",
+    "called `Result::unwrap_err()` on an `Ok` value",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    };
+                    if left.is_zero() {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    }
+'''
+new = '''
+                    let left = timeout
+                        .checked_sub(started.elapsed())
+                        .filter(|l| !l.is_zero())
+                        .unwrap_or(timeout);
+'''
+
+[[mutant]]
+id = "pr75-timed-not-restored"
+origin = "pr75"
+description = "`Timed`: the caller's timeout is not restored after a shortened retry."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::periodic_signals_cannot_stretch_the_timeout"
+expect = [
+    "---- timed::tests::periodic_signals_cannot_stretch_the_timeout stdout ----",
+    "the caller's timeout is restored",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+        if shortened {
+'''
+new = '''
+        if shortened && self.timeout.is_none() {
+'''
+
+[[mutant]]
+id = "pr75-timed-not-restored-on-error"
+origin = "pr75"
+description = "`Timed`: the caller's timeout is restored after a successful read only, not on the error path."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::periodic_signals_cannot_stretch_the_timeout"
+expect = [
+    "---- timed::tests::periodic_signals_cannot_stretch_the_timeout stdout ----",
+    "the caller's timeout is restored",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+        if shortened {
+'''
+new = '''
+        if shortened && res.is_ok() {
+'''
+
+[[mutant]]
+id = "pr75-timed-clock-restarts-each-retry"
+origin = "pr75"
+description = "`Timed`: the clock restarts at every retry (elapsed since the last signal)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::periodic_signals_cannot_stretch_the_timeout"
+expect = [
+    "---- timed::tests::periodic_signals_cannot_stretch_the_timeout stdout ----",
+    "the read is still being retried after 60 signals: nothing bounds it",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+        let started = Instant::now();
+'''
+new = '''
+        let mut started = Instant::now();
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    shortened = true;
+'''
+new = '''
+                    shortened = true;
+                    started = Instant::now();
+'''
+
+[[mutant]]
+id = "pr75-timed-clock-restarts-each-retry-signal"
+origin = "pr75"
+description = "The bug of `pr75-timed-clock-restarts-each-retry`, seen on a real receiver thread under periodic signals."
+package = "open-wal-replica"
+command = "cargo test --manifest-path crates/open-wal-replica/fuzz/Cargo.toml --test signal periodic_signals_do_not_hold_back_the_batch_interval_commit"
+expect = [
+    "---- periodic_signals_do_not_hold_back_the_batch_interval_commit stdout ----",
+    "the signals held the commit back",
+]
+requires = ["linux"]
+watch = ["crates/open-wal-replica/fuzz/tests/signal.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+        let started = Instant::now();
+'''
+new = '''
+        let mut started = Instant::now();
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    shortened = true;
+'''
+new = '''
+                    shortened = true;
+                    started = Instant::now();
+'''
+
+[[mutant]]
+id = "pr75-timed-retries-source-timeout"
+origin = "pr75"
+description = "`Timed`: a timeout of the source is retried instead of returned. (The unit test `a_timeout_of_the_source_is_returned_as_it_is` hangs under it, so the row names the signal test.)"
+package = "open-wal-replica"
+command = "cargo test --manifest-path crates/open-wal-replica/fuzz/Cargo.toml --test signal periodic_signals_do_not_keep_a_dead_primary_session_open"
+expect = [
+    "---- periodic_signals_do_not_keep_a_dead_primary_session_open stdout ----",
+    "control: the idle timeout must end the session",
+]
+requires = ["linux"]
+watch = ["crates/open-wal-replica/fuzz/tests/signal.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                other => break other,
+'''
+new = '''
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                other => break other,
+'''
+
+[[mutant]]
+id = "pr75-timed-no-timeout-returns-eintr"
+origin = "pr75"
+description = "`Timed`: without a timeout an interrupted read is returned, not retried."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::without_a_timeout_an_interrupted_read_is_simply_retried"
+expect = [
+    "---- timed::tests::without_a_timeout_an_interrupted_read_is_simply_retried stdout ----",
+    "called `Result::unwrap()` on an `Err` value",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
+'''
+new = '''
+                    let Some(timeout) = self.timeout else {
+                        break Err(io::ErrorKind::Interrupted.into());
+                    };
+'''
+
+[[mutant]]
+id = "pr75-receiver-timedout-is-fatal"
+origin = "pr75"
+description = "Receiver: `Timed`'s own `TimedOut` is not a timeout (only `WouldBlock` is). (Also m_r.py `is_timeout_wouldblock_only`. Survived every test at 7b7c645; the unit test was added in review round 2.)"
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib receiver::tests::timed_out_with_records_pending_commits_acks_and_keeps_the_session"
+expect = [
+    "---- receiver::tests::timed_out_with_records_pending_commits_acks_and_keeps_the_session stdout ----",
+    "a TimedOut read with a record pending must commit and go on",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+'''
+new = '''
+        io::ErrorKind::WouldBlock
+'''
+
+[[mutant]]
+id = "pr75-receiver-never-switches-timeout"
+origin = "pr75"
+description = "Receiver: the read timeout is never switched between reads (it stays at `idle_timeout`, so the `batch_interval` timer cannot fire)."
+package = "open-wal-replica"
+command = "cargo test --manifest-path crates/open-wal-replica/fuzz/Cargo.toml --test signal periodic_signals_do_not_hold_back_the_batch_interval_commit"
+expect = [
+    "---- periodic_signals_do_not_hold_back_the_batch_interval_commit stdout ----",
+    "the signals held the commit back",
+]
+requires = ["linux"]
+watch = ["crates/open-wal-replica/fuzz/tests/signal.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+            rd.get_mut().set_timeout(timeout)?;
+            match rd.read_frame() {
+'''
+new = '''
+            let _ = timeout;
+            match rd.read_frame() {
+'''
+
+[[mutant]]
+id = "r-crc-skipped"
+origin = "kickoff-R"
+description = "The frame decoder does not check the record CRC. (The bug of `pr65-decoder-skips-record-crc`, seen by the receiver fuzz target.)"
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "the session must end with Some(WireCrc) (None = a clean close)",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            if u32_at(body, 8) != record_crc(lsn, payload) {
+                return Err(ReplError::WireCrc);
+            }
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "r-alloc-before-validate"
+origin = "kickoff-R"
+description = "The decoder allocates a buffer of the announced length before it validates the length."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "ALLOCATION CAP EXCEEDED: a single allocation of",
+    "bytes, cap 0 bytes",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+'''
+new = '''
+    let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    std::hint::black_box(Vec::<u8>::with_capacity(len as usize));
+'''
+
+[[mutant]]
+id = "r-len-above-max"
+origin = "kickoff-R"
+description = "The frame length limit is not checked."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "an incomplete frame announces",
+    "bytes, above the limit",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    if u64::from(len) > limits.max_len() {
+        return Err(ReplError::Protocol("frame exceeds length limit"));
+    }
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "r-len-above-max-unit"
+origin = "kickoff-R"
+description = "The bug of `r-len-above-max`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::oversize_len_is_rejected_from_the_prefix_alone"
+expect = [
+    "---- wire::tests::oversize_len_is_rejected_from_the_prefix_alone stdout ----",
+    "assertion failed: matches!(decode_frame(&over.to_le_bytes(), &LIM), Err(ReplError::Protocol(_)))",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    if u64::from(len) > limits.max_len() {
+        return Err(ReplError::Protocol("frame exceeds length limit"));
+    }
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "r-payload-above-max"
+origin = "kickoff-R"
+description = "The per-RECORD payload bound (`max_record_size`) is not checked."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "reference says Protocol",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            if payload.len() as u64 > u64::from(limits.max_payload) {
+                return Err(ReplError::Protocol(
+                    "RECORD payload exceeds max_record_size",
+                ));
+            }
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "r-payload-above-max-unit"
+origin = "kickoff-R"
+description = "The bug of `r-payload-above-max`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::record_payload_over_max_is_protocol_error"
+expect = [
+    "---- wire::tests::record_payload_over_max_is_protocol_error stdout ----",
+    "assertion failed: matches!(decode_frame(&bytes, &Limits::new(64)), Err(ReplError::Protocol(_)))",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+            if payload.len() as u64 > u64::from(limits.max_payload) {
+                return Err(ReplError::Protocol(
+                    "RECORD payload exceeds max_record_size",
+                ));
+            }
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "r-ack-before-commit"
+origin = "kickoff-R"
+description = "The receiver ACKs `last_lsn` before the commit."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "was sent when the replica WAL had certified durable_lsn",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let w = match self.wal.commit() {
+'''
+new = '''
+        let early = self.wal.last_lsn();
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: early });
+        let w = match self.wal.commit() {
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+        let _ = self.send(stream, &Frame::Ack { durable_lsn: w });
+        Ok(())
+'''
+new = '''
+        Ok(())
+'''
+
+[[mutant]]
+id = "r-encoder-wrong-len"
+origin = "kickoff-R"
+description = "The encoder writes a frame length one byte short."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "bytes that differ from the",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    let len = u32::try_from(1 + body_len).expect("frame body exceeds u32 length field");
+'''
+new = '''
+    let len = u32::try_from(body_len).expect("frame body exceeds u32 length field");
+'''
+
+[[mutant]]
+id = "r-encoder-wrong-len-unit"
+origin = "kickoff-R"
+description = "The bug of `r-encoder-wrong-len`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib wire::tests::err_frame_bounds"
+expect = [
+    "---- wire::tests::err_frame_bounds stdout ----",
+    "assertion failed: matches!(decode_frame(&b, &LIM), Err(ReplError::Protocol(_)))",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+    let len = u32::try_from(1 + body_len).expect("frame body exceeds u32 length field");
+'''
+new = '''
+    let len = u32::try_from(body_len).expect("frame body exceeds u32 length field");
+'''
+
+[[mutant]]
+id = "r-timed-eintr-is-error"
+origin = "kickoff-R"
+description = "`Timed`: an interrupted read is returned as an error (the defect RM8a fixed)."
+package = "open-wal-replica"
+command = "cargo test --manifest-path crates/open-wal-replica/fuzz/Cargo.toml --test signal a_signal_on_the_receiver_thread_does_not_end_the_session"
+expect = [
+    "---- a_signal_on_the_receiver_thread_does_not_end_the_session stdout ----",
+    "the session ended after the signal: serve_connection returned Err(",
+]
+requires = ["linux"]
+watch = ["crates/open-wal-replica/fuzz/tests/signal.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    // A signal.'''
+new = '''
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && buf.is_empty() => {
+                    // A signal.'''
+
+[[mutant]]
+id = "r-timed-no-bound"
+origin = "kickoff-R"
+description = "`Timed`: a retry after a signal waits the full timeout again, without bound."
+package = "open-wal-replica"
+command = "cargo test --manifest-path crates/open-wal-replica/fuzz/Cargo.toml --test signal periodic_signals_do_not_keep_a_dead_primary_session_open"
+expect = [
+    "---- periodic_signals_do_not_keep_a_dead_primary_session_open stdout ----",
+    "the signals kept the timeout from firing",
+]
+requires = ["linux"]
+watch = ["crates/open-wal-replica/fuzz/tests/signal.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
+'''
+new = '''
+                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
+                    if !buf.is_empty() {
+                        continue;
+                    }
+'''
+
+[[mutant]]
+id = "r-timed-no-bound-unit"
+origin = "kickoff-R"
+description = "The bug of `r-timed-no-bound`, seen by a unit test."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::periodic_signals_cannot_stretch_the_timeout"
+expect = [
+    "---- timed::tests::periodic_signals_cannot_stretch_the_timeout stdout ----",
+    "the read is still being retried after 60 signals: nothing bounds it",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
+'''
+new = '''
+                    let Some(timeout) = self.timeout else {
+                        continue;
+                    };
+                    if !buf.is_empty() {
+                        continue;
+                    }
+'''
+
+[[mutant]]
+id = "r-timed-restarts-when-used-up"
+origin = "kickoff-R"
+description = "`Timed`: a used-up timeout starts over instead of returning `TimedOut`."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --lib timed::tests::a_signal_after_the_timeout_is_used_up_is_timed_out"
+expect = [
+    "---- timed::tests::a_signal_after_the_timeout_is_used_up_is_timed_out stdout ----",
+    "called `Result::unwrap_err()` on an `Ok` value",
+]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+        let started = Instant::now();
+'''
+new = '''
+        let mut started = Instant::now();
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                    let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    };
+                    if left.is_zero() {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    }
+'''
+new = '''
+                    let left = match timeout.checked_sub(started.elapsed()) {
+                        Some(left) if !left.is_zero() => left,
+                        _ => {
+                            started = Instant::now();
+                            timeout
+                        }
+                    };
+'''
+
+[[mutant]]
+id = "r-timed-swallows-timeouts"
+origin = "kickoff-R"
+description = "`Timed` retries a timed-out read: timeouts never fire."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "HANG: the receiver sent nothing while the peer waited for the batch_interval commit",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/timed.rs"
+old = '''
+                other => break other,
+'''
+new = '''
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                other => break other,
+'''
+
+[[mutant]]
+id = "r-reader-swallows-timeouts"
+origin = "kickoff-R"
+description = "`FrameReader::fill` retries a timed-out read."
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
+expect = [
+    "read_frame reported 0 timeouts and 0 interruptions",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/wire.rs"
+old = '''
+        let n = self.inner.read(&mut self.buf[self.end..])?;
+'''
+new = '''
+        let n = loop {
+            match self.inner.read(&mut self.buf[self.end..]) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                other => break other?,
+            }
+        };
+'''
+
+[[mutant]]
+id = "r-no-contiguity-check"
+origin = "kickoff-R"
+description = "The receiver's first contiguity check is removed. (An edit close to `pr66-rx-no-contiguity-checks`, seen by the receiver fuzz target.)"
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "and the model has accepted records up to",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+new = '''
+                    let _ = expected;
+'''
+
+[[mutant]]
+id = "r-no-contiguity-at-all"
+origin = "kickoff-R"
+description = "Both contiguity checks of the receiver are removed. (The bug of `pr66-rx-contiguity-checks-removed`, seen by the receiver fuzz target.)"
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "and the model has accepted records up to",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if lsn != expected {
+                        return Err(ReplError::Contiguity { expected, got: lsn });
+                    }
+'''
+new = '''
+                    let _ = expected;
+'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    if got != lsn {
+                        return Err(ReplError::Contiguity { expected: lsn, got });
+                    }
+'''
+new = '''
+'''
+
+[[mutant]]
+id = "r-heartbeat-last-lsn"
+origin = "kickoff-R"
+description = "A HEARTBEAT is answered with `last_lsn`. (The edit of `pr66-heartbeat-answers-last-lsn`, seen by the receiver fuzz target.)"
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run receiver_peer --target x86_64-unknown-linux-gnu fuzz/corpus/receiver_peer fuzz/seeds/receiver_peer -- -runs=0 -rss_limit_mb=4096 -timeout=120"
+expect = [
+    "R4: a HEARTBEAT answer carries",
+    "but the replica WAL has certified durable_lsn",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/receiver.rs"
+old = '''
+                    let durable_lsn = self.wal.durable_lsn();
+                    self.send(stream, &Frame::Heartbeat { durable_lsn })?;
+'''
+new = '''
+                    let durable_lsn = self.wal.last_lsn();
+                    self.send(stream, &Frame::Heartbeat { durable_lsn })?;
+'''
+
+[[mutant]]
+id = "r-release-on-capture"
+origin = "kickoff-R"
+description = "`Shipper::capture` also releases. (The edit of `pr65-release-on-capture`, seen by the model fuzz target.)"
+package = "open-wal-replica"
+command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run model --target x86_64-unknown-linux-gnu fuzz/corpus/model fuzz/seeds/model -- -runs=0 -rss_limit_mb=4096 -timeout=300"
+expect = [
+    "but the primary has committed only up to",
+    "ERROR: libFuzzer: deadly signal",
+]
+requires = ["cargo-fuzz"]
+watch = ["crates/open-wal-replica/fuzz"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        self.w.producer.capture(lsn, payload);
+    }
+'''
+new = '''
+        self.w.producer.capture(lsn, payload);
+        self.w.producer.release(lsn);
+    }
+'''
+
+# ---- Replica T1 (PR #77), the implementing agent's re-run of T1's rows
+# (docs/mutation-rows/seed/m_t1.py). Its `attach_minus1` / `attach_plus1` are the rows
+# `pr59-chunk-end-attach-minus-1` / `-plus-1`.
+
+[[mutant]]
+id = "t1-copy-skips-a-record"
+origin = "kickoff-T1"
+description = "The catch-up chunk copy skips one record in a thousand. T1 sees it at different points depending on timing: the proxy oracle's `ERR(Contiguity) from the primary` (6 runs of 6 in the sandbox on d8c140e); on the hosted CI runner the test's own wait on the proxy's last record panicked first (catchup.rs, `r.proxy.last().last_record.unwrap()`: no record had been forwarded); the seed file recorded `the session ended mid-catch-up` at 1e197db."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t1_overflow"
+expect = [
+    "---- t1_overflow_falls_back_in_session_and_cuts_over stdout ----",
+]
+expect_any = [
+    "ERR(Contiguity) from the primary",
+    "the session ended mid-catch-up",
+    "called `Option::unwrap()` on a `None` value",
+]
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                    chunk_push(buf, lsn, payload);
+'''
+new = '''
+                    if lsn.0 % 1000 != 500 { chunk_push(buf, lsn, payload); }
+'''
+
+[[mutant]]
+id = "t1-chunk-no-sent"
+origin = "kickoff-T1"
+description = "Catch-up writes do not publish `sent`: an honest ACK above `sent` ends the session. T1 sees it as `overflow must fall back in-session` (the session count; 6 runs of 6 in the sandbox on d8c140e); on the hosted CI runner the session had already been replaced when the test read the proxy's last record, and that read panicked first (catchup.rs, `r.proxy.last().last_record.unwrap()`)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test catchup t1_overflow"
+expect = [
+    "---- t1_overflow_falls_back_in_session_and_cuts_over stdout ----",
+]
+expect_any = [
+    "overflow must fall back in-session",
+    "called `Option::unwrap()` on a `None` value",
+]
+watch = ["crates/open-wal-replica/tests/catchup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+                self.flush(lsn)?;
+                in_batch = 0;'''
+new = '''
+                { let mut w = self.stream; w.write_all(&self.out)?; self.out.clear(); self.last_send = Instant::now(); }
+                in_batch = 0;'''
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/src/shipper.rs"
+old = '''
+        if let Some(l) = last {
+            self.flush(l)?;
+        }
+        Ok(())
+    }'''
+new = '''
+        if let Some(_l) = last {
+            { let mut w = self.stream; w.write_all(&self.out)?; self.out.clear(); self.last_send = Instant::now(); }
+        }
+        Ok(())
+    }'''

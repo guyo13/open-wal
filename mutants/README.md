@@ -46,7 +46,7 @@ the detection of a requirement), `--strict-requires`, `--json FILE`,
 
 | Verdict | Meaning | Fails the run |
 |---|---|---|
-| `CAUGHT` | the command failed and its output contains every `expect` string | no |
+| `CAUGHT` | the command failed and its output contains every `expect` string (and, for a row with `expect_any`, at least one of those) | no |
 | `SURVIVED` | the command passed under the mutant | yes |
 | `WRONG-FAILURE` | the command failed, or timed out, without the expected text. A mutant that does not compile lands here | yes |
 | `BROKEN` | an `old` string is not in its file, or occurs more than once | yes |
@@ -97,6 +97,14 @@ new = '''if false && lsn > self.bound {'''
   versions. Keep the assertion's words and the errno number (`code: 5,`). The
   runner refuses a manifest whose `expect` contains `kind: `, `message: "` or
   `(os error `.
+- **`expect_any`**: optional list of two or more strings, **one** of which must
+  appear (in addition to every `expect` string). For a bug that several checks
+  of one test catch, where the check that fires first differs from run to run
+  (the replica model harness: its threads and sockets decide which breach is
+  seen first). List the text of every check observed, not a prefix they share:
+  a failure with none of the listed texts is `WRONG-FAILURE`. Derive the list
+  by running the row many times (the rows that have one were run 20 times
+  each); when a run later fails with a new text, read it before adding it.
 - **`env`**: optional table of environment variables for the command.
 - **`exclusive`**: optional name. Rows with the same name never run at the same
   time under `--jobs` (a shared mount point, a fixed port).
@@ -125,9 +133,16 @@ loom rows do: `RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR="$CARGO_TARGET_DIR/loom" 
 | `lazyfs` | LazyFS is built where `scripts/lazyfs-gate.sh build` puts it (`$LAZYFS_SRC`) and `/dev/fuse` exists | the power-loss rows |
 | `loom` | always; the tag exists so that `--without loom` can leave the loom rows out | the ring and slot rows |
 | `non-root` | the runner is not root, or it is root and `setpriv` exists (the test binaries are then run as uid 65534) | rows whose test needs a directory it cannot open |
+| `root` | the runner is root and `losetup` exists | rows judged by `scripts/m8/f1-reopen.sh` (mount, mkfs, a loop device on a tmpfs) |
+| `cargo-fuzz` | `cargo +nightly fuzz --version` works | rows judged by a fuzz target of `crates/open-wal-replica/fuzz` replaying its committed seeds and corpus (`-runs=0`: no exploration, the same inputs every time) |
 
 A row whose requirement is missing is `SKIPPED` and printed as such. It proves
 nothing on that machine.
+
+The `root` and `cargo-fuzz` rows are not run by CI (the workflow leaves them
+out with `--skip-tag`): run them on a machine that has the requirement, as
+`python3 scripts/mutants/run.py --tag root,cargo-fuzz`. The `root` rows share
+mount points and carry `exclusive = "f1-reopen"`.
 
 LazyFS rows run their test through `scripts/mutants/with-lazyfs.sh <command>`
 (mount, run, unmount) or through `scripts/lazyfs-torn.sh run`, and carry
@@ -190,14 +205,19 @@ The jobs pass `--strict-requires`: a row the runner cannot execute fails its job
 instead of being skipped quietly. A pull request that selects no row runs only
 the selection job and the self-tests.
 
-Cost, measured on a warm 4-CPU machine: all 214 rows take about 13 minutes
-serially (10 minutes of mutant runs, 2.5 minutes of baseline). Most rows take
-under 2 seconds, because a mutant recompiles one crate and runs one test; the
-multi-process harness rows take 20 to 60 seconds each. The largest per-file
-set, `src/wal.rs` (76 rows), takes under 2 minutes of mutant time.
+Cost, measured on a warm 4-CPU machine with every requirement available: all
+355 rows take about 25 minutes serially (18 minutes of mutant runs, 7 minutes
+of baseline). The 316 rows that CI's shards run (no LazyFS, `root` or
+`cargo-fuzz`) take 13 minutes of mutant time. Most rows take under 2 seconds,
+because a mutant recompiles one crate and runs one test; the multi-process
+harness rows take 20 to 60 seconds each, a LazyFS torn-write row about 40. The
+largest per-file set, `src/wal.rs` (146 rows), takes 5 minutes of mutant time.
 
 ## History
 
 The rows were seeded from the reviewer and implementer scripts in
 [`docs/mutation-rows/seed/`](../docs/mutation-rows/README.md) (issue #58). Those
 scripts are kept as the historical record; the manifest is what CI runs.
+The reviewer scripts for #75, #76, #78 and #80 (`m75.py`, `m76.py`, `m78.py`,
+`m80.py`) were ported from the designer branch `claude/epic-hopper-2jb32q`,
+where they are kept.

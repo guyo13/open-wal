@@ -161,6 +161,21 @@ old = "11"
 new = "12"
 """
 
+ROW_ANY_OF = """
+[[mutant]]
+id = "any-of"
+origin = "selftest"
+description = "caught by one of two checks; which one is not fixed"
+package = "demo"
+command = "bash check.sh"
+expect = "check failed"
+expect_any = ["greeting check failed: no hello line", "the limit must be 10, got 11"]
+[[mutant.edit]]
+file = "limit.txt"
+old = "10"
+new = "11"
+"""
+
 ROW_TIMEOUT = """
 [[mutant]]
 id = "hangs"
@@ -254,6 +269,28 @@ class RunnerTest(unittest.TestCase):
         p, v = self.run_rows(ROW_WRONG_MESSAGE)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertEqual(v["wrong-message"]["verdict"], "WRONG-FAILURE")
+
+    def test_expect_any_needs_one_listed_text(self):
+        p, v = self.run_rows(ROW_ANY_OF)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(v["any-of"]["verdict"], "CAUGHT")
+        self.assertIn("matched 'the limit must be 10, got 11'", v["any-of"]["detail"])
+        # The command fails and prints the generic `expect` text, but none of
+        # the listed failures: not the evidence the row records.
+        other = ROW_ANY_OF.replace('"the limit must be 10, got 11"]', '"the limit must be 10, got 12"]')
+        p, v = self.run_rows(other)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(v["any-of"]["verdict"], "WRONG-FAILURE")
+        self.assertIn("none of the 2 `expect_any` texts", v["any-of"]["detail"])
+        # `expect` still has to hold as well.
+        both = ROW_ANY_OF.replace('expect = "check failed"', 'expect = "never printed"')
+        p, v = self.run_rows(both)
+        self.assertEqual(v["any-of"]["verdict"], "WRONG-FAILURE")
+        # `expect_any` alone is enough for a row that must be caught.
+        alone = ROW_ANY_OF.replace('expect = "check failed"\n', "")
+        p, v = self.run_rows(alone)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(v["any-of"]["verdict"], "CAUGHT")
 
     # ---- the rest of the contract
 
@@ -378,6 +415,12 @@ class RunnerTest(unittest.TestCase):
             "OS error message": ROW_CAUGHT.replace(
                 'expect = "the limit must be 10, got 11"',
                 'expect = ["the limit", "Input/output error (os error 5)"]'),
+            "`expect_any` with one text": ROW_ANY_OF.replace(
+                '"greeting check failed: no hello line", ', ""),
+            "`expect_any` lists a text twice": ROW_ANY_OF.replace(
+                '"greeting check failed: no hello line"', '"the limit must be 10, got 11"'),
+            "`expect_any` contains": ROW_ANY_OF.replace(
+                '"greeting check failed: no hello line"', '"failed (os error 5)"'),
         }
         for want, text in cases.items():
             with self.subTest(want):

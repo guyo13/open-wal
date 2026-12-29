@@ -7,6 +7,8 @@ this script applies the bug in a git worktree of the revision under test (never
 the caller's checkout), runs the command and classifies the outcome:
 
   CAUGHT             the command failed and its output holds the expected text
+                     (every `expect` string and, if the row has `expect_any`,
+                     at least one of those)
   SURVIVED           the command passed
   WRONG-FAILURE      the command failed (or timed out) without the expected
                      text; a mutant that does not compile lands here
@@ -67,7 +69,7 @@ UNSTABLE_EXPECT = (
     ("(os error ", "an OS error message depends on the C library; cut the text before it"),
 )
 ROW_KEYS = {
-    "id", "origin", "description", "package", "command", "expect", "edit",
+    "id", "origin", "description", "package", "command", "expect", "expect_any", "edit",
     "requires", "expected", "reason", "finding", "timeout", "env", "watch",
     "exclusive",
 }
@@ -141,8 +143,21 @@ def parse_manifest(text, where="manifest"):
                 if bad in x:
                     raise ManifestError(f"{tag}: `expect` contains {bad!r}: {why}")
         r["expect"] = exp
-        if r["expected"] == "caught" and not exp:
-            raise ManifestError(f"{tag}: a row that must be caught needs `expect`")
+        # `expect_any`: the row is caught by one of several checks, and which
+        # one fires differs from run to run. One listed text must appear.
+        any_of = r.setdefault("expect_any", [])
+        if not isinstance(any_of, list) or not all(isinstance(x, str) and x for x in any_of):
+            raise ManifestError(f"{tag}: `expect_any` is a list of non-empty strings")
+        if len(any_of) == 1:
+            raise ManifestError(f"{tag}: `expect_any` with one text is `expect`")
+        if len(set(any_of)) != len(any_of):
+            raise ManifestError(f"{tag}: `expect_any` lists a text twice")
+        for x in any_of:
+            for bad, why in UNSTABLE_EXPECT:
+                if bad in x:
+                    raise ManifestError(f"{tag}: `expect_any` contains {bad!r}: {why}")
+        if r["expected"] == "caught" and not exp and not any_of:
+            raise ManifestError(f"{tag}: a row that must be caught needs `expect` or `expect_any`")
         if r["expected"] == "survives" and not r.get("reason"):
             raise ManifestError(f"{tag}: `expected = \"survives\"` needs a `reason`")
         if r.get("finding") and r["expected"] != "survives":
@@ -189,6 +204,15 @@ def _nonroot_possible():
     return os.geteuid() != 0 or shutil.which("setpriv") is not None
 
 
+def _cargo_fuzz_works():
+    try:
+        p = subprocess.run(["cargo", "+nightly", "fuzz", "--version"],
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0
+
+
 REQUIREMENTS = {
     # tag: (probe, what it means)
     "linux": (lambda: sys.platform.startswith("linux"), "a Linux host"),
@@ -199,6 +223,9 @@ REQUIREMENTS = {
     "loom": (lambda: True, "nothing extra; the tag exists so that loom rows can be left out"),
     "non-root": (_nonroot_possible, "the test binaries run as a non-root user "
                  "(directly, or through setpriv when the runner is root)"),
+    "root": (lambda: os.geteuid() == 0 and shutil.which("losetup") is not None,
+             "the runner is root and has losetup (mount, mkfs, a loop device on a tmpfs)"),
+    "cargo-fuzz": (_cargo_fuzz_works, "a nightly toolchain and cargo-fuzz"),
 }
 
 
@@ -367,13 +394,19 @@ def classify(row, rc, timed_out, out):
     if rc == 0 and not timed_out:
         return SURVIVED, "the command passed"
     how = f"timed out after {row['timeout']} s" if timed_out else f"exit status {rc}"
-    if row["expected"] == "survives" and not row["expect"]:
+    if row["expected"] == "survives" and not row["expect"] and not row["expect_any"]:
         if any(m in out for m in COMPILE_ERROR_MARKS):
             return WRONG, f"{how}: the mutant does not compile"
         return UNEXPECTED, how
     missing = [x for x in row["expect"] if x not in out]
     if missing:
         return WRONG, f"{how}; expected text not in the output: {missing[0][:90]!r}"
+    if row["expect_any"]:
+        hit = [x for x in row["expect_any"] if x in out]
+        if not hit:
+            return WRONG, (f"{how}; none of the {len(row['expect_any'])} `expect_any` texts "
+                           f"is in the output")
+        how += f"; matched {hit[0][:70]!r}"
     return (UNEXPECTED if row["expected"] == "survives" else CAUGHT), how
 
 
