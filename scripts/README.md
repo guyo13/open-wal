@@ -311,3 +311,24 @@ It works in git worktrees of `HEAD` under a work directory, never in your
 checkout. `scripts/mutants/with-lazyfs.sh <command>` runs one command with the LazyFS
 gate mount up (used by the rows that need LazyFS). Verdicts, the row format and
 what to do when a row turns red: `mutants/README.md`. CI: `mutants.yml`.
+
+## `replica/fuzz-segments.sh` — one fuzz target in bounded segments
+
+Used by `.github/workflows/replica-fuzz-gate.yml` (replica spec §15.6). Runs one
+libFuzzer target as a sequence of bounded processes on one corpus directory
+until the measured CPU seconds (User + System of each fuzzer process) reach
+`--need-cpu`, on one worker per core listed in `--cores`. A segment that exits
+non-zero, leaves an artifact or reports no executions ends the target; the
+script then exits 1 and starts nothing more. It writes `segments_<target>.tsv`
+(one row per segment) and `summary_<target>.env` into `--evidence`. Why
+segments: `crates/open-wal-replica/fuzz/README.md`, "Memory growth under ASan".
+Needs `/usr/bin/time`, `taskset`, `flock`.
+
+```bash
+cd crates/open-wal-replica && cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+TMPDIR=/dev/shm ../../scripts/replica/fuzz-segments.sh --target receiver_peer \
+  --bin fuzz/target/x86_64-unknown-linux-gnu/release/receiver_peer \
+  --corpus fuzz/corpus/receiver_peer --seeds fuzz/seeds/receiver_peer \
+  --artifacts fuzz/artifacts/receiver_peer --evidence /tmp/ev \
+  --need-cpu 600 --segment 120 --cores 0
+```
