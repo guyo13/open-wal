@@ -16,6 +16,9 @@ name: Mutation rows
 # What a hosted runner cannot run is never reported as caught: the jobs use
 # --strict-requires, so a row that would be SKIPPED fails its job. macOS-only
 # rows (none today) are left out of these Linux jobs by `--skip-tag macos`.
+# Rows tagged `root` (scripts/m8/f1-reopen.sh: mount, mkfs, a loop device) or
+# `cargo-fuzz` (a nightly toolchain and cargo-fuzz) are left out the same way:
+# no job here provides those. They are run by hand (mutants/README.md).
 
 on:
   pull_request:
@@ -41,8 +44,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  # Shard sizing. Measured on a warm 4-CPU machine: all 207 rows that need no
-  # LazyFS take about 9 minutes of command time plus 2.5 minutes of baseline,
+  # Shard sizing. Measured on a warm 4-CPU machine: the 316 rows these shards
+  # run take about 13 minutes of command time plus 6 minutes of baseline,
   # most rows under 2 s and a few harness rows 20-60 s. A shard also pays one
   # cold build of the workspace, so few large shards beat many small ones.
   ROWS_PER_SHARD: "60"
@@ -86,7 +89,7 @@ jobs:
           if [ -n "${ONLY:-}" ]; then select+=(--only "$ONLY"); fi
           if [ -n "${ORIGIN:-}" ]; then select+=(--origin "$ORIGIN"); fi
           count() { python3 scripts/mutants/run.py "${select[@]}" "$@" --list | sed -n 's/^\([0-9][0-9]*\) row(s) selected of .*/\1/p' | tail -1; }
-          main_rows="$(count --skip-tag lazyfs,macos)"
+          main_rows="$(count --skip-tag lazyfs,macos,root,cargo-fuzz)"
           lazyfs_rows="$(count --tag lazyfs)"
           n=$(( (main_rows + ROWS_PER_SHARD - 1) / ROWS_PER_SHARD ))
           if [ "$n" -gt "$MAX_SHARDS" ]; then n="$MAX_SHARDS"; fi
@@ -137,7 +140,7 @@ jobs:
           set -euo pipefail
           # shellcheck disable=SC2086  # SELECT is a list of arguments
           python3 scripts/mutants/run.py $SELECT \
-            --skip-tag lazyfs,macos --shard "${{ matrix.shard }}" --strict-requires \
+            --skip-tag lazyfs,macos,root,cargo-fuzz --shard "${{ matrix.shard }}" --strict-requires \
             --work-dir "$RUNNER_TEMP/mutants" \
             --json "$RUNNER_TEMP/mutants-verdicts.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload verdicts and logs
