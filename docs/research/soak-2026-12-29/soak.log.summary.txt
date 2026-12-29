@@ -1,0 +1,25 @@
+[1;34m[replica/soak][0m GATE-LENGTH RUN: 14400 s. PASS with no monitor breach is gate evidence for this commit.
+   Compiling open-wal v0.2.1 (/tmp/claude-0/s/669226678540/scratchpad/soak4h)
+   Compiling open-wal-replica v0.1.0 (/tmp/claude-0/s/669226678540/scratchpad/soak4h/crates/open-wal-replica)
+   Compiling open-wal-replica-harness v0.0.0 (/tmp/claude-0/s/669226678540/scratchpad/soak4h/crates/open-wal-replica-harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.44s
+     Running tests/soak.rs (/tmp/claude-0/s/669226678540/scratchpad/soak4h-target/debug/build/open-wal-replica-harness/3f3782197b13c94d/out/soak-3f3782197b13c94d)
+
+running 1 test
+replica soak: seed 371447939391851265, budget 14400 s, directory /tmp/claude-0/s/669226678540/scratchpad/soak4h-target/tmp/rm8b/soak-371447939391851265
+replica soak: weights (of 88): kill_primary=8 kill_replica=12 pause=8 partition=8 slow_link=4 blackhole=6 cut=8 dup_drop=8 corrupt=4 burst=8 checkpoint=5 reseed=2 archive_lag=2 quiet=5
+test soak has been running for over 60 seconds
+replica soak summary: {"gate":"replica-soak","seed":371447939391851265,"seconds_requested":14400,"seconds_run":14429,"gate_seconds":14400,"short_run":false,"rounds":6103,"rounds_per_minute":25.4,"verdict":"PASS","reason":"","round_verdicts":{"pass":6103,"inconclusive":0,"fail":0,"inconclusive_allowed":305},"weights":{"kill_primary":8,"kill_replica":12,"pause":8,"partition":8,"slow_link":4,"blackhole":6,"cut":8,"dup_drop":8,"corrupt":4,"burst":8,"checkpoint":5,"reseed":2,"archive_lag":2,"quiet":5},"rounds_per_kind":{"kill_primary":519,"kill_replica":793,"pause":510,"partition":514,"slow_link":283,"blackhole":395,"cut":871,"dup_drop":521,"corrupt":303,"burst":511,"checkpoint":303,"reseed":134,"archive_lag":110,"quiet":336},"forced_cuts":303,"reseeds":134,"archive_lag_rounds":110,"crash_markers":793,"highest_lsn":12660523,"sessions":{"r0":2328,"r1":2330,"a2":2130},"catch_up_episodes":{"r0":1983,"r1":1978,"a2":2112},"validate_ms":{"count":6103,"first_ms":9,"last_ms":2961,"max_ms":3685,"mean_ms":480},"restart_recovery":{"primary":{"count":519,"first_ms":3,"last_ms":190,"max_ms":221,"mean_ms":60},"r0":{"count":342,"first_ms":10,"last_ms":79,"max_ms":170,"mean_ms":34},"r1":{"count":331,"first_ms":10,"last_ms":46,"max_ms":154,"mean_ms":36},"a2":{"count":254,"first_ms":8,"last_ms":41504,"max_ms":43905,"mean_ms":15798}},"gates":{"fd_slack":4,"thread_slack":2,"rss_slack_bytes":67108864,"primary_dir_bytes":262144,"replica_dir_bytes":33554432,"archive_dir_bytes":null},"monitors":{"primary":{"processes":520,"samples":6103,"baseline":{"fds":13,"rss":3604480,"threads":7},"peak":{"fds":13,"rss":5783552,"threads":7},"max_growth_over_own_baseline":{"fds":0,"rss":2191360,"threads":0},"dir_bytes":{"first":65536,"last":131072,"peak":131072}},"r0":{"processes":343,"samples":6103,"baseline":{"fds":10,"rss":2936832,"threads":3},"peak":{"fds":10,"rss":3289088,"threads":3},"max_growth_over_own_baseline":{"fds":0,"rss":225280,"threads":0},"dir_bytes":{"first":65536,"last":20250624,"peak":22478848}},"r1":{"processes":332,"samples":6103,"baseline":{"fds":10,"rss":2916352,"threads":3},"peak":{"fds":10,"rss":3289088,"threads":3},"max_growth_over_own_baseline":{"fds":0,"rss":212992,"threads":0},"dir_bytes":{"first":65536,"last":20643840,"peak":22282240}},"a2":{"processes":255,"samples":6103,"baseline":{"fds":10,"rss":2924544,"threads":3},"peak":{"fds":10,"rss":3870720,"threads":3},"max_growth_over_own_baseline":{"fds":0,"rss":98304,"threads":0},"dir_bytes":{"first":65536,"last":3558277120,"peak":3558277120}}},"final_validation":{"verdict":"PASS","failed_rules":[],"primary_durable":12660595,"archive":{"first_lsn":1,"durable_lsn":12660595,"records_compared":12660595,"violations":[]}}}
+test soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14628.66s
+
+[1;34m[m8/evidence][0m wrote evidence: /tmp/claude-0/s/669226678540/scratchpad/soak4h/target/tmp/rm8b/soak-evidence.json
+[1;34m[replica/soak][0m GATE-LENGTH RUN: 14400 s. PASS with no monitor breach is gate evidence for this commit.
+[1;34m[replica/soak][0m soak PASS (14400 s). Evidence: /tmp/claude-0/s/669226678540/scratchpad/soak4h/target/tmp/rm8b/soak-evidence.json
+round 1 partition [r0] PASS 0.21 s (fault 180 ms, validate 9 ms) D=192 sessions=[2,1,1] catch-ups=[0,0,0]
+round 2 kill_primary [primary] PASS 0.18 s (fault 154 ms, validate 10 ms) D=328 sessions=[3,2,2] catch-ups=[0,0,0]
+round 3 checkpoint [oldest 243 -> 243] PASS 0.42 s (fault 379 ms, validate 20 ms) D=640 sessions=[3,2,2] catch-ups=[0,0,0]
+round 6101 quiet [366 ms] PASS 1.48 s (fault 366 ms, validate 978 ms) D=12590714 sessions=[2327,2330,2129] catch-ups=[1982,1977,2110]
+round 6102 dup_drop [r0, duplicate] PASS 1.62 s (fault 198 ms, validate 1239 ms) D=12590882 sessions=[2328,2330,2129] catch-ups=[1982,1977,2110]
+round 6103 kill_replica [a2, in a burst] PASS 90.46 s (fault 86613 ms, validate 2961 ms) D=12660523 sessions=[2328,2330,2130] catch-ups=[1983,1978,2112]

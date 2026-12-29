@@ -130,6 +130,13 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-29, autonomous run, 17:05 UTC): the 4-hour replica soak PASSED on `9df2632`; #87 MERGED. The RM8 soak gate has one passing gate-length run, made in the session container, not on a dedicated runner.**
+  - **Soak run 2** (`scripts/replica/soak.sh 14400`, default seed 371447939391851265, 4 cores): 14,429 s, 6,103 rounds, 6,103 PASS, 0 INCONCLUSIVE, 0 FAIL; final validation PASS; no monitor breach (fd and thread growth 0 on all four nodes; RSS growth at most 2.2 MiB). 521 `dup_drop` rounds, 134 re-seeds, 519 primary kills, 793 replica kills; highest LSN 12,660,523. Evidence: `docs/research/soak-2026-12-29/`.
+  - **Observed, not a failure:** the archive replica's restart time grew with its log to 44 s at 3.5 GB (about 54,000 segments of 64 KiB): every recovering `open` drops the cache of, reads and syncs every retained segment. An archive that never checkpoints pays this at each restart.
+  - **Not covered by this run:** other seeds; a dedicated runner; `main` after `9df2632` (#86 and #87 change tests and the manifest only).
+  - **#87 (test and fuzz seed for a RECORD whose CRC covers the LSN alone) merged as `7466a7d`.** Closes the #86 finding; the unmodified decoder refuses the frame. Designer read the test and manifest diff; CI 30/30; not re-run.
+  - **Still open:** #83 waits for the owner; the 24 CPU-h fuzz gates (WAL and replica) and H1 need a machine or the owner's dispatch; macOS runs need the Mac to reconnect.
+
 - **LATEST (2026-12-29, autonomous run, 14:15 UTC): the soak failure was a harness defect, fixed in #85; #84, #85 and #86 MERGED; #83 reviewed, technically ready, DO NOT MERGE (waits for the owner); a second 4-hour soak is running.**
   - **Soak failure root cause (derived twice, by two agents independently): the fault proxy, not the library.** `pump_p2r`'s failed write closed both sockets, and `pump_r2p` returned on a failed forward without reading the `ERR(Contiguity)` in its buffer, so the proxy file had no `err` line and rule 7 counted zero.
   - **#85 (proxy logs every frame the replica sends) merged as `9df2632`.** A failed forward only stops forwarding; the primary-side pump ends a session with `end_from_primary`. Agent's evidence: a real-`Receiver` test passes with no library change (the error and the last ACK reach a peer that keeps sending); two proxy unit tests and `tests/proxy_dup.rs` fail on the old proxy and pass on the fix; 3 manifest rows caught. Designer read the proxy diff; CI 30/30; tests not re-run. **Unchanged:** a partition or `cut_all` right after a duplicate can still lose an `ERR`.

@@ -1,0 +1,232 @@
+{
+  "gate": "replica-soak",
+  "commit": "9df2632c31a07d592e84965f1fe1f51a20db7736",
+  "tree_dirty": false,
+  "features": "",
+  "profile": "dev",
+  "seconds": 14400,
+  "gate_seconds": 14400,
+  "gate_length_run": true,
+  "exit_status": 0,
+  "verdict": "PASS",
+  "run": {
+    "gate": "replica-soak",
+    "seed": 371447939391851265,
+    "seconds_requested": 14400,
+    "seconds_run": 14429,
+    "gate_seconds": 14400,
+    "short_run": false,
+    "rounds": 6103,
+    "rounds_per_minute": 25.4,
+    "verdict": "PASS",
+    "reason": "",
+    "round_verdicts": {
+      "pass": 6103,
+      "inconclusive": 0,
+      "fail": 0,
+      "inconclusive_allowed": 305
+    },
+    "weights": {
+      "kill_primary": 8,
+      "kill_replica": 12,
+      "pause": 8,
+      "partition": 8,
+      "slow_link": 4,
+      "blackhole": 6,
+      "cut": 8,
+      "dup_drop": 8,
+      "corrupt": 4,
+      "burst": 8,
+      "checkpoint": 5,
+      "reseed": 2,
+      "archive_lag": 2,
+      "quiet": 5
+    },
+    "rounds_per_kind": {
+      "kill_primary": 519,
+      "kill_replica": 793,
+      "pause": 510,
+      "partition": 514,
+      "slow_link": 283,
+      "blackhole": 395,
+      "cut": 871,
+      "dup_drop": 521,
+      "corrupt": 303,
+      "burst": 511,
+      "checkpoint": 303,
+      "reseed": 134,
+      "archive_lag": 110,
+      "quiet": 336
+    },
+    "forced_cuts": 303,
+    "reseeds": 134,
+    "archive_lag_rounds": 110,
+    "crash_markers": 793,
+    "highest_lsn": 12660523,
+    "sessions": {
+      "r0": 2328,
+      "r1": 2330,
+      "a2": 2130
+    },
+    "catch_up_episodes": {
+      "r0": 1983,
+      "r1": 1978,
+      "a2": 2112
+    },
+    "validate_ms": {
+      "count": 6103,
+      "first_ms": 9,
+      "last_ms": 2961,
+      "max_ms": 3685,
+      "mean_ms": 480
+    },
+    "restart_recovery": {
+      "primary": {
+        "count": 519,
+        "first_ms": 3,
+        "last_ms": 190,
+        "max_ms": 221,
+        "mean_ms": 60
+      },
+      "r0": {
+        "count": 342,
+        "first_ms": 10,
+        "last_ms": 79,
+        "max_ms": 170,
+        "mean_ms": 34
+      },
+      "r1": {
+        "count": 331,
+        "first_ms": 10,
+        "last_ms": 46,
+        "max_ms": 154,
+        "mean_ms": 36
+      },
+      "a2": {
+        "count": 254,
+        "first_ms": 8,
+        "last_ms": 41504,
+        "max_ms": 43905,
+        "mean_ms": 15798
+      }
+    },
+    "gates": {
+      "fd_slack": 4,
+      "thread_slack": 2,
+      "rss_slack_bytes": 67108864,
+      "primary_dir_bytes": 262144,
+      "replica_dir_bytes": 33554432,
+      "archive_dir_bytes": null
+    },
+    "monitors": {
+      "primary": {
+        "processes": 520,
+        "samples": 6103,
+        "baseline": {
+          "fds": 13,
+          "rss": 3604480,
+          "threads": 7
+        },
+        "peak": {
+          "fds": 13,
+          "rss": 5783552,
+          "threads": 7
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 2191360,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 131072,
+          "peak": 131072
+        }
+      },
+      "r0": {
+        "processes": 343,
+        "samples": 6103,
+        "baseline": {
+          "fds": 10,
+          "rss": 2936832,
+          "threads": 3
+        },
+        "peak": {
+          "fds": 10,
+          "rss": 3289088,
+          "threads": 3
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 225280,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 20250624,
+          "peak": 22478848
+        }
+      },
+      "r1": {
+        "processes": 332,
+        "samples": 6103,
+        "baseline": {
+          "fds": 10,
+          "rss": 2916352,
+          "threads": 3
+        },
+        "peak": {
+          "fds": 10,
+          "rss": 3289088,
+          "threads": 3
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 212992,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 20643840,
+          "peak": 22282240
+        }
+      },
+      "a2": {
+        "processes": 255,
+        "samples": 6103,
+        "baseline": {
+          "fds": 10,
+          "rss": 2924544,
+          "threads": 3
+        },
+        "peak": {
+          "fds": 10,
+          "rss": 3870720,
+          "threads": 3
+        },
+        "max_growth_over_own_baseline": {
+          "fds": 0,
+          "rss": 98304,
+          "threads": 0
+        },
+        "dir_bytes": {
+          "first": 65536,
+          "last": 3558277120,
+          "peak": 3558277120
+        }
+      }
+    },
+    "final_validation": {
+      "verdict": "PASS",
+      "failed_rules": [],
+      "primary_durable": 12660595,
+      "archive": {
+        "first_lsn": 1,
+        "durable_lsn": 12660595,
+        "records_compared": 12660595,
+        "violations": []
+      }
+    }
+  },
+  "timestamp": "2026-12-29T17:01:44Z"
+}
