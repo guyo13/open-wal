@@ -31,6 +31,12 @@
 //!     sink := tcp:HOST:PORT | file:PATH | serial:PATH | stdout
 //!     total = 0 (default) ⇒ run until the external cut kills us.
 //!
+//! `WAL_ACK_FLOOR=<lsn>` (optional; unset by default) passes that LSN to `open`
+//! as `OpenOptions::acknowledged_floor`. If `open` then refuses the log
+//! (`BelowAcknowledgedFloor`), the workload prints the error and exits 9 without
+//! appending anything. Used by `scripts/m8/open-sync-presence.sh` (kickoff Q1-7)
+//! to trace a refused `open`.
+//!
 //! Payloads are the deterministic `rec-{lsn:016}` so the verifier can check
 //! byte-identity (D6), not just presence (D1).
 
@@ -38,7 +44,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
 
-use open_wal::{Lsn, Wal, WalConfig};
+use open_wal::{Lsn, Wal, WalConfig, WalError};
 
 const SEGMENT_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_RECORD_SIZE: u32 = 4096;
@@ -146,7 +152,23 @@ fn main() {
     let mut sink = Sink::open(&sink_spec).expect("open side channel");
 
     let cfg = wal_config();
-    let (mut wal, report) = Wal::open(Path::new(&dir), cfg).expect("open WAL");
+    // Optional acknowledged floor (kickoff Q1). Unset ⇒ `Lsn(0)` ⇒ no floor,
+    // which is exactly `Wal::open`.
+    let floor = std::env::var("WAL_ACK_FLOOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0u64);
+    let (mut wal, report) = match Wal::options()
+        .acknowledged_floor(Lsn(floor))
+        .open(Path::new(&dir), cfg)
+    {
+        Ok(opened) => opened,
+        Err(e @ WalError::BelowAcknowledgedFloor { .. }) => {
+            eprintln!("[power-pull-workload] open refused: {e} ({e:?})");
+            std::process::exit(9);
+        }
+        Err(e) => panic!("open WAL: {e:?}"),
+    };
 
     let mut next_lsn = report.durable_lsn.0 + 1;
     let mut seq = 0u64;

@@ -106,6 +106,21 @@ so the next format change has a precedent:
   again, to the merge commit of that change**; F2, F3 and F4 carry over. The
   `baseline_recovery` default is updated to that commit once it exists (after merge).
 
+- **Kickoff Q1 (`OpenOptions::acknowledged_floor`; `open` decides first and writes
+  second)** — `recovery` only. The F1 target gained two leading fields (`floor_sel`,
+  `floor`: a fuzzer-chosen acknowledged floor, passed to `open` in one input of four)
+  and two assertions (`Ok` ⇒ `durable_lsn >= floor`; `BelowAcknowledgedFloor` ⇒ every
+  file of the directory is unchanged). New struct fields re-map how the existing corpus
+  bytes `Arbitrary`-decode (still valid inputs, a stale coverage map), so the corpus was
+  regrown on top of the old one (`-max_total_time=300`, 177 193 execs, zero crashes) and
+  `cargo fuzz cmin`'d: **316 → 319** minimized entries; coverage of the re-decoded old
+  corpus **886** edges, after the regrow **1221** (features 2668 → 4193). Not checked:
+  how many of the 319 entries reach a refusal. No format, classifier or decoder change.
+  **Gate clock (designer ruling, to confirm at merge):** the place of recovery's writes
+  changes for every `open`, which F1 drives, so the **F1 `recovery` clock resets to this
+  change's merge commit**; F2 `decode`, F3 `structure` and F4 `model` carry over. The
+  `baseline_recovery` default in `fuzz-gate.yml` is moved by the designer after the merge.
+
 ## Coverage & regression trust model
 
 **How the committed corpus is consumed (be explicit, so this is documented rather

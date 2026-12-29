@@ -34,7 +34,7 @@ use std::fs;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use open_wal::{Lsn, Wal, WalConfig};
+use open_wal::{Lsn, Wal, WalConfig, WalError};
 
 /// A handful of small segment sizes that force rolls / commit-time splits during
 /// any future write, and keep recovery cheap to fuzz. Each leaves `>= 165` bytes
@@ -50,6 +50,11 @@ struct Scenario {
     seg_sel: u8,
     /// Reduced (mod the valid range) to a `max_record_size` satisfying §5.3.
     max_sel: u32,
+    /// Kickoff Q1-9: `floor` is passed to `open` as the acknowledged floor only
+    /// when `floor_sel % 4 == 0`; otherwise the open has no floor (the common
+    /// case, so the no-floor path keeps most of the coverage).
+    floor_sel: u8,
+    floor: u64,
     /// The files dropped into the directory before `Wal::open` runs.
     files: Vec<SegFile>,
     /// Whether to also run the secondary single-file `recover_segment` probe.
@@ -142,6 +147,19 @@ fn body_bytes(body: &Body, max_record_size: u32) -> Vec<u8> {
     }
 }
 
+/// Name → content of every file in `dir` (the fuzzer only ever writes files).
+fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(bytes) = fs::read(entry.path()) {
+                out.insert(entry.file_name(), bytes);
+            }
+        }
+    }
+    out
+}
+
 fuzz_target!(|scenario: Scenario| {
     let seg = SEG_SIZES[(scenario.seg_sel as usize) % SEG_SIZES.len()];
     // Valid `max_record_size`: §5.3 requires `max + 91 <= seg`, so the range is
@@ -169,7 +187,18 @@ fuzz_target!(|scenario: Scenario| {
 
     // ---- Primary: drive the real public recovery path, instrumented. ----
     open_wal::fuzzing::scan_probe_reset();
-    let res = Wal::open(dir.path(), cfg);
+    // Kickoff Q1-9: a fuzzer-chosen acknowledged floor (zero = none, in most
+    // inputs). With a floor, snapshot the directory first: a refused open must
+    // leave every file as it was.
+    let floor = if scenario.floor_sel % 4 == 0 {
+        scenario.floor
+    } else {
+        0
+    };
+    let before = (floor != 0).then(|| snapshot(dir.path()));
+    let res = Wal::options()
+        .acknowledged_floor(Lsn(floor))
+        .open(dir.path(), cfg);
     let peak = open_wal::fuzzing::scan_probe_peak();
     assert!(
         peak <= open_wal::fuzzing::scan_bound(cfg.max_record_size),
@@ -177,6 +206,41 @@ fuzz_target!(|scenario: Scenario| {
         open_wal::fuzzing::scan_bound(cfg.max_record_size),
         cfg.max_record_size,
     );
+
+    match &res {
+        Ok((_, report)) => assert!(
+            report.durable_lsn >= Lsn(floor),
+            "G-floor: open returned Ok with durable_lsn {:?} below the acknowledged floor {floor}",
+            report.durable_lsn
+        ),
+        Err(WalError::BelowAcknowledgedFloor {
+            floor: f,
+            recovered,
+            ..
+        }) => {
+            assert!(floor != 0, "BelowAcknowledgedFloor without a floor");
+            assert!(
+                *f == Lsn(floor) && *recovered < Lsn(floor),
+                "BelowAcknowledgedFloor {{ floor: {f:?}, recovered: {recovered:?} }} for floor {floor}"
+            );
+            // A refused open wrote nothing: every file is byte-identical. The
+            // one thing it may have added is an (empty) `LOCK`.
+            let before = before.as_ref().expect("snapshot taken whenever a floor is set");
+            let mut after = snapshot(dir.path());
+            if !before.contains_key(std::ffi::OsStr::new("LOCK")) {
+                if let Some(lock) = after.remove(std::ffi::OsStr::new("LOCK")) {
+                    assert!(lock.is_empty(), "a refused open wrote into LOCK");
+                }
+            }
+            assert!(
+                *before == after,
+                "a refused open changed the directory: before {:?}, after {:?}",
+                before.keys().collect::<Vec<_>>(),
+                after.keys().collect::<Vec<_>>(),
+            );
+        }
+        Err(_) => {}
+    }
 
     if let Ok((wal, _report)) = res {
         // Exercise the read path too: replay the recovered suffix. A gap / clean

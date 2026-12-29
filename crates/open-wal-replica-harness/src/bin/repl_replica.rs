@@ -62,6 +62,7 @@ fn run() -> Result<i32, String> {
         "die-at",
         "installed",
         "status-interval-ms",
+        "checkpoint-keep",
     ])?;
     let dir = PathBuf::from(a.req("dir")?);
     let status_path = PathBuf::from(a.req("status")?);
@@ -77,6 +78,10 @@ fn run() -> Result<i32, String> {
     // How often the status thread samples the watermarks (RM7b's random
     // power cuts use 1 ms, to see a commit in flight).
     let status_interval = Duration::from_millis(a.get("status-interval-ms", 10)?);
+    // RM8b (the soak): after every session, checkpoint the replica WAL up to
+    // `durable_lsn - keep`. The harness has no application snapshot: the
+    // snapshot LSN is the durable LSN. Never given to an archive replica.
+    let checkpoint_keep: Option<u64> = a.opt("checkpoint-keep")?;
     let die_at = match a.str("die-at") {
         None => None,
         Some(s) => {
@@ -179,6 +184,34 @@ fn run() -> Result<i32, String> {
         });
     }
 
+    // Checkpoint between sessions (the receiver's thread owns the WAL inside
+    // `serve_connection`). Returns false when the WAL is poisoned.
+    let checkpoint = |rx: &mut Receiver<KillPoint>, status: &mut std::fs::File| -> bool {
+        let Some(keep) = checkpoint_keep else {
+            return true;
+        };
+        let up_to = rx.durable_lsn().0.saturating_sub(keep);
+        if up_to == 0 {
+            return true;
+        }
+        if let Err(e) = rx.wal_mut().checkpoint(Lsn(up_to)) {
+            eprintln!("repl_replica: checkpoint: {e}");
+            return false;
+        }
+        let l = format!(
+            "checkpoint t={} port={port} durable={} last={} up_to={up_to} oldest={}",
+            proc::now_ms(),
+            rx.durable_lsn().0,
+            rx.last_lsn().0,
+            rx.wal().oldest_lsn().0
+        );
+        let _ = append_line(status, &l);
+        true
+    };
+    if !checkpoint(&mut rx, &mut status) {
+        fail(exit::REPLICA_POISONED, "checkpoint at start failed");
+    }
+
     let code = loop {
         let stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -220,6 +253,9 @@ fn run() -> Result<i32, String> {
             }
             Err(ReplError::LsnExhausted { .. }) => break exit::REPLICA_LSN_EXHAUSTED,
             Err(_) => {}
+        }
+        if !checkpoint(&mut rx, &mut status) {
+            break exit::REPLICA_POISONED;
         }
         if proc::term_requested() {
             break exit::CLEAN;
