@@ -173,6 +173,14 @@ fn wire_decode() -> Seeds {
     bad[13] ^= 0x80; // the CRC itself
     two.extend(bad);
     s.insert("good_then_bad_crc", two);
+    // A RECORD whose CRC field is a correct CRC-32C of the LSN alone: a
+    // decoder that leaves the payload out of the checksum accepts it (R9).
+    let mut bad = frame(&RefFrame::Record {
+        lsn: 9,
+        payload: &p64,
+    });
+    bad[13..17].copy_from_slice(&crc32c::crc32c(&9u64.to_le_bytes()).to_le_bytes());
+    s.insert("bad_crc_covers_lsn_only", bad);
     s.insert("len_zero", 0u32.to_le_bytes().to_vec());
     s.insert("len_max", u32::MAX.to_le_bytes().to_vec());
     for (name, max) in [
@@ -937,6 +945,34 @@ fn wire_seeds_are_genuine_frames() {
             Err(open_wal_replica::ReplError::WireCrc)
         ));
     }
+}
+
+/// The `bad_crc_covers_lsn_only` seed is the shape its name says: a RECORD
+/// with a non-empty payload whose CRC field is `crc32c(lsn_le)`, which the
+/// crate's decoder and the reference parser both refuse as a CRC error.
+#[test]
+fn lsn_only_crc_seed_is_refused_as_a_crc_error() {
+    let seeds = wire_decode();
+    let bytes = &seeds["bad_crc_covers_lsn_only"];
+    let lsn: [u8; 8] = bytes[5..13].try_into().unwrap();
+    assert_eq!(bytes[4], 4, "a RECORD frame");
+    assert!(bytes.len() > 17, "a non-empty payload");
+    assert_eq!(bytes[13..17], crc32c::crc32c(&lsn).to_le_bytes());
+    assert_ne!(
+        bytes[13..17],
+        refwire::record_crc(u64::from_le_bytes(lsn), &bytes[17..]).to_le_bytes()
+    );
+    assert!(
+        matches!(
+            wire::decode_frame(bytes, &wire::Limits::new(4096)),
+            Err(open_wal_replica::ReplError::WireCrc)
+        ),
+        "R9: a RECORD whose CRC covers the LSN alone must be rejected with WireCrc"
+    );
+    assert!(matches!(
+        refwire::parse(bytes, 4096),
+        refwire::Parsed::WireCrc
+    ));
 }
 
 #[test]
