@@ -8516,10 +8516,16 @@ new = '''
 [[mutant]]
 id = "t1-chunk-no-sent"
 origin = "kickoff-T1"
-description = "Catch-up writes do not publish `sent`."
+description = "Catch-up writes do not publish `sent`: an honest ACK above `sent` ends the session. T1 sees it as `overflow must fall back in-session` (the session count; 6 runs of 6 in the sandbox on d8c140e); on the hosted CI runner the session had already been replaced when the test read the proxy's last record, and that read panicked first (catchup.rs, `r.proxy.last().last_record.unwrap()`)."
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test catchup t1_overflow"
-expect = "overflow must fall back in-session"
+expect = [
+    "---- t1_overflow_falls_back_in_session_and_cuts_over stdout ----",
+]
+expect_any = [
+    "overflow must fall back in-session",
+    "called `Option::unwrap()` on a `None` value",
+]
 watch = ["crates/open-wal-replica/tests/catchup.rs"]
 
 [[mutant.edit]]
