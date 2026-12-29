@@ -93,7 +93,7 @@ fsync inside that function.
 | Behaviour | Systems |
 |---|---|
 | Fatal, strict | RocksDB `kTolerateCorruptedTailRecords` / `kAbsoluteConsistency`; raft-engine `AbsoluteConsistency`; etcd for non-zero corruption |
-| Stop there, drop what follows silently | SQLite (`wal.c:1548-1549`); Kafka (also deletes later segments, `LogLoader.java:478-484`); raft-engine default (last file); RocksDB default `kPointInTimeRecovery`; raft-wal; PostgreSQL (from general knowledge, not confirmed in code) |
+| Stop there, drop what follows silently | SQLite (`wal.c:1548-1549`); Kafka (also deletes later segments, `LogLoader.java:478-484`); raft-engine default (last file); RocksDB default `kPointInTimeRecovery`; raft-wal; PostgreSQL (confirmed 2026-12-29: `xlogrecovery.c` `ReadRecord()` returns NULL on any invalid record, which ends replay) |
 | Heuristic | etcd `isTornEntry` (`decoder.go:170-200` ✔): any all-zero 512-byte sector inside the failed record ⇒ torn; then an explicit `Repair` truncates |
 | Promise in the format | Pebble: every chunk carries the synced offset at the time it was written; a later valid chunk whose promise exceeds the invalid offset proves corruption, otherwise it is a tail (`record/record.go:87-97` ✔, `452-585`) |
 | Batch commit frame | raft-wal, SQLite commit frames |

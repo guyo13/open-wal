@@ -267,7 +267,10 @@ survey and add nothing on F3.
    API. Only etcd and bbolt keep the removed bytes, and etcd does not sync its copy first.
 3. **Two systems guard a truncation with outside knowledge**: RocksDB (flushed files beyond
    the corruption point) and PostgreSQL (`minRecoveryPoint`). Both refuse to open rather than
-   accept a log that ends before something known to be durable.
+   accept a log that ends before something known to be durable. PostgreSQL's guard applies
+   to archive and standby recovery only (`StartupXLOG`: FATAL "WAL ends before consistent
+   recovery point" under `ArchiveRecoveryRequested` or `backupEndRequired`); plain crash
+   recovery has none (checked against source, 2026-12-29).
 4. **Only one system decides torn against corrupt from the bytes: Pebble**, with a lagging
    in-band promise and a read-ahead to the end of the file. Its limit is the last synced
    batch. No system uses a side file synced after each commit for this.
@@ -394,7 +397,8 @@ Each is a lower bound on what was acknowledged. Given such a bound `f`, an `open
 report `durable_lsn < f` has lost acknowledged data for certain, and the right time to say so
 is **before** recovery zeroes anything. Today the comparison is the integrator's job, after
 the fact, when the tail has already been erased (§8.2.1: "the report is the only trace").
-RocksDB and PostgreSQL both have this guard (section 3.2 point 3).
+RocksDB has this guard, and PostgreSQL has it for archive and standby recovery (section 3.2
+point 3).
 
 A floor passed to `open` turns that into a rule the WAL enforces: below the floor, fail and
 write nothing. It helps on every path of section 2.3, not only on a salvage.
