@@ -12,6 +12,14 @@
 //! any node being killed, and it does not depend on the receiver's own account
 //! of what it acknowledged.
 //!
+//! Every frame the replica sends is logged, up to the end of the replica's
+//! stream, **whether or not it can still be forwarded**: a session that ends
+//! from the primary's side (the primary died, or a write to the replica
+//! failed) only sends the replica a FIN, and the replica → primary pump keeps
+//! reading and logging until the replica closes. The validator counts the
+//! replica's `ERR`s from this file (rule 7), so a frame the replica sent and
+//! the proxy did not read would be a false verdict.
+//!
 //! Lines (`<kind> key=value …`):
 //! `session s= t=`, `hello s= d=`, `serving s= from= oldest=`,
 //! `reseed s= oldest=`, `ack s= v=`, `hb s= v=`, `err s= dir=p2r|r2p code=`,
@@ -368,6 +376,15 @@ fn close_both(a: &TcpStream, b: &TcpStream) {
     let _ = b.shutdown(Shutdown::Both);
 }
 
+/// End a session from the primary → replica pump: the primary's socket is
+/// shut down, and the replica is sent a FIN. The replica socket's **read**
+/// side stays open: the other pump reads and logs what the replica still
+/// sends (its last `ACK`, an `ERR`) until the replica closes.
+fn end_from_primary(primary: &TcpStream, replica: &TcpStream) {
+    let _ = primary.shutdown(Shutdown::Both);
+    let _ = replica.shutdown(Shutdown::Write);
+}
+
 /// Primary → replica. Returns the number of `RECORD`s forwarded.
 fn pump_p2r(
     inner: &Inner,
@@ -399,7 +416,7 @@ fn pump_p2r(
                 }
                 inner.log(&format!("close s={s} side=primary t={}", now_ms()));
                 if inner.blackhole.load(Ordering::SeqCst) & 1 == 0 {
-                    close_both(&from, &to);
+                    end_from_primary(&from, &to);
                 }
                 return records;
             }
@@ -480,7 +497,7 @@ fn pump_p2r(
             }
             _ => {
                 inner.violation(s, "unparseable frame from the primary");
-                close_both(&from, &to);
+                end_from_primary(&from, &to);
                 return records;
             }
         }
@@ -499,13 +516,22 @@ fn pump_p2r(
         }
         pace(inner, buf.len());
         if to.write_all(&buf).is_err() || (dup && to.write_all(&buf).is_err()) {
-            close_both(&from, &to);
+            // The replica closed or reset its connection (after an `ERR`, for
+            // one). Its last frames may still be unread: see
+            // `end_from_primary`.
+            end_from_primary(&from, &to);
             return records;
         }
     }
 }
 
 /// Replica → primary.
+///
+/// The proxy file is the ACK ledger and what the validator's rule 7 counts
+/// the replica's `ERR`s from, so this pump logs **every** frame the replica
+/// sends, up to the end of the replica's stream. A forward that fails stops
+/// the forwarding only. (Returning there lost an `ERR(Contiguity)` that was
+/// already in the receive buffer: the soak finding of 2026-12-26.)
 fn pump_r2p(
     inner: &Inner,
     s: usize,
@@ -515,6 +541,7 @@ fn pump_r2p(
 ) {
     let mut buf = Vec::new();
     let mut first = true;
+    let mut forwarding = true;
     loop {
         match read_frame(&mut from, &inner.limits, &mut buf) {
             Ok(true) => {}
@@ -560,10 +587,201 @@ fn pump_r2p(
         if inner.blackhole.load(Ordering::SeqCst) & 2 != 0 {
             continue; // logged above, then discarded
         }
+        if !forwarding {
+            continue; // logged above; there is no one left to forward to
+        }
         pace(inner, buf.len());
         if to.write_all(&buf).is_err() {
-            close_both(&from, &to);
-            return;
+            // The primary's side is gone (or the other pump tore it down).
+            // That ends the forwarding, not the reading: what the replica
+            // still sends is logged until its stream ends.
+            forwarding = false;
+            let _ = to.shutdown(Shutdown::Both);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::read_lines;
+    use open_wal::Lsn;
+    use open_wal_replica::wire::{ErrCode, PROTO_VERSION};
+
+    /// A connected loopback pair: `(the end the test holds, the pump's end)`.
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let a = TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
+        let (b, _) = l.accept().expect("accept");
+        (a, b)
+    }
+
+    fn frame(f: &Frame<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        wire::encode_frame(f, &mut out);
+        out
+    }
+
+    /// The proxy file is the ACK ledger: a frame the replica sent is logged
+    /// whether or not it can still be forwarded. Here the primary's socket is
+    /// shut down under the replica → primary pump (what the other pump does
+    /// when its own write to the replica fails) while the replica's last
+    /// `ACK` and its `ERR(Contiguity)` are still to be read. Both must be in
+    /// the file, followed by the replica's close.
+    #[test]
+    fn frames_after_a_failed_forward_are_still_logged() {
+        let path = std::env::temp_dir().join(format!(
+            "rm8b-proxy-failed-forward-{}.proxy",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let proxy = FaultProxy::start(&path, 256).expect("proxy");
+        let (mut replica, from) = pair();
+        let (to, mut primary) = pair();
+        let teardown = to.try_clone().expect("clone");
+        let inner = Arc::clone(&proxy.inner);
+        let pump = std::thread::spawn(move || {
+            let hello = Mutex::new(None);
+            pump_r2p(&inner, 7, from, to, &hello);
+        });
+
+        // While the link is whole, frames are logged and forwarded.
+        let mut head = frame(&Frame::Hello {
+            proto_ver: PROTO_VERSION,
+            replica_id: 1,
+            durable_lsn: Lsn(10),
+        });
+        head.extend(frame(&Frame::Ack {
+            durable_lsn: Lsn(18),
+        }));
+        replica.write_all(&head).expect("replica writes");
+        let mut got = vec![0u8; head.len()];
+        primary.read_exact(&mut got).expect("forwarded");
+        assert_eq!(got, head, "HELLO and the first ACK are forwarded unchanged");
+
+        // The other pump tears the primary's socket down: every later
+        // forward fails.
+        teardown.shutdown(Shutdown::Both).expect("shutdown");
+
+        // The replica's last ACK, its ERR, then its close.
+        let mut tail = frame(&Frame::Ack {
+            durable_lsn: Lsn(26),
+        });
+        tail.extend(frame(&Frame::Err {
+            code: ErrCode::Contiguity,
+            msg: "contiguity",
+        }));
+        replica.write_all(&tail).expect("replica writes");
+        drop(replica);
+        pump.join().expect("pump");
+
+        let lines = read_lines(&path).expect("proxy file");
+        let _ = std::fs::remove_file(&path);
+        let close = lines.last().cloned().unwrap_or_default();
+        assert_eq!(
+            lines[..lines.len().saturating_sub(1)],
+            [
+                "hello s=7 d=10",
+                "ack s=7 v=18",
+                "ack s=7 v=26",
+                "err s=7 dir=r2p code=Contiguity",
+            ],
+            "every frame the replica sent must be logged, also after a forward failed; the \
+             proxy file is {lines:?}"
+        );
+        assert!(
+            close.starts_with("close s=7 side=replica t="),
+            "the pump must read until the replica's stream ends and log its close; the proxy \
+             file is {lines:?}"
+        );
+    }
+
+    /// A primary that dies in the middle of a frame ends the session, but the
+    /// replica's answer to that end (its end-of-session `ACK`) is still read
+    /// and logged: the primary → replica pump sends the replica a FIN and
+    /// leaves the replica socket's read side to the other pump.
+    #[test]
+    fn the_replicas_last_frames_are_logged_after_the_primary_died() {
+        let path = std::env::temp_dir().join(format!(
+            "rm8b-proxy-primary-died-{}.proxy",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let proxy = FaultProxy::start(&path, 256).expect("proxy");
+        let (mut primary, p) = pair();
+        let (mut replica, r) = pair();
+        let inner = Arc::clone(&proxy.inner);
+        inner.active.fetch_add(1, Ordering::SeqCst);
+        let session = std::thread::spawn(move || session(&inner, 3, p, r));
+
+        let hello = frame(&Frame::Hello {
+            proto_ver: PROTO_VERSION,
+            replica_id: 1,
+            durable_lsn: Lsn(10),
+        });
+        replica.write_all(&hello).expect("HELLO");
+        let mut got = vec![0u8; hello.len()];
+        primary.read_exact(&mut got).expect("HELLO forwarded");
+        // SERVING, one whole RECORD, half of the next one; then the primary
+        // is gone.
+        let mut out = frame(&Frame::Serving {
+            from_lsn: Lsn(11),
+            primary_oldest: Lsn(1),
+        });
+        let whole = out.len()
+            + frame(&Frame::Record {
+                lsn: Lsn(11),
+                payload: b"eleven",
+            })
+            .len();
+        out.extend(frame(&Frame::Record {
+            lsn: Lsn(11),
+            payload: b"eleven",
+        }));
+        let torn = frame(&Frame::Record {
+            lsn: Lsn(12),
+            payload: b"twelve",
+        });
+        out.extend(&torn[..torn.len() / 2]);
+        primary.write_all(&out).expect("primary writes");
+        drop(primary);
+
+        // The replica sees the whole frames and then the end of the stream,
+        // and only then answers: its end-of-session ACK, and its close.
+        let mut seen = Vec::new();
+        replica
+            .read_to_end(&mut seen)
+            .expect("the replica reads to the FIN");
+        assert_eq!(seen, out[..whole], "whole frames only are forwarded");
+        replica
+            .write_all(&frame(&Frame::Ack {
+                durable_lsn: Lsn(11),
+            }))
+            .expect("the replica's last ACK");
+        drop(replica);
+        session.join().expect("session");
+
+        let lines = read_lines(&path).expect("proxy file");
+        let _ = std::fs::remove_file(&path);
+        let kinds: Vec<String> = lines
+            .iter()
+            .map(|l| match l.split_once(" t=") {
+                Some((head, _)) => head.to_owned(),
+                None => l.clone(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "hello s=3 d=10",
+                "serving s=3 from=11 oldest=1",
+                "close s=3 side=primary",
+                "ack s=3 v=11",
+                "close s=3 side=replica",
+                "end s=3 records=1",
+            ],
+            "the replica's last ACK must be logged after the primary died; the proxy file is \
+             {lines:?}"
+        );
     }
 }
