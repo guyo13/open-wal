@@ -28,7 +28,7 @@ cargo +nightly fuzz run recovery -- -runs=100000
 # Long run (the §14.13 release gate: >= 24 CPU-hours PER TARGET, zero crashes,
 # bounded-scan counter never exceeded, accumulated SINCE the last parser/format
 # change THAT TARGET can reach. The clock is per target — currently recovery
-# f190a8a (the audit-F10 change, PR #73),
+# 2fe6f7c (audit F3 Part A, PR #80),
 # structure d844d5f, decode and model 2b198e7 — see the regrow log below).
 cargo +nightly fuzz run recovery
 ```
@@ -120,6 +120,11 @@ so the next format change has a precedent:
   changes for every `open`, which F1 drives, so the **F1 `recovery` clock resets to this
   change's merge commit**; F2 `decode`, F3 `structure` and F4 `model` carry over. The
   `baseline_recovery` default in `fuzz-gate.yml` is moved by the designer after the merge.
+- **Audit F3 Part A (kickoff Q1, PR #80: §8.1.1, recovery decides first and writes
+  second; `acknowledged_floor`)** — the corpus regrow is the one recorded in the entry
+  above. A recovery change that F1 reaches, so the **F1 `recovery` clock resets to its
+  merge commit, `2fe6f7c`**, and `baseline_recovery` defaults to it. F2 `decode` and
+  F4 `model` stay at `2b198e7`, F3 `structure` at `d844d5f`.
 
 ## Coverage & regression trust model
 

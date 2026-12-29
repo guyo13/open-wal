@@ -15,10 +15,10 @@ name: Fuzz gate (self-hosted, §14.13)
 #     that reset it (a format / recovery-classification change that target can
 #     reach). This job asserts HEAD is at/after EVERY target's baseline and
 #     records each target's own baseline in the evidence. Defaults:
-#       recovery   f190a8a  a non-zero byte after an invalid highest header is
-#                           fatal and an incomplete create is set aside, not
-#                           unlinked (audit F10, §8.4, PR #73). Before that:
-#                           48b6c61 (audit F2, PR #72).
+#       recovery   2fe6f7c  recovery decides first and writes second, and open
+#                           takes an acknowledged floor (audit F3 Part A,
+#                           §8.1.1, PR #80). Before that: f190a8a (audit F10,
+#                           PR #73), 48b6c61 (audit F2, PR #72).
 #       structure  d844d5f  v7.1 — a new recovery arm after a u64::MAX record
 #       decode     2b198e7  the all-zero-header sentinel fix
 #       model      2b198e7  the all-zero-header sentinel fix
@@ -35,7 +35,7 @@ on:
       baseline_recovery:
         description: "F1 recovery: commit its gate clock starts at"
         required: false
-        default: "f190a8a"
+        default: "2fe6f7c"
       baseline_decode:
         description: "F2 decode: commit its gate clock starts at"
         required: false
@@ -59,7 +59,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # One format baseline per target (the gate clock is per target).
-  BASELINE_recovery: ${{ github.event.inputs.baseline_recovery || 'f190a8a' }}
+  BASELINE_recovery: ${{ github.event.inputs.baseline_recovery || '2fe6f7c' }}
   BASELINE_decode: ${{ github.event.inputs.baseline_decode || '2b198e7' }}
   BASELINE_structure: ${{ github.event.inputs.baseline_structure || 'd844d5f' }}
   BASELINE_model: ${{ github.event.inputs.baseline_model || '2b198e7' }}
