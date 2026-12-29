@@ -166,6 +166,35 @@ every `structure` regrow): temporarily add
 `grep -o 'PRESENCE.*' | sort | uniq -c`; expect `ZeroRecType interior=true ≥ 1`.
 The two deterministic tests above hold the line regardless.
 
+## Memory over a long run (measured 2026-12-29)
+
+The replica's `receiver_peer` and `model` targets cannot run for 24 CPU-hours in
+one process: ASan keeps memory for every thread ever created
+(`crates/open-wal-replica/fuzz/README.md`, "Memory growth under ASan"). **The
+four targets here create no threads and do not show that growth**, so
+`fuzz-gate.yml` still runs one process per target and was not changed.
+
+Each target for 600 s, ASan, one core each, `TMPDIR=/dev/shm`, corpus copied
+from `fuzz/corpus/` (4-vCPU sandbox; RSS from `/proc/<pid>/status`):
+
+| Target | Executions | RSS at 10 s | RSS at the end | Note |
+|---|---|---|---|---|
+| `recovery` | 859,019 | 257 MB | 318 MB | Slowing: +28, +15, +8, +10 MB per 150 s. It is the ASan quarantine filling to its 256 MB limit (`print_stats` at exit: 260 MB quarantined). With `quarantine_size_mb=16`: 74 → 80 MB over 1,046,808 executions, +0.4 MB in the last 150 s. |
+| `decode` | 66,424,048 | 295 MB | 489 MB | At 474 MB after 140 s, then between 475 and 522 MB; libFuzzer's own peak 626 MB. |
+| `structure` | 679,829 | 287 MB | 287 MB | Flat. |
+| `model` | 436,775 | 345 MB | 355 MB | 355 MB after 140 s, then flat. |
+
+Ten minutes cannot show a slow growth over 24 hours; what they show is that
+nothing here grows per execution the way the replica's thread-creating targets
+do. `decode`'s 626 MB peak is the largest number against the gate's 1,400 MB
+limit.
+
+**Do not list `/proc/<pid>/fd` of a running `recovery`, `structure` or `model`
+fuzzer** (`ls`, `lsof`): it can make a reopen fail with `WalError::Locked`. The
+first `model` run for the table above was sampled that way and ended with
+`reopen: Locked` (exit 77, at about 12,900 executions); the run in the table is
+a second one, without that sampling. The details are in the replica fuzz README.
+
 ## CI
 
 `.github/workflows/fuzz.yml` runs the targets time-boxed on a schedule / manual

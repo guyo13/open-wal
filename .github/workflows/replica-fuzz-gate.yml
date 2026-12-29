@@ -17,6 +17,43 @@ name: Replica fuzz gate (self-hosted, replica §15.6)
 # (so it cannot go stale); an input overrides it. Every baseline is recorded in
 # the evidence. A run at HEAD is by construction at or after its baselines.
 #
+# SEGMENTS. Each target runs as a sequence of bounded libFuzzer processes
+# (scripts/replica/fuzz-segments.sh; default 1800 s each) on one corpus
+# directory, until the MEASURED CPU seconds of its segments add up to the
+# requirement. One process cannot do it: under ASan every thread a process ever
+# created leaves about 0.2 KB of sanitizer bookkeeping behind, and
+# receiver_peer and model spawn threads on every execution (measured:
+# +1.3 KB and +4.1 KB of RSS per execution; nothing without the sanitizer;
+# crates/open-wal-replica/fuzz/README.md, "Memory growth under ASan"). A run by
+# hand of the single-process form of this workflow ended receiver_peer with a
+# libFuzzer out-of-memory at 1,400 MB after 6,130 s.
+# A restart never hides a failure: a segment that exits non-zero (crash,
+# timeout, out-of-memory, leak), leaves an artifact, or reports no executions
+# stops its target, and the target FAILS. Nothing is retried.
+#
+# CORES. wire_decode: core 0. receiver_peer: core 1. model: one worker on each
+# remaining core, all on one corpus directory (libFuzzer -reload=1), because a
+# model process is mostly waiting on sockets and timers: measured 0.30 to 0.33
+# CPU seconds per wall second. The workers' CPU seconds add up.
+# model_workers_per_core (default 1) puts more than one worker on each of those
+# cores. Measured once, for 6 minutes: three workers on one core gave 0.25 each
+# and no failure. The model target has timing-based steps (its README section
+# "Limits"), so a loaded core can produce a timeout that is not a defect: raise
+# it only knowingly.
+#
+# EXPECTED WALL TIME for 24 CPU-hours, from CPU/wall ratios measured on a
+# 4-vCPU sandbox (a measurement of one machine, not a promise):
+#   wire_decode     1.00  ->  about 24 h
+#   receiver_peer   0.93  ->  about 26 h
+#   model           0.30-0.33 per worker; 2 workers (a 4-core runner) ->
+#                   36 to 41 h; 3 workers -> 24 to 27 h; 1 worker -> 73 to 80 h
+#                   (too long: the job needs at least 4 cores)
+# Each segment also spends about 15 s reading the corpus and in the exit-time
+# leak check; that time is fuzzer CPU time and is counted.
+# max_wall_hours (default 56) ends a target that has not reached its CPU-hours
+# by then, as a FAIL with its evidence, before the 60 h job timeout would kill
+# the run without any.
+#
 # This workflow has never been executed (it needs the dedicated runner).
 # Nothing here claims the gate has passed.
 
@@ -27,6 +64,18 @@ on:
         description: "Required MEASURED CPU-hours per target (default 24)"
         required: false
         default: "24"
+      segment_seconds:
+        description: "Seconds per libFuzzer process (-max_total_time); the next one continues from the same corpus"
+        required: false
+        default: "1800"
+      max_wall_hours:
+        description: "A target that has not reached its CPU-hours after this many wall hours FAILS (keep below the 60 h job timeout)"
+        required: false
+        default: "56"
+      model_workers_per_core:
+        description: "model workers on each core left after wire_decode and receiver_peer (default 1; see the header before raising it)"
+        required: false
+        default: "1"
       baseline_wire_decode:
         description: "R-F1: commit its clock starts at (empty = last change to wire.rs)"
         required: false
@@ -56,9 +105,9 @@ env:
 
 jobs:
   fuzz-gate:
-    name: replica fuzz gate (all targets, taskset-pinned)
+    name: replica fuzz gate (all targets, taskset-pinned, segmented)
     runs-on: [self-hosted, fuzz-rig]  # the dedicated box; NEVER ubuntu-latest
-    timeout-minutes: 2160             # 36 h ceiling (24 h run + slack)
+    timeout-minutes: 3600             # 60 h ceiling (model: about 36 h with 2 workers; see the header)
     steps:
       - uses: actions/checkout@v4
         with:
@@ -117,16 +166,20 @@ jobs:
           cargo +nightly fuzz --version >/dev/null || { echo "::error::cargo-fuzz missing"; exit 1; }
           command -v taskset >/dev/null || { echo "::error::taskset (util-linux) missing"; exit 1; }
           command -v /usr/bin/time >/dev/null || { echo "::error::/usr/bin/time (time pkg) missing"; exit 1; }
+          command -v flock >/dev/null || { echo "::error::flock (util-linux) missing"; exit 1; }
           nproc
 
       - name: Build all targets (ASan, gnu)
         working-directory: crates/open-wal-replica
         run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
 
-      - name: Run gate — pin each target to a core, measure real CPU time
+      - name: Run gate — bounded segments, pinned cores, measured CPU time
         working-directory: crates/open-wal-replica
         env:
           HOURS: ${{ github.event.inputs.hours_per_target || '24' }}
+          SEGMENT_SECONDS: ${{ github.event.inputs.segment_seconds || '1800' }}
+          MAX_WALL_HOURS: ${{ github.event.inputs.max_wall_hours || '56' }}
+          MODEL_WORKERS_PER_CORE: ${{ github.event.inputs.model_workers_per_core || '1' }}
         run: |
           set -u
           # Scratch on tmpfs, as in fuzz-gate.yml: receiver_peer and model open
@@ -137,32 +190,45 @@ jobs:
           mountpoint -q /mnt/fuzztmp || sudo mount -t tmpfs -o size=4g tmpfs /mnt/fuzztmp
           export TMPDIR=/mnt/fuzztmp
           GATE_SECONDS=$(( HOURS * 3600 ))
-          TARGETS=(wire_decode receiver_peer model)
           NCORES=$(nproc)
-          if [ "$NCORES" -lt 3 ]; then
-            echo "::error::runner has $NCORES cores; need >= 3 dedicated cores to pin all three targets."
+          if [ "$NCORES" -lt 4 ]; then
+            echo "::error::runner has $NCORES cores; need >= 4 dedicated cores (one for wire_decode, one for receiver_peer, at least two for model: one model process uses about a third of a core, so a single worker would need about 73 h)."
             exit 1
           fi
-          EV="$GITHUB_WORKSPACE/evidence"
-          echo "::notice::Gate run: ${HOURS} CPU-h/target, ${GATE_SECONDS}s wall, one core per target, scratch on tmpfs ($TMPDIR)."
-          for i in "${!TARGETS[@]}"; do
-            t="${TARGETS[$i]}"
-            taskset -c "$i" /usr/bin/time -v -o "$EV/cpu_${t}.time" \
-              cargo +nightly fuzz run "$t" --target x86_64-unknown-linux-gnu \
-                "fuzz/corpus/$t" "fuzz/seeds/$t" -- \
-                -max_total_time="$GATE_SECONDS" \
-                -rss_limit_mb="${RSS_LIMIT_MB}" \
-                -timeout=300 \
-                -print_final_stats=1 \
-              > "$EV/run_${t}.log" 2>&1 &
+          case "$MODEL_WORKERS_PER_CORE" in ''|*[!0-9]*|0) echo "::error::model_workers_per_core must be a whole number >= 1"; exit 1 ;; esac
+          MODEL_CORES=""
+          for c in $(seq 2 $(( NCORES - 1 ))); do
+            for _ in $(seq 1 "$MODEL_WORKERS_PER_CORE"); do MODEL_CORES="${MODEL_CORES:+$MODEL_CORES,}$c"; done
           done
-          wait
+          EV="$GITHUB_WORKSPACE/evidence"
+          BIN=fuzz/target/x86_64-unknown-linux-gnu/release
+          echo "::notice::Gate run: ${HOURS} MEASURED CPU-h/target in ${SEGMENT_SECONDS}s segments; wire_decode on core 0, receiver_peer on core 1, model workers on cores ${MODEL_CORES}; scratch on tmpfs ($TMPDIR); wall cap ${MAX_WALL_HOURS} h per target."
+          run_target() {   # target, cores
+            "$GITHUB_WORKSPACE/scripts/replica/fuzz-segments.sh" \
+              --target "$1" --cores "$2" \
+              --bin "$BIN/$1" \
+              --corpus "fuzz/corpus/$1" --seeds "fuzz/seeds/$1" \
+              --artifacts "fuzz/artifacts/$1" --evidence "$EV" \
+              --need-cpu "$GATE_SECONDS" --segment "$SEGMENT_SECONDS" \
+              --rss-mb "${RSS_LIMIT_MB}" --timeout 300 \
+              --max-wall $(( MAX_WALL_HOURS * 3600 )) \
+              > "$EV/segments_$1.out" 2>&1
+          }
+          run_target wire_decode 0 &
+          run_target receiver_peer 1 &
+          run_target model "$MODEL_CORES" &
+          # A target that failed is judged by the next step, from its summary:
+          # this step only runs them.
+          wait || true
+          tail -n 3 "$EV"/segments_*.out
           echo "all targets finished"
 
       - name: Evaluate gate — measured CPU-hours + zero crashes
         id: eval
+        if: always()
         env:
           HOURS: ${{ github.event.inputs.hours_per_target || '24' }}
+          SEGMENT_SECONDS: ${{ github.event.inputs.segment_seconds || '1800' }}
         run: |
           set -u
           # shellcheck disable=SC1091
@@ -171,22 +237,29 @@ jobs:
           PASS=1
           declare -a ROWS
           for t in wire_decode receiver_peer model; do
-            cpu=$(awk '/User time/{u=$4} /System time/{s=$4} END{printf "%.0f", u+s}' "evidence/cpu_${t}.time" 2>/dev/null)
-            case "${cpu:-}" in ''|*[!0-9]*) cpu=0 ;; esac
+            SEG_STATUS=missing SEG_SEGMENTS=0 SEG_FAILED_SEGMENTS=0 SEG_CPU_SECONDS=0
+            SEG_EXECUTIONS=0 SEG_WORKERS=0 SEG_WALL_SECONDS=0 SEG_PEAK_RSS_KB=0
+            # Written by fuzz-segments.sh; absent if the target never ran.
+            # shellcheck disable=SC1090
+            [ -f "evidence/summary_${t}.env" ] && . "evidence/summary_${t}.env"
+            cpu=$SEG_CPU_SECONDS
+            execs=$SEG_EXECUTIONS
+            # Counted here, from the directory, not taken from the summary.
             crashes=$(find "crates/open-wal-replica/fuzz/artifacts/$t" -type f 2>/dev/null | wc -l | tr -d ' ')
-            # libFuzzer prints "stat::number_of_executed_units: 12345".
-            execs=$(awk '/^stat::number_of_executed_units:/{print $NF}' "evidence/run_${t}.log" | tail -1)
-            case "${execs:-}" in ''|*[!0-9]*) execs=0 ;; esac
-            ok_cpu=$([ "$cpu" -ge $(( NEED * 95 / 100 )) ] && echo true || echo false)  # 5% steal slack
+            # The segments run until the measured CPU seconds reach the
+            # requirement, so there is no slack: short is short.
+            ok_cpu=$([ "$cpu" -ge "$NEED" ] && echo true || echo false)
             ok_crash=$([ "$crashes" -eq 0 ] && echo true || echo false)
             # A run that printed no stats line did not fuzz (a build failure, a
             # target that died at start): CPU seconds alone are not a pass.
             ok_exec=$([ "$execs" -gt 0 ] && echo true || echo false)
-            [ "$ok_cpu" = true ] && [ "$ok_crash" = true ] && [ "$ok_exec" = true ] || PASS=0
+            # Every segment exited 0, left no artifact and reported executions.
+            ok_seg=$([ "$SEG_STATUS" = ok ] && [ "$SEG_FAILED_SEGMENTS" -eq 0 ] && [ "$SEG_SEGMENTS" -gt 0 ] && echo true || echo false)
+            [ "$ok_cpu" = true ] && [ "$ok_crash" = true ] && [ "$ok_exec" = true ] && [ "$ok_seg" = true ] || PASS=0
             var="BASELINE_${t}"
             base="${!var}"
-            echo "$t: baseline=$base cpu_seconds=$cpu (need~$NEED ok=$ok_cpu) executions=$execs (ok=$ok_exec) crashes=$crashes (ok=$ok_crash)"
-            ROWS+=("{\"target\":\"$t\",\"baseline\":\"$base\",\"cpu_seconds\":$cpu,\"executions\":$execs,\"crashes\":$crashes,\"cpu_ok\":$ok_cpu,\"exec_ok\":$ok_exec,\"crash_ok\":$ok_crash}")
+            echo "$t: baseline=$base cpu_seconds=$cpu (need $NEED ok=$ok_cpu) executions=$execs (ok=$ok_exec) crashes=$crashes (ok=$ok_crash) segments=$SEG_SEGMENTS failed_segments=$SEG_FAILED_SEGMENTS status=$SEG_STATUS (ok=$ok_seg) workers=$SEG_WORKERS wall_seconds=$SEG_WALL_SECONDS peak_rss_kb=$SEG_PEAK_RSS_KB"
+            ROWS+=("{\"target\":\"$t\",\"baseline\":\"$base\",\"cpu_seconds\":$cpu,\"executions\":$execs,\"crashes\":$crashes,\"cpu_ok\":$ok_cpu,\"exec_ok\":$ok_exec,\"crash_ok\":$ok_crash,\"segments\":$SEG_SEGMENTS,\"failed_segments\":$SEG_FAILED_SEGMENTS,\"segments_ok\":$ok_seg,\"segment_status\":\"$SEG_STATUS\",\"workers\":$SEG_WORKERS,\"wall_seconds\":$SEG_WALL_SECONDS,\"peak_rss_kb\":$SEG_PEAK_RSS_KB}")
           done
           TARGETS_JSON=$(IFS=,; echo "[${ROWS[*]}]")
           VERDICT=$([ "$PASS" -eq 1 ] && echo PASS || echo FAIL)
@@ -197,7 +270,9 @@ jobs:
             baselines.model="$BASELINE_model" \
             head="$(git rev-parse HEAD)" \
             hours_required_per_target="$HOURS" \
-            accounting="real User+System CPU seconds, taskset-pinned, dedicated vCPU" \
+            segment_seconds="$SEGMENT_SECONDS" \
+            accounting="real User+System CPU seconds of the fuzzer processes, summed over bounded segments (and over the model target's workers), taskset-pinned, dedicated vCPU" \
+            segments="each target is a sequence of libFuzzer processes on one corpus directory; a segment that exits non-zero, leaves an artifact or reports no executions stops its target and fails the gate; per-segment rows are in segments_<target>.tsv" \
             scratch="tmpfs (the targets test logic over adversarial input, not disk durability)" \
             crash_model="model target: process-crash state machine only (no SIGKILL, power loss or torn write)" \
             runner="self-hosted fuzz-rig" \
@@ -219,7 +294,7 @@ jobs:
           retention-days: 90
 
       - name: Fail the run if the gate did not pass
-        if: steps.eval.outputs.verdict != 'PASS'
+        if: always() && steps.eval.outputs.verdict != 'PASS'
         run: |
-          echo "::error::Replica fuzz gate did NOT pass (see evidence/replica_fuzz_gate.json). Either a target fell short of measured CPU-hours, or reported no executions, or a crash artifact was produced: file the reproducer, fix, and that target's clock restarts at the fix."
+          echo "::error::Replica fuzz gate did NOT pass (see evidence/replica_fuzz_gate.json and evidence/segments_<target>.tsv). Either a target fell short of measured CPU-hours, or reported no executions, or a segment exited non-zero (crash, timeout, out-of-memory), or a crash artifact was produced: file the reproducer, fix, and that target's clock restarts at the fix."
           exit 1

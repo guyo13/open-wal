@@ -187,6 +187,13 @@ the containing-segment prefix scan. Tracker: issue #47.
   to a script format in `fuzz/src/`, regrow the corpus and `cargo fuzz cmin` it. `fuzz/seeds/`
   is written by the generator test (`WRITE_SEEDS=1 cargo test --manifest-path
   fuzz/Cargo.toml`), never by hand.
+- **A fuzz gate run is a sequence of bounded libFuzzer processes, never one long one**
+  (`scripts/replica/fuzz-segments.sh`; `fuzz/README.md`, "Memory growth under ASan"): under
+  ASan every thread ever created costs about 0.2 KB that is never released, and
+  `receiver_peer` and `model` create threads on every execution. A segment that exits
+  non-zero, leaves an artifact or reports no executions ends its target and fails the gate:
+  never retry one, never clear the artifact directory between segments. Never list
+  `/proc/<pid>/fd` of a running fuzzer (it can make a WAL reopen fail with `Locked`).
 
 ---
 

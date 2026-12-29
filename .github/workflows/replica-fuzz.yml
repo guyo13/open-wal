@@ -15,6 +15,13 @@ name: Replica fuzz (RM8a)
 # measured on a dedicated runner (replica-fuzz-gate.yml). A hosted runner's few minutes
 # per night do not meet it. A crash, however, is a real defect whatever the
 # hour count, and reds this run.
+#
+# One process per target is enough HERE, and only here: under ASan the RSS of
+# receiver_peer and model grows with every execution (about 1.3 KB and 4.1 KB;
+# crates/open-wal-replica/fuzz/README.md, "Memory growth under ASan"), which in
+# the default 600 s is about 80 MB and 40 MB against the 4096 MB limit. A
+# dispatch of more than a few hours would end in a libFuzzer out-of-memory:
+# for a long run use replica-fuzz-gate.yml, which runs bounded segments.
 on:
   schedule:
     # 08:17 UTC daily — after the bench (03:17), fuzz (04:17), dm-flakey (04:23),
