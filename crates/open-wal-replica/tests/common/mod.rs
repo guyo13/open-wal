@@ -188,6 +188,12 @@ impl FakePrimary {
         self.stream.write_all(bytes).expect("send raw");
     }
 
+    /// The socket itself, for a test that must survive a failed write
+    /// ([`send`](Self::send) panics on one).
+    pub fn raw_stream(&self) -> &TcpStream {
+        &self.stream
+    }
+
     pub fn serving(&mut self, from: u64) {
         self.send(&Frame::Serving {
             from_lsn: Lsn(from),

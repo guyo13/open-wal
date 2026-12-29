@@ -639,3 +639,86 @@ fn poisoning_end_of_session_commit_still_sends_err_poisoned() {
         results[0]
     );
 }
+
+/// A duplicated `RECORD` followed by a peer that **keeps sending** and reads
+/// only afterwards (what a proxy, or a primary with a full pipeline, does).
+///
+/// The receiver closes its socket while the peer's later frames are unread or
+/// still arriving, so the peer's connection is reset. The last `ACK` and the
+/// `ERR(Contiguity)` must nevertheless have been sent, and a peer that reads
+/// after its own writes failed must still find both, in that order.
+///
+/// `batch_records` is far above the number of records in a session, and
+/// `batch_interval` is long: the only commit is the end-of-session one, so the
+/// ACK and the ERR are both written at the close.
+#[test]
+fn err_contiguity_and_the_last_ack_reach_a_peer_that_keeps_sending() {
+    use std::io::Write;
+
+    const SESSIONS: u64 = 100;
+    const GOOD: u64 = 8; // records accepted per session
+    let mut cfg = ReceiverConfig::new(SMALL);
+    cfg.batch_records = 1_000_000;
+    cfg.batch_interval = Duration::from_secs(30);
+    let rdir = tempfile::tempdir().unwrap();
+    let (addr, h) = spawn_receiver(rdir.path(), cfg, SESSIONS as usize);
+
+    let mut write_failed = 0u64;
+    for s in 0..SESSIONS {
+        let base = s * GOOD;
+        let mut fp = FakePrimary::connect(addr);
+        assert_eq!(fp.hello(), base, "session {s}: HELLO.d");
+        fp.serving(base + 1);
+        for l in base + 1..=base + GOOD {
+            fp.record(l, &payload(l, 100));
+        }
+        // The duplicate, then the stream goes on as if nothing had happened.
+        // These writes may fail (the receiver has closed): that is the case
+        // under test, so nothing here may panic on a failed write.
+        let mut bytes = Vec::new();
+        wire::encode_record(&mut bytes, Lsn(base + GOOD), &payload(base + GOOD, 100));
+        let mut failed = false;
+        // Odd sessions: keep writing until a write fails (or 4 MiB went out).
+        // Even sessions: one burst, then read at once.
+        let later = if s % 2 == 1 { 40_000 } else { 64 };
+        let mut out = fp.raw_stream();
+        if out.write_all(&bytes).is_err() {
+            failed = true;
+        }
+        for l in base + GOOD + 1..base + GOOD + 1 + later {
+            if failed {
+                break;
+            }
+            bytes.clear();
+            wire::encode_record(&mut bytes, Lsn(l), &payload(l, 100));
+            failed = out.write_all(&bytes).is_err();
+        }
+        write_failed += u64::from(failed);
+        // Only now read. No half-close first: the peer never said it was done.
+        let mut rest = Vec::new();
+        while let Some(g) = fp.next() {
+            rest.push(g);
+        }
+        assert_eq!(
+            rest,
+            vec![Got::Ack(base + GOOD), Got::Err(ErrCode::Contiguity)],
+            "session {s} (the peer's own write failed: {failed}): after a duplicated RECORD the \
+             peer must be able to read the last ACK and then exactly one ERR(Contiguity)"
+        );
+    }
+    // Anti-vacuity: in some sessions the peer really was still writing when
+    // the receiver closed.
+    assert!(
+        write_failed > 0,
+        "no session saw a failed write: the peer never outran the receiver's close"
+    );
+
+    let (rx, results) = h.join().unwrap();
+    for (s, r) in results.iter().enumerate() {
+        assert!(
+            matches!(r, Err(ReplError::Contiguity { .. })),
+            "session {s} returned {r:?}"
+        );
+    }
+    assert_eq!(rx.durable_lsn(), Lsn(SESSIONS * GOOD));
+}
