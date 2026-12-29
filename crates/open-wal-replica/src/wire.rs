@@ -588,6 +588,45 @@ mod tests {
         }
     }
 
+    /// R9: the RECORD CRC covers `(lsn ‖ payload)`. A frame whose CRC field is
+    /// a correct CRC-32C of the LSN alone says nothing about its payload and
+    /// must be refused. Built by hand (not with the encoder) so that the frame
+    /// is exactly that shape.
+    #[test]
+    fn record_crc_over_the_lsn_alone_is_wire_crc() {
+        for (lsn, payload) in [
+            (Lsn(1), &b"x"[..]),
+            (Lsn(77), &b"payload bytes"[..]),
+            (Lsn(u64::MAX), &[0u8; 64][..]),
+        ] {
+            let header_only = crc32c::crc32c(&lsn.0.to_le_bytes());
+            // Precondition: with a non-empty payload this is not the real CRC.
+            assert_ne!(header_only, record_crc(lsn, payload), "{lsn:?}");
+            let mut b = Vec::new();
+            put_header(&mut b, T_RECORD, RECORD_FIXED + payload.len());
+            b.extend_from_slice(&lsn.0.to_le_bytes());
+            b.extend_from_slice(&header_only.to_le_bytes());
+            b.extend_from_slice(payload);
+            // Control: the same bytes with the real CRC are a RECORD, so the
+            // refusal below is about the CRC and nothing else.
+            let mut good = b.clone();
+            good[LEN_PREFIX + 1 + 8..LEN_PREFIX + 1 + 12]
+                .copy_from_slice(&record_crc(lsn, payload).to_le_bytes());
+            assert_eq!(
+                decode_frame(&good, &LIM).unwrap(),
+                Decoded::Frame(Frame::Record { lsn, payload }, good.len()),
+                "{lsn:?}"
+            );
+            let got = decode_frame(&b, &LIM);
+            assert!(
+                matches!(got, Err(ReplError::WireCrc)),
+                "R9: a RECORD whose CRC covers the LSN alone (not the payload) \
+                 must be rejected with WireCrc; {lsn:?} with a {}-byte payload decoded as {got:?}",
+                payload.len()
+            );
+        }
+    }
+
     #[test]
     fn flipping_header_bytes_never_yields_a_different_record() {
         let payload = b"0123456789abcdef";

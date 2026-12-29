@@ -54,7 +54,7 @@ commit).
   target is about.
 
 Committed with this crate (grown for 6 minutes per target on top of the seeds,
-then minimised): `wire_decode` 134 entries (+48 seeds), `receiver_peer` 364
+then minimised): `wire_decode` 134 entries (+49 seeds), `receiver_peer` 364
 (+42), `model` 506 (+17).
 
 A crash input is kept: minimise it (`cargo +nightly fuzz tmin`), commit it under

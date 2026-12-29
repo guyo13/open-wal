@@ -7323,14 +7323,13 @@ new = '''
 [[mutant]]
 id = "pr75-crc-decoder-accepts-header-only"
 origin = "pr75"
-description = "The decoder also accepts a record CRC computed over the LSN alone (the encoder is correct)."
+description = "The decoder also accepts a record CRC computed over the LSN alone (the encoder is correct). Recorded as a surviving finding with #86; caught since the unit test below and the `wire_decode` seed `bad_crc_covers_lsn_only` were added (under this edit the replay of the committed seeds also fails: `decoder accepted Record`, `reference says WireCrc`)."
 package = "open-wal-replica"
-command = "cd crates/open-wal-replica && TMPDIR=/dev/shm cargo +nightly fuzz run wire_decode --target x86_64-unknown-linux-gnu fuzz/corpus/wire_decode fuzz/seeds/wire_decode -- -runs=0 -rss_limit_mb=4096"
-requires = ["cargo-fuzz"]
-watch = ["crates/open-wal-replica/fuzz"]
-expected = "survives"
-reason = "No committed input holds a RECORD whose CRC covers the LSN alone: the replay of the seeds and the corpus passes, and so does every test of the stable suite (`cargo test -p open-wal-replica`). The reviewer's exploration at fc74c3f found it in 4 s; a 120 s exploration on d8c140e (`-seed=1`, 55,065 executions) did not. `receiver_peer` has no step for a RECORD with a chosen wrong CRC. A seed or a unit test for this shape is missing."
-finding = true
+command = "cargo test -p open-wal-replica --lib wire::tests::record_crc_over_the_lsn_alone_is_wire_crc"
+expect = [
+    "---- wire::tests::record_crc_over_the_lsn_alone_is_wire_crc stdout ----",
+    "R9: a RECORD whose CRC covers the LSN alone (not the payload) must be rejected with WireCrc",
+]
 
 [[mutant.edit]]
 file = "crates/open-wal-replica/src/wire.rs"
