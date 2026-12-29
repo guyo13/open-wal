@@ -5479,3 +5479,63 @@ new = '''
     pub fn commit(&mut self) -> Result<Lsn> {
         std::hint::black_box(Vec::<u8>::with_capacity(8));
 '''
+
+[[mutant]]
+id = "soak-rule7-proxy-returns-on-failed-forward"
+origin = "soak-rule7"
+description = "HARNESS mutation: the fault proxy's replica → primary pump returns when a forward fails (the pump as it was before the 2026-12-26 soak finding), so frames the replica already sent are never logged."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --lib proxy::tests::frames_after_a_failed_forward_are_still_logged"
+expect = "every frame the replica sent must be logged, also after a forward failed"
+watch = ["crates/open-wal-replica-harness/src/proxy.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/proxy.rs"
+old = '''
+            forwarding = false;
+            let _ = to.shutdown(Shutdown::Both);
+'''
+new = '''
+            close_both(&from, &to);
+            return;
+'''
+
+[[mutant]]
+id = "soak-rule7-proxy-returns-on-failed-forward-e2e"
+origin = "soak-rule7"
+description = "HARNESS mutation: the same pump, end to end (a real receiver behind the proxy, a primary side that keeps sending after a duplicated RECORD). The failure is the gate run's: a session with `dup` and `ack` lines and no `err` line."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --test proxy_dup"
+expect = "and the replica answered 0 ERR(Contiguity), expected exactly 1"
+watch = ["crates/open-wal-replica-harness/tests/proxy_dup.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/proxy.rs"
+old = '''
+            forwarding = false;
+            let _ = to.shutdown(Shutdown::Both);
+'''
+new = '''
+            close_both(&from, &to);
+            return;
+'''
+
+[[mutant]]
+id = "soak-rule7-proxy-shuts-the-replica-read-side"
+origin = "soak-rule7"
+description = "HARNESS mutation: the fault proxy's primary → replica pump ends a session by shutting down both directions of the replica's socket, so the other pump reads an end of stream before the replica's last frames."
+package = "open-wal-replica-harness"
+command = "cargo test -p open-wal-replica-harness --lib proxy::tests::the_replicas_last_frames_are_logged_after_the_primary_died"
+expect = "the replica's last ACK must be logged after the primary died"
+watch = ["crates/open-wal-replica-harness/src/proxy.rs"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica-harness/src/proxy.rs"
+old = '''
+    let _ = primary.shutdown(Shutdown::Both);
+    let _ = replica.shutdown(Shutdown::Write);
+'''
+new = '''
+    let _ = primary.shutdown(Shutdown::Both);
+    let _ = replica.shutdown(Shutdown::Both);
+'''
