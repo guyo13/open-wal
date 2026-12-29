@@ -91,6 +91,80 @@ a time. They are measurements of one machine, not a guarantee.
   session as a partition, so this is not expected to fail a run, and it has not
   been observed.
 
+## Memory growth under ASan (measured)
+
+The resident memory of `receiver_peer` and `model` grows with every execution in
+an ASan build, and does not grow without the sanitizer. A run by hand of the
+gate in its first form (one process per target, `-rss_limit_mb=1400`) ended
+`receiver_peer` with a libFuzzer out-of-memory after 1,083,184 executions.
+
+**Cause: ASan keeps about 0.2 KB for every thread a process has ever created
+and never gives it back.** Both targets create threads on every execution.
+It is not a leak in the targets, in `open-wal-replica` or in `open-wal`.
+
+Measured on the 4-vCPU development sandbox (`TMPDIR=/dev/shm`, one process
+pinned to a core, RSS sampled from `/proc/<pid>/status` every 10 s):
+
+| Run | Executions | RSS at start → end | Growth |
+|---|---|---|---|
+| `receiver_peer`, ASan, fuzzing, 400 s | 73,684 | 375 → 472 MB | 1.36 KB / execution |
+| `receiver_peer`, ASan, one 42-byte corpus input, `-runs=60000` | 60,000 | 358 → 437 MB | 1.32 KB / execution |
+| the same input, `ASAN_OPTIONS=quarantine_size_mb=0:thread_local_quarantine_size_kb=0`, `-runs=30000` | 30,000 | 47 → 85 MB | 1.26 KB / execution |
+| `receiver_peer`, **no sanitizer** (`cargo fuzz build -s none`), fuzzing, 400 s | 154,818 | 32.5 → 32.8 MB | none (flat from 70 s on) |
+| `model`, ASan, quarantine 0, fuzzing, 420 s | 7,414 | 57 → 91 MB | 4.1 KB / execution (between 70 s and 370 s) |
+| `model`, no sanitizer, fuzzing, 420 s | 9,098 | 32 → 37 MB | 2.3 MB in the first 5 minutes, then 0.07 KB / execution and falling |
+| `wire_decode` (creates no thread), ASan, 122 s under the segment script | 66,311 | peak 328 MB | none seen (the hand-run gate held 298 MB) |
+
+What ties the growth to threads, and to nothing else:
+
+- **Threads per execution** (`strace -f -c -e trace=clone,clone3`): 7.0 for that
+  `receiver_peer` input (3,509 over 500 executions), 17.1 for `model` over its
+  corpus (8,762 over 511). 1.32 KB / 7.0 = 0.19 KB per thread; 4.1 KB / 17.1 =
+  0.24 KB per thread.
+- **A program that does nothing but spawn and join threads** (a 20-line Rust
+  file, `-Zsanitizer=address`, quarantine 0): 44.7 MB after 200,000 threads,
+  375.6 MB after 2,000,000, a straight line of 0.184 KB per thread. Built
+  without the sanitizer, the same program stays at 2.4 MB.
+- **The ASan heap does not grow.** `ASAN_OPTIONS=atexit=1:print_stats=1` after
+  3,000 and after 30,000 executions of the same input prints the same numbers:
+  `347M mmaped; 1300 maps`, the quarantine full at its 256 MB limit both times,
+  the stack depot at `416 ids; 9M`. The process RSS grew by 38 MB in between.
+  The growth is in memory that ASan's allocator statistics do not count.
+- **The quarantine is not it**: with the quarantine at 0 the slope is the same
+  (third row).
+- **LeakSanitizer reports nothing** at the end of any of these runs (each
+  exited 0; LeakSanitizer does run at exit: it aborts a run made under
+  `strace`, where it cannot work).
+
+`detect_stack_use_after_return=0` and `detect_leaks=0` were not tried
+separately: the thread-only program reproduces the slope with neither in play.
+The reading "ASan's thread registry keeps one context per thread ever created"
+fits these numbers; the sanitizer's source was not read to confirm it. A loop
+outside libFuzzer was not built: libFuzzer's own fixed-input mode (`-runs=N` on
+one file) and the thread-only program cover what it would show.
+
+So a process has a budget of executions, not of hours: at 1,400 MB,
+`receiver_peer` has about 0.8 million (1,083,184 in the hand run) and `model`
+about 0.25 million. **The gate therefore runs each target in bounded segments**
+(`scripts/replica/fuzz-segments.sh`): one libFuzzer process per segment
+(default 1,800 s), the next one on the same corpus directory, until the
+measured CPU seconds add up. In a 1,800 s segment `receiver_peer` grows by
+about 240 MB and `model` by about 130 MB.
+
+The harness was not changed. Reusing threads across executions would remove the
+growth, and would also remove what the two targets test: a real
+`Receiver::serve_connection` thread per connection, and the shipper's and
+receivers' own threads.
+
+**Do not list `/proc/<pid>/fd` of a running fuzzer** (`ls`, `lsof`). While
+another process reads that directory the kernel holds a reference to each open
+file, the WAL's `LOCK` included; a `Wal` dropped at that moment keeps its
+`flock` until the reader lets go, and the reopen that follows fails with
+`WalError::Locked`. Seen on the WAL's own `model` target while it was being
+sampled that way (`reopen: Locked`, exit 77), and reproduced 3 times in 3 with
+a tight `ls /proc/<pid>/fd` loop (about 90 s each); without the loop the same
+input ran for 946 s without it, and was then stopped. A fuzz gate run would record it as a crash.
+
 ## Release gate (replica spec §15.6)
 
 **24 CPU-hours per target, zero crashes**, measured on a dedicated runner,
@@ -105,3 +179,53 @@ counted from the last commit that changed
 `fuzz-rig`) runs it, reads each baseline from git history and records the
 evidence JSON. The nightly `replica-fuzz.yml` and the per-PR smoke in `ci.yml`
 are not the gate. **The gate has not been run.**
+
+How the gate accumulates its hours (`scripts/replica/fuzz-segments.sh`, one
+call per target):
+
+- A target is a sequence of libFuzzer processes (`segment_seconds`, default
+  1,800) on one corpus directory. A new segment starts while the CPU seconds
+  measured so far (User + System of each fuzzer process, from `/usr/bin/time`;
+  the binary is run directly, so no `cargo` time is counted) are below the
+  requirement. Executions are summed over segments; every segment reads the
+  corpus again and those executions are counted.
+- **A restart never hides a failure.** A segment that exits non-zero (crash,
+  timeout, out-of-memory, leak report), leaves a file in `fuzz/artifacts/<target>/`,
+  or reports no executions ends its target: no further segment starts, nothing
+  is retried, the gate fails. The script also refuses to start if the artifact
+  directory is not empty.
+- `wire_decode` runs on core 0 and `receiver_peer` on core 1. `model` gets one
+  worker on each remaining core, all on the same corpus directory (libFuzzer's
+  default `-reload=1` passes new inputs between them), and their CPU seconds
+  add up. The runner needs at least 4 cores.
+- The evidence JSON keeps its fields and adds, per target: `segments`,
+  `failed_segments`, `segments_ok`, `segment_status`, `workers`, `wall_seconds`,
+  `peak_rss_kb`. `evidence/segments_<target>.tsv` has one row per segment.
+- The requirement is the full number of CPU seconds (the 5 % allowance of the
+  first form is gone: the segments run until the number is reached).
+
+Expected wall time for 24 CPU-hours, from CPU / wall ratios measured on the
+sandbox (one machine; not a promise):
+
+| Target | CPU s per wall s | Wall time |
+|---|---|---|
+| `wire_decode` | 0.99 (121 CPU s in 122 s) | about 24 h |
+| `receiver_peer` | 0.93 (620 in 667 s; 372 in 400 s) | about 26 h |
+| `model`, per worker | 0.30 to 0.33 (139 in 421 s alone; 18 in 61 s with two workers on two cores) | 2 workers (4-core runner): 36 to 41 h; 3 workers: 24 to 27 h; 1 worker: 73 to 80 h |
+
+The job timeout is 60 h, and `max_wall_hours` (default 56) fails a target that
+has not reached its hours by then, with its evidence. `model_workers_per_core`
+(default 1) puts more workers on each of `model`'s cores: three workers on one
+core measured 0.25 each for 6 minutes with no failure, but `model` has
+timing-based steps (see "Limits"), so a crowded core can produce a timeout that
+is not a defect.
+
+What was run of this, and what was not: the script on a stand-in fuzzer for
+every failure case; on the real targets for 2 to 11 minutes (one worker, two
+workers on two cores, three on one core, and a real libFuzzer out-of-memory
+forced with `-rss_limit_mb=300`, which stopped the target at its first
+segment); the workflow's own "run" and "evaluate" steps, extracted and run in a
+scratch checkout with a 90 CPU-second requirement (PASS; then FAIL for a failed
+segment, a planted artifact, 89 of 90 seconds, a missing summary). **The
+workflow itself has not been executed, and no segment longer than 200 s has
+been run.**
