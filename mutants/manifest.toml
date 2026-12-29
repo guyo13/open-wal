@@ -8491,10 +8491,17 @@ new = '''
 [[mutant]]
 id = "t1-copy-skips-a-record"
 origin = "kickoff-T1"
-description = "The catch-up chunk copy skips one record in a thousand."
+description = "The catch-up chunk copy skips one record in a thousand. T1 sees it at different points depending on timing: the proxy oracle's `ERR(Contiguity) from the primary` (6 runs of 6 in the sandbox on d8c140e); on the hosted CI runner the test's own wait on the proxy's last record panicked first (catchup.rs, `r.proxy.last().last_record.unwrap()`: no record had been forwarded); the seed file recorded `the session ended mid-catch-up` at 1e197db."
 package = "open-wal-replica"
 command = "cargo test -p open-wal-replica --test catchup t1_overflow"
-expect = "ERR(Contiguity) from the primary"
+expect = [
+    "---- t1_overflow_falls_back_in_session_and_cuts_over stdout ----",
+]
+expect_any = [
+    "ERR(Contiguity) from the primary",
+    "the session ended mid-catch-up",
+    "called `Option::unwrap()` on a `None` value",
+]
 watch = ["crates/open-wal-replica/tests/catchup.rs"]
 
 [[mutant.edit]]
