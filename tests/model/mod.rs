@@ -52,7 +52,27 @@ pub enum Op {
     /// Clean restart: commit the staged tail, drop, then reopen. Exercises D7
     /// idempotence (nothing should change across a no-mutation reopen).
     Reopen,
+    /// Kickoff Q2 (C14): **tear the last batch and salvage.** The staged
+    /// records are written through the real writer as one batch that the model
+    /// treats as **never acknowledged** (its commit is not recorded by the
+    /// oracle). The handle is dropped and one record of that batch in the
+    /// active segment is damaged (`record` selects it, `start`/`len` the bytes
+    /// flipped inside its frame). Then a strict `open`:
+    ///
+    /// - `TornMidLog` (a later record of the batch is intact): salvage with the
+    ///   floor at the oracle's committed watermark from before the batch. The
+    ///   log must end exactly before the damaged record, and no record at or
+    ///   above the cut may ever be seen again.
+    /// - anything else (the damaged record was the batch's last in the
+    ///   segment: a torn tail; or nothing could be damaged): the semantics of
+    ///   [`Op::CrashAndRecover`], loss allowed only in that last batch.
+    TearLastBatchAndSalvage { record: u16, start: u16, len: u16 },
 }
+
+/// How often [`Op::TearLastBatchAndSalvage`] ended in an accepted salvage, and
+/// how often it degraded (process-wide; for anti-vacuity checks in tests).
+pub static SALVAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TEAR_DEGRADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pure in-memory model of the durable contract — independent of the WAL.
 struct Oracle {
@@ -71,6 +91,10 @@ struct Oracle {
     /// Highest `up_to` ever passed to `checkpoint` — bounds how far a prefix may
     /// legitimately have been reclaimed (D8).
     max_ckpt_up_to: u64,
+    /// Records a salvage removed (`lsn → old payload`, every LSN at or above a
+    /// cut). None of them may be seen again above the committed watermark
+    /// (G7 / D10).
+    ghosts: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Oracle {
@@ -82,6 +106,7 @@ impl Oracle {
             durable_lsn: 0,
             next_lsn: 1,
             max_ckpt_up_to: 0,
+            ghosts: BTreeMap::new(),
         }
     }
 
@@ -161,6 +186,114 @@ pub fn run(cfg: WalConfig, ops: &[Op]) {
                 prev_report = Some(r);
                 dirty = false;
             }
+            Op::TearLastBatchAndSalvage { record, start, len } => {
+                // The batch goes through the real writer, but the oracle does
+                // not record the commit: it is never acknowledged.
+                let batch: Vec<(u64, Vec<u8>)> = std::mem::take(&mut oracle.staged);
+                let watermark = oracle.durable_lsn;
+                {
+                    let w = wal.as_mut().expect("live handle");
+                    let returned = w.commit().expect("commit of the batch to tear").0;
+                    let want = batch.last().map_or(watermark, |(l, _)| *l);
+                    assert_eq!(returned, want, "commit watermark of the batch to tear");
+                }
+                drop(wal.take());
+                if !batch.is_empty() {
+                    dirty = true;
+                }
+                oracle.next_lsn = watermark + 1;
+
+                // Damage one record of the batch in the active segment.
+                let torn = tear(path, watermark, *record, *start, *len);
+
+                let (w, r) = match Wal::open(path, cfg) {
+                    Err(open_wal::WalError::TornMidLog { segment, offset }) => {
+                        let t = torn.expect("TornMidLog without any damage");
+                        assert_eq!(
+                            (segment.0, offset),
+                            (t.segment, t.offset),
+                            "TornMidLog must name the damaged record"
+                        );
+                        assert!(
+                            !t.last,
+                            "D4: damage in the last record of the log is a torn tail"
+                        );
+                        let request = open_wal::Salvage {
+                            segment,
+                            offset,
+                            acknowledged_floor: Lsn(watermark),
+                        };
+                        let (w, r) = match Wal::options().salvage(request).open(path, cfg) {
+                            Ok(ok) => ok,
+                            // A frame inside the damaged record's own bytes can
+                            // make the scan refuse (a documented limit, in the
+                            // safe direction). Accepted only if the bytes show
+                            // it; the log then stays in its fatal state, so
+                            // the script ends here.
+                            Err(open_wal::WalError::SalvageRefused { reason, .. })
+                                if t.frame_inside(path, cfg, &reason) =>
+                            {
+                                return;
+                            }
+                            Err(e) => panic!(
+                                "salvage of a batch torn at LSN {} (floor {watermark}) failed: {e:?}",
+                                t.lsn
+                            ),
+                        };
+                        assert_eq!(
+                            r.durable_lsn.0,
+                            t.lsn - 1,
+                            "G5: the log must end exactly before the first damaged record"
+                        );
+                        assert!(
+                            matches!(
+                                r.tail_state,
+                                open_wal::TailState::Salvaged { segment_base, offset: o, first_dropped, .. }
+                                    if (segment_base, o, first_dropped.0) == (segment, offset, t.lsn)
+                            ),
+                            "G8: a salvage must report Salvaged at the cut, got {:?}",
+                            r.tail_state
+                        );
+                        let (w, r) =
+                            check_recovered(w, r, &mut oracle, prev_report, dirty, Some(&batch));
+                        // Nothing at or above the cut is ever seen again.
+                        for (lsn, payload) in &batch {
+                            if *lsn >= t.lsn {
+                                oracle.ghosts.insert(*lsn, payload.clone());
+                            }
+                        }
+                        // G9: the next open is clean and changes nothing.
+                        drop(w);
+                        let (w, r2) = recover_and_check(path, cfg, &mut oracle, Some(r), false);
+                        assert_eq!(
+                            r2.tail_state,
+                            open_wal::TailState::Clean,
+                            "G9: the open after a salvage must be Clean"
+                        );
+                        SALVAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (w, r2)
+                    }
+                    Ok((w, r)) => {
+                        // Crash-and-recover semantics: loss only in the batch.
+                        let want = match &torn {
+                            // A torn tail at the damaged record (D4).
+                            Some(t) => t.lsn - 1,
+                            // Process-crash model: the whole batch is there.
+                            None => batch.last().map_or(watermark, |(l, _)| *l),
+                        };
+                        assert_eq!(
+                            r.durable_lsn.0, want,
+                            "tear without TornMidLog: durable_lsn"
+                        );
+                        TEAR_DEGRADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        check_recovered(w, r, &mut oracle, prev_report, dirty, Some(&batch))
+                    }
+                    Err(e) => panic!("strict open after tearing the last batch: {e:?}"),
+                };
+                wal = Some(w);
+                prev_report = Some(r);
+                dirty = false;
+            }
             Op::Reopen => {
                 // Clean: commit the staged tail first, then drop + reopen.
                 {
@@ -216,7 +349,21 @@ fn recover_and_check(
     dirty: bool,
 ) -> (Wal, RecoveryReport) {
     let (wal, report) = Wal::open(path, cfg).expect("reopen");
+    check_recovered(wal, report, oracle, prev_report, dirty, None)
+}
 
+/// The envelope checks of [`recover_and_check`], on a handle that is already
+/// open. `unacked`: the batch a tear op wrote through the writer without
+/// acknowledging it (`None` for every other recovery); records above the
+/// committed watermark are then expected to be exactly a prefix of it.
+fn check_recovered(
+    wal: Wal,
+    report: RecoveryReport,
+    oracle: &mut Oracle,
+    prev_report: Option<RecoveryReport>,
+    dirty: bool,
+    unacked: Option<&[(u64, Vec<u8>)]>,
+) -> (Wal, RecoveryReport) {
     // ---- Monotonicity + D7 idempotence (across reopens) ----
     if let Some(prev) = prev_report {
         assert!(
@@ -335,6 +482,32 @@ fn recover_and_check(
         }
     }
 
+    // ---- Kickoff Q2: records above the committed watermark ----
+    for (lsn, payload) in &replay {
+        if *lsn <= committed_watermark {
+            continue;
+        }
+        match unacked {
+            // After a tear op: only records of the unacknowledged batch, as
+            // they were appended (loss is allowed in that batch, invention is
+            // not).
+            Some(batch) => {
+                let want = batch.iter().find(|(l, _)| l == lsn).unwrap_or_else(|| {
+                    panic!("D6/D10: record {lsn} above the watermark is not of the torn batch")
+                });
+                assert_eq!(
+                    payload, &want.1,
+                    "D6: unacknowledged record {lsn} not byte-identical"
+                );
+            }
+            // Any other recovery: nothing a salvage removed may come back.
+            None => assert!(
+                !oracle.ghosts.contains_key(lsn),
+                "G7/D10: record {lsn}, at or above a salvage cut, was seen again"
+            ),
+        }
+    }
+
     // ---- §15.4: a reader below the oldest available LSN is a fatal gap ----
     if report.oldest_lsn.0 > 1 {
         assert!(
@@ -380,6 +553,20 @@ fn live_probe(wal: &Wal, oracle: &Oracle) {
 
     if oracle.durable_lsn == 0 {
         assert!(replay.is_empty(), "nothing committed ⇒ empty live replay");
+        return;
+    }
+
+    // Kickoff Q2: after a tear op the active segment can hold no record (the
+    // cut, or the torn tail, was its first record). A checkpoint up to
+    // `durable_lsn` may then reclaim every sealed segment, which leaves an
+    // empty visible suffix. Legal only if a checkpoint authorized all of it
+    // AND the handle itself says nothing is retained below the active
+    // segment (`oldest_lsn = durable_lsn + 1`): a reader that merely yields
+    // nothing while records are still retained is a bug, not this state.
+    if replay.is_empty()
+        && oracle.max_ckpt_up_to >= oracle.durable_lsn
+        && wal.oldest_lsn().0 == oracle.durable_lsn + 1
+    {
         return;
     }
 
@@ -429,4 +616,103 @@ fn lookup(replay: &[(u64, Vec<u8>)], lsn: u64) -> Option<&[u8]> {
         .iter()
         .find(|(l, _)| *l == lsn)
         .map(|(_, p)| p.as_slice())
+}
+
+/// Where [`tear`] damaged the log.
+struct Torn {
+    /// Base LSN of the active segment.
+    segment: u64,
+    /// Offset and frame length of the damaged record, and its LSN.
+    offset: u64,
+    framed: u64,
+    lsn: u64,
+    /// Whether it is the last record of the segment (damage ⇒ a torn tail).
+    last: bool,
+}
+
+impl Torn {
+    /// Whether a refusal names a CRC-valid frame that really sits strictly
+    /// inside the damaged record's bytes (checked from the file).
+    fn frame_inside(&self, dir: &Path, cfg: WalConfig, reason: &open_wal::SalvageRefusal) -> bool {
+        let at = match reason {
+            open_wal::SalvageRefusal::AcknowledgedDataFollows { offset, .. }
+            | open_wal::SalvageRefusal::NoBatchInformation { offset, .. } => *offset,
+            _ => return false,
+        };
+        if at <= self.offset || at >= self.offset + self.framed {
+            return false;
+        }
+        let img =
+            std::fs::read(dir.join(format!("{:020}.wal", self.segment))).expect("read segment");
+        let p = at as usize;
+        let Some(h) = img.get(p..) else { return false };
+        if h.len() < 20 {
+            return false;
+        }
+        let length = u32::from_le_bytes(h[4..8].try_into().unwrap());
+        let framed = (20 + length as usize).div_ceil(8) * 8;
+        length <= cfg.max_record_size
+            && framed <= h.len()
+            && h[16] == 1
+            && open_wal::crc32c(&h[4..framed]) == u32::from_le_bytes(h[0..4].try_into().unwrap())
+    }
+}
+
+/// The fault injector of [`Op::TearLastBatchAndSalvage`]: in the active
+/// (highest-base) segment, pick one record with an LSN above `watermark` and
+/// flip `1..` bytes inside its frame. Walks the frames by their `length`
+/// fields (spec §5.3; the real writer has just written them). `None` if the
+/// active segment holds no record above the watermark.
+fn tear(dir: &Path, watermark: u64, record: u16, start: u16, len: u16) -> Option<Torn> {
+    use std::os::unix::fs::FileExt;
+    let mut bases: Vec<u64> = std::fs::read_dir(dir)
+        .expect("read_dir")
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let digits = name.strip_suffix(".wal")?;
+            (digits.len() == 20).then(|| digits.parse().ok())?
+        })
+        .collect();
+    bases.sort_unstable();
+    let segment = *bases.last()?;
+    let path = dir.join(format!("{segment:020}.wal"));
+    let img = std::fs::read(&path).expect("read the active segment");
+
+    // (offset, framed, lsn) of every record above the watermark.
+    let mut recs: Vec<(usize, usize, u64)> = Vec::new();
+    let mut p = 64;
+    while p + 20 <= img.len() && img[p + 16] == 1 {
+        let length = u32::from_le_bytes(img[p + 4..p + 8].try_into().unwrap()) as usize;
+        let lsn = u64::from_le_bytes(img[p + 8..p + 16].try_into().unwrap());
+        let framed = (20 + length).div_ceil(8) * 8;
+        if p + framed > img.len() {
+            break;
+        }
+        if lsn > watermark {
+            recs.push((p, framed, lsn));
+        }
+        p += framed;
+    }
+    if recs.is_empty() {
+        return None;
+    }
+    let v = usize::from(record) % recs.len();
+    let (off, framed, lsn) = recs[v];
+    let a = usize::from(start) % framed;
+    let b = (a + 1 + usize::from(len) % framed).min(framed);
+    let flipped: Vec<u8> = img[off + a..off + b].iter().map(|x| x ^ 0xFF).collect();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the active segment");
+    file.write_all_at(&flipped, (off + a) as u64)
+        .expect("damage the record");
+    Some(Torn {
+        segment,
+        offset: off as u64,
+        framed: framed as u64,
+        lsn,
+        last: v == recs.len() - 1,
+    })
 }

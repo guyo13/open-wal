@@ -49,9 +49,28 @@
 use std::fs::File;
 
 use crate::Lsn;
-use crate::error::{Result, WalError};
+use crate::error::{Result, SalvageRefusal, WalError};
+use crate::record::{self, BATCH_INDEX_NONE, BATCH_INDEX_SATURATED};
 use crate::segment::{self, HEADER_SIZE, ScanOutcome};
 use crate::wal::TailState;
+
+/// The coordinates of a salvage request (§8.2 step 5a): the `segment` and
+/// `offset` of the `TornMidLog` a strict `open` returned. The request's floor
+/// is not recovery's business; `open` applies it (§8.1.1 step 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SalvageAt {
+    pub(crate) segment: Lsn,
+    pub(crate) offset: u64,
+}
+
+/// Scan budget of the coverage scan (§8.2 step 5a): the number of windows
+/// that may fail to hit at their first offset. The ninth refuses the salvage
+/// with [`SalvageRefusal::TooDamaged`].
+pub(crate) const SALVAGE_BUDGET: u32 = 8;
+
+/// The smallest framed record: a 20-byte header and an empty payload, padded
+/// to 8 (§5.3).
+const MIN_FRAME: u64 = 24;
 
 /// Result of recovering one segment's record run (§8.2).
 #[derive(Debug)]
@@ -76,6 +95,10 @@ struct RecoverCtx {
     is_active: bool,
     segment_size: u64,
     max_record_size: u32,
+    /// The salvage request's coordinates, if this `open` carries one (v7.3).
+    /// Consulted in exactly one place: [`classify`], after the unchanged
+    /// forward scan has decided `TornMidLog` in the active segment.
+    salvage: Option<SalvageAt>,
 }
 
 /// Recover the record run of one segment (§8.2): [`scan_segment`] (the
@@ -93,7 +116,37 @@ pub(crate) fn recover_segment(
     segment_size: u64,
     max_record_size: u32,
 ) -> Result<SegmentRecovery> {
-    let seg = scan_segment(file, base_lsn, is_active, segment_size, max_record_size)?;
+    recover_segment_with(
+        file,
+        base_lsn,
+        is_active,
+        segment_size,
+        max_record_size,
+        None,
+    )
+}
+
+/// [`recover_segment`] with a salvage request's coordinates (§8.2 step 5a).
+/// On an accepted cut the returned state is `Salvaged` and `[X, segment_size)`
+/// has been zeroed; **no evidence file is written here** (that is `open`'s
+/// step 6b), so this form is for the differential tester only.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn recover_segment_with(
+    file: &File,
+    base_lsn: Lsn,
+    is_active: bool,
+    segment_size: u64,
+    max_record_size: u32,
+    salvage: Option<SalvageAt>,
+) -> Result<SegmentRecovery> {
+    let seg = scan_segment(
+        file,
+        base_lsn,
+        is_active,
+        segment_size,
+        max_record_size,
+        salvage,
+    )?;
     if is_active {
         zero_tail(file, &seg, segment_size)?;
     }
@@ -126,12 +179,14 @@ pub(crate) fn scan_segment(
     is_active: bool,
     segment_size: u64,
     max_record_size: u32,
+    salvage: Option<SalvageAt>,
 ) -> Result<SegmentRecovery> {
     let ctx = RecoverCtx {
         base_lsn,
         is_active,
         segment_size,
         max_record_size,
+        salvage,
     };
     let mut buf = Vec::new();
     let mut offset = HEADER_SIZE;
@@ -299,6 +354,17 @@ fn classify(
     }
 
     if forward_scan_finds_valid(file, ctx, x, expected, buf)? {
+        // §8.2 step 5a (v7.3): this is the state the default classifies as
+        // `TornMidLog { segment, offset: x }`. A salvage request that names
+        // exactly these coordinates replaces the error by the coverage scan's
+        // verdict; any other request, and no request, leaves it as it is.
+        let here = SalvageAt {
+            segment: ctx.base_lsn,
+            offset: x,
+        };
+        if ctx.salvage == Some(here) {
+            return coverage_scan(file, ctx, x, expected, last_valid, buf);
+        }
         // A genuine, acknowledged record exists after the gap: truncating would
         // silently drop it (D5). Fatal and loud, never silent truncation.
         return Err(WalError::TornMidLog {
@@ -318,6 +384,282 @@ fn classify(
             offset: x,
         },
     })
+}
+
+/// What the coverage scan needs to know about a record it has just decoded.
+#[derive(Clone, Copy)]
+struct Seen {
+    lsn: Lsn,
+    framed: u64,
+    batch_index: u16,
+}
+
+/// The coverage scan of a salvage (§8.2 step 5a; v7.3). **Read-only.**
+///
+/// Called when the active segment's scan found an invalid record at `x` where
+/// it expected LSN `e`, the unchanged forward scan found a valid record with
+/// `lsn >= e`, and the salvage request names `(segment, x)`. It reads
+/// `[x + 8, segment_size)` and decides whether everything intact after the
+/// damage belongs to the commit batch that contains `e`:
+///
+/// - **refuse** ([`WalError::SalvageRefused`]) if an intact, plausible record
+///   of a **later batch** follows (`batch_first > e`: the damaged record had
+///   been synced before that batch was written), if an intact plausible record
+///   carries no usable batch index, or if the tail holds more unparseable
+///   stretches than [`SALVAGE_BUDGET`];
+/// - **accept** otherwise: the result is "cut at `x`", `durable_lsn = e - 1`,
+///   reported as [`TailState::Salvaged`] (`evidence_seq` is filled in by
+///   `open`, which also writes the evidence file before the zeros).
+///
+/// Position `y` starts at `x + 8` and only moves forward:
+///
+/// 1. find the first non-zero byte at or after `y`; none ⇒ accept. Back off
+///    to `round_down_8(that − 16)` if that is beyond `y` (byte 16 of a record
+///    is `rec_type = 1`, so a record owning the byte starts at most 16 bytes
+///    before it). A zero header ends nothing;
+/// 2. window: decode at `y, y + 8, …` up to `y + max_record_size + 28` and
+///    below `segment_size`; the first valid, **plausible** record is the hit;
+/// 3. no hit, or a hit that is not at `y`: one unit of the budget; the ninth
+///    refuses. No hit ⇒ `y` = the first offset the window did not try;
+/// 4. walk from the hit while each next offset holds a valid, plausible
+///    record with the next LSN, judging every record walked; then `y` = the
+///    offset where the walk stopped (not 8 past it).
+///
+/// The LSN bounds of "plausible" depend on `e`, `x` and the offset only; they
+/// are never changed by what the scan has found (an embedded frame must not
+/// hide the real records behind it).
+///
+/// Bounded for any input (D11): at most `SALVAGE_BUDGET + 1` charged windows,
+/// every other step advances `y` by at least one record, zeros are skipped
+/// once, and the only buffers are `buf` (one record) and one fixed chunk.
+fn coverage_scan(
+    file: &File,
+    ctx: &RecoverCtx,
+    x: u64,
+    e: Lsn,
+    last_valid: Lsn,
+    buf: &mut Vec<u8>,
+) -> Result<SegmentRecovery> {
+    let refuse = |reason| WalError::SalvageRefused {
+        segment: ctx.base_lsn,
+        offset: x,
+        reason,
+    };
+    let window = scan_bound(ctx.max_record_size);
+    let mut zeros = ZeroSkipper::new();
+    let mut y = x.saturating_add(8);
+    let mut units = 0u32;
+    let mut valid_dropped = 0u64;
+    let mut last_valid_dropped = last_valid;
+
+    // Step 1: skip zeros. They prove nothing about what follows; with none
+    // left, the scan has covered the segment and accepts.
+    while let Some(nz) = zeros.first_nonzero(file, y, ctx.segment_size)? {
+        y = y.max(nz.saturating_sub(16) & !7);
+
+        // Step 2: the window.
+        let end = y.saturating_add(window);
+        let mut p = y;
+        let mut hit = None;
+        while p <= end && p < ctx.segment_size {
+            if let Some(seen) = plausible_record_at(file, ctx, x, e, p, buf)? {
+                hit = Some(seen);
+                break;
+            }
+            p += 8;
+        }
+
+        // Step 3: the budget.
+        if hit.is_none() || p != y {
+            units += 1;
+            #[cfg(feature = "fuzzing")]
+            {
+                salvage_probe::record(units);
+                assert!(
+                    units <= SALVAGE_BUDGET + 1,
+                    "coverage scan charged {units} units, budget {SALVAGE_BUDGET}"
+                );
+            }
+            if units > SALVAGE_BUDGET {
+                return Err(refuse(SalvageRefusal::TooDamaged));
+            }
+        }
+        let Some(mut q) = hit else {
+            // `p` is the first 8-aligned offset the window did not try.
+            y = p;
+            continue;
+        };
+
+        // Step 4: walk, judging each record.
+        loop {
+            match q.batch_index {
+                BATCH_INDEX_NONE => {
+                    return Err(refuse(SalvageRefusal::NoBatchInformation {
+                        lsn: q.lsn,
+                        offset: p,
+                    }));
+                }
+                BATCH_INDEX_SATURATED => {
+                    // batch_first(Q) <= lsn(Q) - 65534: decides only if that
+                    // bound is itself <= e.
+                    if q.lsn.0.saturating_sub(u64::from(BATCH_INDEX_SATURATED) - 1) > e.0 {
+                        return Err(refuse(SalvageRefusal::NoBatchInformation {
+                            lsn: q.lsn,
+                            offset: p,
+                        }));
+                    }
+                }
+                n => {
+                    let batch_first = q.lsn.0.saturating_sub(u64::from(n) - 1);
+                    if batch_first > e.0 {
+                        return Err(refuse(SalvageRefusal::AcknowledgedDataFollows {
+                            lsn: q.lsn,
+                            offset: p,
+                        }));
+                    }
+                }
+            }
+            valid_dropped = valid_dropped.saturating_add(1);
+            // The *highest* intact LSN removed, not the last one counted: a
+            // plausible frame inside a payload can be counted before a real
+            // record with a lower LSN.
+            last_valid_dropped = last_valid_dropped.max(q.lsn);
+
+            // The walk stops at `p`: resume there, not 8 past it.
+            p = p.saturating_add(q.framed);
+            y = p;
+            // A `u64::MAX` record was judged like any other; no LSN follows.
+            let Some(next) = q.lsn.checked_next() else {
+                break;
+            };
+            match plausible_record_at(file, ctx, x, e, p, buf)? {
+                Some(seen) if seen.lsn == next => q = seen,
+                _ => break,
+            }
+        }
+    }
+
+    Ok(SegmentRecovery {
+        max_lsn: last_valid,
+        write_offset: x,
+        tail_state: TailState::Salvaged {
+            segment_base: ctx.base_lsn,
+            offset: x,
+            first_dropped: e,
+            last_valid_dropped,
+            valid_dropped,
+            // Assigned by `open` (§8.1.1 step 5), which knows the directory.
+            evidence_seq: 0,
+        },
+    })
+}
+
+/// The record at offset `p`, if it is valid **and plausible at `p`** (§8.2
+/// step 5a): `e + ceil((p − x) / F) <= lsn <= e + (p − x) / 24`, with `F` the
+/// largest frame and 24 the smallest, in saturating arithmetic. The record at
+/// `x` is `e` and LSNs are dense, so every real record of this log passes; a
+/// valid frame that does not is a frame inside a payload or a foreign record,
+/// and is treated as bytes (`None`).
+fn plausible_record_at(
+    file: &File,
+    ctx: &RecoverCtx,
+    x: u64,
+    e: Lsn,
+    p: u64,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Seen>> {
+    let ScanOutcome::Record {
+        lsn, framed_len, ..
+    } = segment::read_record_at(file, p, ctx.segment_size, ctx.max_record_size, buf)?
+    else {
+        return Ok(None);
+    };
+    let largest = record::framed_size_u64(u64::from(ctx.max_record_size));
+    let d = p.saturating_sub(x);
+    let lo = e.0.saturating_add(d.div_ceil(largest));
+    let hi = e.0.saturating_add(d / MIN_FRAME);
+    if lsn.0 < lo || lsn.0 > hi {
+        return Ok(None);
+    }
+    Ok(Some(Seen {
+        lsn,
+        framed: framed_len as u64,
+        batch_index: record::batch_index(buf),
+    }))
+}
+
+/// Step 1 of the coverage scan: the first non-zero byte at or after an offset,
+/// with one reusable chunk. A short probe first, so that the common case (the
+/// next byte is not zero) costs a small read; bytes past the physical end of a
+/// short file count as zero.
+struct ZeroSkipper {
+    chunk: Vec<u8>,
+}
+
+impl ZeroSkipper {
+    const PROBE: usize = 64;
+    const CHUNK: usize = 64 * 1024;
+
+    fn new() -> Self {
+        ZeroSkipper {
+            chunk: vec![0u8; Self::CHUNK],
+        }
+    }
+
+    fn first_nonzero(
+        &mut self,
+        file: &File,
+        from: u64,
+        segment_size: u64,
+    ) -> std::io::Result<Option<u64>> {
+        use std::os::unix::fs::FileExt;
+        let mut off = from;
+        let mut step = Self::PROBE;
+        while off < segment_size {
+            let want = std::cmp::min(step as u64, segment_size - off) as usize;
+            let n = match file.read_at(&mut self.chunk[..want], off) {
+                Ok(0) => return Ok(None),
+                Ok(n) => n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(i) = self.chunk[..n].iter().position(|&b| b != 0) {
+                return Ok(Some(off + i as u64));
+            }
+            off += n as u64;
+            step = Self::CHUNK;
+        }
+        Ok(None)
+    }
+}
+
+/// Thread-local instrumentation of the coverage scan's budget, compiled in only
+/// under the `fuzzing` feature: the largest number of charged units one scan
+/// reached since the last reset. The in-loop `assert!` in [`coverage_scan`] is
+/// the tripwire (on the production loop); this is the harness-readable value.
+#[cfg(feature = "fuzzing")]
+pub(crate) mod salvage_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PEAK: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        PEAK.with(|p| p.set(0));
+    }
+
+    pub(crate) fn peak() -> u32 {
+        PEAK.with(Cell::get)
+    }
+
+    pub(crate) fn record(units: u32) {
+        PEAK.with(|p| {
+            if units > p.get() {
+                p.set(units);
+            }
+        });
+    }
 }
 
 /// Bounded forward scan (§8.2 step 5): from `x + 8`, step forward in 8-byte

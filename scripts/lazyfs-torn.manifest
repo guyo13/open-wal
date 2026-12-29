@@ -6,24 +6,24 @@
 # case that prints no verdict, on any INCONCLUSIVE, and on any case the test
 # binary knows that is missing here (or the reverse).
 #
-# UNDECIDED(F3:<class>) is NOT a pass. It pins an open contract question (audit
-# F3: D9 against D5) so that the job goes red the day the behaviour changes; on
-# that day the entry is changed in the same change that decides it. A case
-# listed as UNDECIDED(F3:...) is not coverage of the invariant it names.
-#
 # No case is listed as VIOLATION(F2) any more: audit F2 (D10 / D6) was fixed and
 # those entries are PASS. The script still accepts the verdict keyword, and a
 # case that reports it is a mismatch against this file.
 #
-# UNDECIDED(F3:<class>) carries what `open` did in the F3 state: the WalError
-# variant, or `Ok`. `TornMidLog` is the behaviour observed when this was
-# written. It is an observation, not an endorsement.
+# The cases about audit F3's state (a torn record with an intact record of the
+# same write inside the scan bound) are PASS only if BOTH results hold, and the
+# detail of the verdict line names both: a strict `open` fails with
+# `TornMidLog` (`strict=Err(TornMidLog ...)`), and an `open` with a salvage
+# request built from that error and a floor equal to the number of acknowledged
+# records is accepted (`salvage=Ok(... Salvaged ...)`), kickoff Q2 Part C. The
+# strict result is unchanged behaviour (D5); a PASS here does not say that a
+# strict `open` recovers that state.
 #
 # Never write INCONCLUSIVE or FAIL here.
 
 op-prefix                          PASS
 op-f2-first-block-lost             PASS
-op-f3-middle-block-lost            UNDECIDED(F3:TornMidLog)
+op-f3-middle-block-lost            PASS
 op-hole-beyond-scan-bound          PASS
 op-f2-after-recovery-new-process   PASS
 seq-prefix                         PASS
@@ -33,3 +33,9 @@ seq-f2b-torn-zeroing               PASS
 op-f2b-torn-zeroing-first-block    PASS
 op-f2-zeroing-survives-power-loss    PASS
 op-hole-zeroing-survives-power-loss  PASS
+op-f3-two-blocks-lost                       PASS
+op-f3-header-at-x-partly-persisted          PASS
+op-f3-hole-beyond-scan-bound-in-last-write  PASS
+seq-salvage-torn-zeroing-first-chunk        PASS
+seq-salvage-torn-zeroing-later-chunk        PASS
+op-f3-salvage-survives-power-loss           PASS

@@ -13,7 +13,7 @@
 //! | 8 | 8 | `lsn` | `u64` |
 //! | 16 | 1 | `rec_type` | `1` = Full; `0` = zero (never a real record; the sentinel is an **all-zero header**, not `rec_type == 0` alone — §8.2 step 1); `2..` reserved |
 //! | 17 | 1 | `rflags` | reserved, 0 |
-//! | 18 | 2 | `reserved` | 0 |
+//! | 18 | 2 | `batch_index` | `u16` LE: the record's position in its commit batch (`0` = not recorded, `1..=65534` = exact, `65535` = the 65535th or later). Written by `append`, covered by the CRC, **not read by [`decode`]** (§5.3, v7.3) |
 //! | 20 | `length` | `payload` | opaque caller bytes |
 //! | 20+`length` | `pad` | `padding` | zeros to the next 8-byte boundary |
 //!
@@ -45,6 +45,14 @@ const REC_TYPE_SENTINEL: u8 = 0;
 const LEN_OFF: usize = 4;
 const LSN_OFF: usize = 8;
 const REC_TYPE_OFF: usize = 16;
+const BATCH_INDEX_OFF: usize = 18;
+
+/// `batch_index` value for "not recorded" (§5.3): every record written before
+/// the index existed, and every record built without one.
+pub(crate) const BATCH_INDEX_NONE: u16 = 0;
+
+/// `batch_index` value for "the 65535th record of its batch, or later" (§5.3).
+pub(crate) const BATCH_INDEX_SATURATED: u16 = u16::MAX;
 const PAYLOAD_OFF: usize = RECORD_HEADER_SIZE;
 
 /// Reusable source of zero padding bytes (`pad` is always `0..=7`).
@@ -132,17 +140,33 @@ pub(crate) enum DecodeError {
     UnknownRecType,
 }
 
-/// Encode one framed record for `lsn`/`payload`, appending it to `buf`, and
-/// return the framed byte count.
+/// Encode one framed record for `lsn`/`payload` **without a batch index**
+/// (`batch_index = 0`, "not recorded"), appending it to `buf`, and return the
+/// framed byte count. See [`encode_indexed_into`]; this is the form the test
+/// and fuzz generators use, and the bytes it produces are those of a record
+/// written before the index existed.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn encode_into(buf: &mut Vec<u8>, lsn: Lsn, payload: &[u8]) -> usize {
+    encode_indexed_into(buf, lsn, BATCH_INDEX_NONE, payload)
+}
+
+/// Encode one framed record for `lsn`/`payload` with the given `batch_index`
+/// (§5.3), appending it to `buf`, and return the framed byte count.
 ///
 /// Appending to a reused `Vec` keeps the steady-state hot path allocation-free
 /// (M2's `append` reuses a staging buffer). This is pure memory: no I/O, no
-/// segment logic.
+/// segment logic. The record is laid down once and its CRC computed once: the
+/// index is part of the header when the CRC runs, never patched in afterwards.
 ///
 /// The caller is responsible for the `max_record_size` precondition; since
 /// `max_record_size` is a `u32`, a validated payload always fits the `length`
 /// field. The `debug_assert!` documents that contract.
-pub(crate) fn encode_into(buf: &mut Vec<u8>, lsn: Lsn, payload: &[u8]) -> usize {
+pub(crate) fn encode_indexed_into(
+    buf: &mut Vec<u8>,
+    lsn: Lsn,
+    batch_index: u16,
+    payload: &[u8],
+) -> usize {
     debug_assert!(
         payload.len() <= u32::MAX as usize,
         "payload length must fit u32 (caller enforces max_record_size)"
@@ -162,7 +186,8 @@ pub(crate) fn encode_into(buf: &mut Vec<u8>, lsn: Lsn, payload: &[u8]) -> usize 
     buf.extend_from_slice(&lsn.0.to_le_bytes());
     buf.push(REC_TYPE_FULL);
     buf.push(0); // rflags (reserved, MUST be 0)
-    buf.extend_from_slice(&[0u8; 2]); // reserved (MUST be 0)
+    debug_assert_eq!(buf.len() - start, BATCH_INDEX_OFF);
+    buf.extend_from_slice(&batch_index.to_le_bytes()); // batch_index (§5.3)
     debug_assert_eq!(buf.len() - start, RECORD_HEADER_SIZE);
     buf.extend_from_slice(payload);
     buf.extend_from_slice(&ZERO_PAD[..pad]);
@@ -176,6 +201,16 @@ pub(crate) fn encode_into(buf: &mut Vec<u8>, lsn: Lsn, payload: &[u8]) -> usize 
     buf[start..start + LEN_OFF].copy_from_slice(&crc.to_le_bytes());
 
     framed
+}
+
+/// The `batch_index` field (§5.3) of the framed record at the front of
+/// `frame`, which MUST hold at least a record header. [`decode`] does not read
+/// this field; only the opt-in salvage's coverage scan (§8.2 step 5a) and the
+/// test accessors do, and only on a frame [`decode`] has just validated (the
+/// CRC covers the field).
+pub(crate) fn batch_index(frame: &[u8]) -> u16 {
+    debug_assert!(frame.len() >= RECORD_HEADER_SIZE);
+    u16::from_le_bytes([frame[BATCH_INDEX_OFF], frame[BATCH_INDEX_OFF + 1]])
 }
 
 /// Read the `lsn` and total framed length of the record at the front of `buf`,

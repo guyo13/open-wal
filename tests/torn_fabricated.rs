@@ -88,7 +88,7 @@ fn written_log(dir: &Path, cfg: WalConfig, batch: u64) -> Plan {
     let end = (X + batch * FRAMED) as usize;
     assert_eq!(
         &img[SEG_HEADER as usize..end],
-        encode_run(1, COMMITTED + batch, PAYLOAD).as_slice(),
+        encode_run(1, COMMITTED + batch, PAYLOAD, &[1, COMMITTED + 1]).as_slice(),
         "fabrication assumption broken: the WAL's bytes differ from the spec encoding"
     );
     assert!(img[end..].iter().all(|&b| b == 0));

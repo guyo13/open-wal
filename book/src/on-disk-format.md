@@ -39,6 +39,11 @@ which wins on any disagreement.
   segment creation that a crash interrupted, set aside by recovery; the WAL
   never uses them again and you can delete them (see
   [Recovery](recovery.md#set-aside-files)).
+- After a [salvage](recovery.md#salvaging-a-diagnosed-tornmidlog) you will
+  see `<name>.wal.salvaged.<offset>.<n>` files (and, after an interrupted one,
+  `<name>.wal.salvaging`). They hold the bytes the salvage erased. The WAL
+  never uses them again and you can delete them (see
+  [Recovery](recovery.md#evidence-files)).
 
 ## Segments
 
@@ -62,7 +67,8 @@ Each record is framed as:
 | `length` | 4 | payload length in bytes |
 | `lsn` | 8 | the record's LSN |
 | `rec_type` | 1 | `1` = full record; other values reserved |
-| flags/reserved | 3 | must be zero |
+| `rflags` | 1 | reserved, must be zero |
+| `batch_index` | 2 | the record's position in its commit batch (see below) |
 | payload | `length` | your opaque bytes |
 | padding | 0–7 | zeros to the next 8-byte boundary |
 
@@ -84,6 +90,27 @@ Details that carry weight:
   *corrupt record*, not the end of the log; the distinction is what lets
   recovery tell a clean end from a single flipped byte in the middle of
   acknowledged data.
+- **`batch_index` is the record's position in its commit batch,** a
+  little-endian `u16` inside CRC coverage. The batch is everything appended
+  between one `commit` that returned `Ok` and the next (or since `open`).
+  - `0`: not recorded. Records written before the field existed carry it.
+  - `1` to `65534`: the record was the n-th record of its batch.
+  - `65535`: the 65535th record of its batch, or a later one.
+
+  The count belongs to the batch, not to the segment: when a batch is split
+  across segments, the records in the next segment continue it. It restarts at
+  1 after every `open`. For an exact index, the first LSN of the record's
+  batch is `lsn - (batch_index - 1)`.
+
+  **Nothing reads the field except the opt-in
+  [salvage](recovery.md#salvaging-a-diagnosed-tornmidlog).** Decoding,
+  recovery without a salvage request, and the reader ignore it, and so should
+  an external reader. It does **not** make a batch atomic: a batch can still
+  be partly durable (see [the durability model](durability-model.md)), and
+  nothing may treat a batch as a unit because of it. The format version is
+  unchanged: a version of the crate without the field reads these records as
+  any record and writes `0`, which the salvage reads as "no information" and
+  refuses.
 
 ## What a scan looks like
 

@@ -13,7 +13,7 @@
 # config or processes (LazyFS daemons are killed by their own pid, never by name).
 #
 # Each case prints exactly one line:
-#   TORN-VERDICT <case> PASS|VIOLATION(F2)|UNDECIDED(F3:<class>)|INCONCLUSIVE <detail>
+#   TORN-VERDICT <case> PASS|VIOLATION(F2)|INCONCLUSIVE <detail>
 # (`FAIL <detail>` for a contract failure that is not audit F2; no manifest
 # entry can match it.) The run FAILS on any verdict that differs from
 # `scripts/lazyfs-torn.manifest`, any case without a verdict line, any
@@ -153,10 +153,6 @@ cmd_run() {
   } > "${TORN_WORK}/report.md"
   log "report: ${TORN_WORK}/report.md"
 
-  log "================================================================"
-  log "An UNDECIDED(F3:...) line above is NOT a pass: it pins audit finding"
-  log "F3 (D9 vs D5), an open contract question, until the owner decides it."
-  log "================================================================"
   [ "$failures" -eq 0 ] || die "${failures} case(s) did not match the manifest (see above)"
   log "all $(manifest_cases | wc -l) cases match scripts/lazyfs-torn.manifest"
 }

@@ -37,6 +37,21 @@
 //! appending anything. Used by `scripts/m8/open-sync-presence.sh` (kickoff Q1-7)
 //! to trace a refused `open`.
 //!
+//! `WAL_SALVAGE=<segment>:<offset>:<floor>` (optional; unset by default; three
+//! decimal numbers) passes `Salvage { segment, offset, acknowledged_floor }` to
+//! `open` as `OpenOptions::salvage` (kickoff Q2, Part C). With it set the workload
+//! also prints the tail state `open` reported. If the coverage scan refuses the
+//! request (`SalvageRefused`), the workload prints the error and exits 10 without
+//! appending anything; a floor refusal (the request's floor or `WAL_ACK_FLOOR`)
+//! exits 9 as above. A value that does not parse exits 2. Used by
+//! `scripts/m8/open-sync-presence.sh` (kickoff Q2, test C5) to trace a salvaging
+//! `open` and a refused one.
+//!
+//! Exit codes: 0 done; 2 usage / unparseable `WAL_SALVAGE`; 7 a commit failed
+//! (handle poisoned); 9 `open` refused by the acknowledged floor; 10 `open`
+//! refused the salvage request; 101 any other `open` failure (a panic whose
+//! message is the error's `Debug` form).
+//!
 //! Payloads are the deterministic `rec-{lsn:016}` so the verifier can check
 //! byte-identity (D6), not just presence (D1).
 
@@ -44,7 +59,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
 
-use open_wal::{Lsn, Wal, WalConfig, WalError};
+use open_wal::{Lsn, Salvage, Wal, WalConfig, WalError};
 
 const SEGMENT_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_RECORD_SIZE: u32 = 4096;
@@ -132,6 +147,22 @@ impl Sink {
     }
 }
 
+/// `<segment>:<offset>:<floor>`, three decimal numbers.
+fn parse_salvage(v: &str) -> Option<Salvage> {
+    let mut parts = v.split(':');
+    let segment = parts.next()?.parse().ok()?;
+    let offset = parts.next()?.parse().ok()?;
+    let floor = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Salvage {
+        segment: Lsn(segment),
+        offset,
+        acknowledged_floor: Lsn(floor),
+    })
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
@@ -158,11 +189,33 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0u64);
-    let (mut wal, report) = match Wal::options()
-        .acknowledged_floor(Lsn(floor))
-        .open(Path::new(&dir), cfg)
-    {
-        Ok(opened) => opened,
+    // Optional salvage request (kickoff Q2). Unset ⇒ no request.
+    let salvage = std::env::var("WAL_SALVAGE").ok().map(|v| {
+        parse_salvage(&v).unwrap_or_else(|| {
+            eprintln!(
+                "[power-pull-workload] WAL_SALVAGE must be <segment>:<offset>:<floor> (decimal), got '{v}'"
+            );
+            std::process::exit(2);
+        })
+    });
+    let mut options = Wal::options().acknowledged_floor(Lsn(floor));
+    if let Some(request) = salvage {
+        options = options.salvage(request);
+    }
+    let (mut wal, report) = match options.open(Path::new(&dir), cfg) {
+        Ok(opened) => {
+            if salvage.is_some() {
+                eprintln!(
+                    "[power-pull-workload] open with a salvage request: durable_lsn={} tail_state={:?}",
+                    opened.1.durable_lsn.0, opened.1.tail_state
+                );
+            }
+            opened
+        }
+        Err(e @ WalError::SalvageRefused { .. }) => {
+            eprintln!("[power-pull-workload] open refused the salvage request: {e} ({e:?})");
+            std::process::exit(10);
+        }
         Err(e @ WalError::BelowAcknowledgedFloor { .. }) => {
             eprintln!("[power-pull-workload] open refused: {e} ({e:?})");
             std::process::exit(9);

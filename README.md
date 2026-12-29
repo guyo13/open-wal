@@ -111,6 +111,38 @@ match Wal::options().acknowledged_floor(acked).open(dir, config) {
 The WAL cannot check the floor, and an LSN returned by `append` is not
 acknowledged. See the book's "Getting started → The acknowledged floor".
 
+### Salvaging a diagnosed `TornMidLog`
+
+`open` is strict: an invalid record followed by valid ones in the active
+segment fails with `TornMidLog`. A commit batch that was never acknowledged
+and reached the disk with a middle part missing looks exactly like that. For
+that one state there is an opt-in, one-shot repair (spec v7.3; it uses a
+`batch_index` field in every record header, a format extension that awaits the
+owner's confirmation):
+
+```rust,ignore
+match Wal::open(dir, config) {
+    Err(WalError::TornMidLog { segment, offset }) => {
+        // An operator decision, taken now. `acked`: the highest LSN you know
+        // was acknowledged, read at this moment. Do not store the request.
+        let request = Salvage { segment, offset, acknowledged_floor: acked };
+        Wal::options().salvage(request).open(dir, config)
+    }
+    other => other,
+}
+```
+
+The request is accepted only if every intact record after the damage belongs
+to the commit batch that contains the damaged record, and the log would not
+end below the floor. `open` then copies the bytes it is about to erase to an
+evidence file (`<segment>.wal.salvaged.<offset>.<n>`), makes it durable, cuts
+the log at the damage and reports `TailState::Salvaged`. Otherwise it returns
+`SalvageRefused` or `BelowAcknowledgedFloor` and has written nothing.
+
+The WAL cannot know whether the damaged batch had been acknowledged: only the
+floor refuses that case, and a floor of `Lsn(0)` accepts it. Read the limits in
+the book's "Recovery → Salvaging a diagnosed `TornMidLog`" before using it.
+
 ## The durability model in 30 seconds
 
 The write path has two halves. `append` sequences and buffers a record in

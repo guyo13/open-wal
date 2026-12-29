@@ -31,11 +31,28 @@
 //! [`OpenOptions::acknowledged_floor`] makes `open` refuse, **before it writes
 //! anything**, a log that ends below an LSN the caller knows was acknowledged
 //! ([`WalError::BelowAcknowledgedFloor`]).
+//! **Spec v7.3 (second part; a format extension that awaits the owner's
+//! confirmation)** gives every record its position in its commit batch (the
+//! `batch_index` header field, §5.3: written by [`append`](Wal::append), read
+//! by nothing on the default paths, and not a promise of batch atomicity), and
+//! adds an opt-in, one-shot repair of one diagnosed [`WalError::TornMidLog`]:
+//! [`OpenOptions::salvage`] with a [`Salvage`] request. `open` stays strict
+//! without it. With it, `open` cuts the active segment at the damage only if
+//! every intact record after the damage belongs to the commit batch that
+//! contains the damaged record and the result is not below the request's
+//! floor; it first copies the bytes it erases to an evidence file, and reports
+//! [`TailState::Salvaged`]. Otherwise it returns [`WalError::SalvageRefused`]
+//! (see [`SalvageRefusal`]) or [`WalError::BelowAcknowledgedFloor`] and has
+//! written nothing. The WAL cannot know whether the damaged batch had been
+//! acknowledged; only the floor speaks to that. The limits are listed on
+//! [`OpenOptions::salvage`].
 
 // This is an embeddable library; every public item must be documented. With
 // CI's `clippy -D warnings`, an undocumented public item fails the build.
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod batch_index_tests;
 mod config;
 mod crc;
 mod error;
@@ -54,10 +71,10 @@ mod wal;
 
 pub use config::WalConfig;
 pub use crc::crc32c;
-pub use error::{Result, WalError};
+pub use error::{Result, SalvageRefusal, WalError};
 pub use lsn::Lsn;
 pub use observer::{DurabilityObserver, NullObserver};
-pub use options::OpenOptions;
+pub use options::{OpenOptions, Salvage};
 pub use reader::{Reader, ReaderPos};
 pub use wal::{RecoveryReport, TailState, Wal};
 
@@ -161,8 +178,32 @@ pub mod fuzzing {
     /// Generator helper: append one valid framed record for `lsn`/`payload` to
     /// `buf`, returning the framed byte count. Used to build dense, valid segment
     /// bodies for the public-path fuzzer.
+    ///
+    /// The record carries `batch_index = 0` ("not recorded", §5.3): the bytes
+    /// of a record written before the index existed.
     pub fn encode_record_into(buf: &mut Vec<u8>, lsn: u64, payload: &[u8]) -> usize {
         crate::record::encode_into(buf, Lsn(lsn), payload)
+    }
+
+    /// Generator helper: as [`encode_record_into`], with an explicit
+    /// `batch_index` (§5.3; any `u16`, including values no writer would
+    /// produce for this LSN).
+    pub fn encode_record_indexed_into(
+        buf: &mut Vec<u8>,
+        lsn: u64,
+        batch_index: u16,
+        payload: &[u8],
+    ) -> usize {
+        crate::record::encode_indexed_into(buf, Lsn(lsn), batch_index, payload)
+    }
+
+    /// The `batch_index` field (§5.3) of the framed record at the front of
+    /// `frame`. Reads two bytes and validates nothing: pass a frame that is
+    /// known to be a record. `None` if `frame` is shorter than a record header.
+    #[must_use]
+    pub fn record_batch_index(frame: &[u8]) -> Option<u16> {
+        (frame.len() >= crate::record::RECORD_HEADER_SIZE)
+            .then(|| crate::record::batch_index(frame))
     }
 
     /// The production per-segment recovery **classification** (§8.2), flattened to
@@ -190,6 +231,125 @@ pub mod fuzzing {
         /// An error outside the classification surface (e.g. I/O). The differential
         /// treats this as its own class so it is never silently equated.
         OtherErr,
+    }
+
+    /// The verdict of an `open` that carries a salvage request for the damage
+    /// at `offset` of one active segment (§8.2 step 5a), flattened for the
+    /// §14.9 differential tester.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SalvageClass {
+        /// The request was accepted: cut at `offset`, `max_lsn = e − 1`.
+        Cut {
+            offset: u64,
+            max_lsn: u64,
+            first_dropped: u64,
+            last_valid_dropped: u64,
+            valid_dropped: u64,
+        },
+        /// Refused: an intact record of a later batch follows the damage.
+        AcknowledgedDataFollows { lsn: u64, offset: u64 },
+        /// Refused: an intact record without a usable batch index.
+        NoBatchInformation { lsn: u64, offset: u64 },
+        /// Refused: over the scan budget.
+        TooDamaged,
+        /// The request had no effect: the ordinary classification.
+        NoEffect(SegClass),
+    }
+
+    /// The coverage scan's budget (§8.2 step 5a), exposed so a harness asserts
+    /// against the production constant.
+    pub const SALVAGE_BUDGET: u32 = crate::recovery::SALVAGE_BUDGET;
+
+    /// Reset the coverage scan's budget probe.
+    pub fn salvage_probe_reset() {
+        crate::recovery::salvage_probe::reset();
+    }
+
+    /// The largest number of budget units one coverage scan charged since
+    /// [`salvage_probe_reset`]. Never above `SALVAGE_BUDGET + 1` (the unit
+    /// that refuses); the production loop asserts it.
+    #[must_use]
+    pub fn salvage_probe_peak() -> u32 {
+        crate::recovery::salvage_probe::peak()
+    }
+
+    /// Run the **real** production recovery of one active segment `file` with
+    /// a salvage request naming `(base_lsn, request_offset)` and return its
+    /// verdict. As [`recover_segment_classify`], this zeroes
+    /// `[offset, EOF)` of `file` on an accepted cut, a torn tail and a clean
+    /// end (pass a copy). No evidence file is written here: that step belongs
+    /// to `Wal::open`.
+    #[must_use]
+    pub fn recover_segment_salvage_classify(
+        file: &File,
+        base_lsn: u64,
+        segment_size: u64,
+        max_record_size: u32,
+        request_offset: u64,
+    ) -> SalvageClass {
+        use crate::error::{SalvageRefusal, WalError};
+        use crate::wal::TailState;
+        let base = Lsn(base_lsn.max(1));
+        let request = crate::recovery::SalvageAt {
+            segment: base,
+            offset: request_offset,
+        };
+        match crate::recovery::recover_segment_with(
+            file,
+            base,
+            true,
+            segment_size,
+            max_record_size,
+            Some(request),
+        ) {
+            Ok(rec) => match rec.tail_state {
+                TailState::Salvaged {
+                    offset,
+                    first_dropped,
+                    last_valid_dropped,
+                    valid_dropped,
+                    ..
+                } => SalvageClass::Cut {
+                    offset,
+                    max_lsn: rec.max_lsn.0,
+                    first_dropped: first_dropped.0,
+                    last_valid_dropped: last_valid_dropped.0,
+                    valid_dropped,
+                },
+                TailState::Clean | TailState::StaleBytesCleared { .. } => {
+                    SalvageClass::NoEffect(SegClass::Clean {
+                        max_lsn: rec.max_lsn.0,
+                    })
+                }
+                TailState::TruncatedAt { offset, .. } => {
+                    SalvageClass::NoEffect(SegClass::Truncated {
+                        offset,
+                        max_lsn: rec.max_lsn.0,
+                    })
+                }
+            },
+            Err(WalError::SalvageRefused { reason, .. }) => match reason {
+                SalvageRefusal::AcknowledgedDataFollows { lsn, offset } => {
+                    SalvageClass::AcknowledgedDataFollows { lsn: lsn.0, offset }
+                }
+                SalvageRefusal::NoBatchInformation { lsn, offset } => {
+                    SalvageClass::NoBatchInformation { lsn: lsn.0, offset }
+                }
+                SalvageRefusal::TooDamaged => SalvageClass::TooDamaged,
+                // Decided by `Wal::open` from the directory, never by the
+                // single-segment scan this accessor runs.
+                SalvageRefusal::RollHadStarted { .. } => {
+                    unreachable!("a directory-level refusal from a single-segment scan")
+                }
+            },
+            Err(WalError::TornMidLog { offset, .. }) => {
+                SalvageClass::NoEffect(SegClass::TornMidLog { offset })
+            }
+            Err(WalError::Corruption { offset, .. }) => {
+                SalvageClass::NoEffect(SegClass::Corruption { offset })
+            }
+            Err(_) => SalvageClass::NoEffect(SegClass::OtherErr),
+        }
     }
 
     /// §14.2 P-reader instrumentation (v7 §8.5): the `base_lsn` of the segment
@@ -252,6 +412,11 @@ pub mod fuzzing {
                     offset,
                     max_lsn: rec.max_lsn.0,
                 },
+                // This accessor passes no salvage request, and only a request
+                // can produce a cut (§8.2 step 5a).
+                TailState::Salvaged { .. } => {
+                    unreachable!("a cut without a salvage request")
+                }
             },
             Err(WalError::TornMidLog { offset, .. }) => SegClass::TornMidLog { offset },
             Err(WalError::Corruption { offset, .. }) => SegClass::Corruption { offset },

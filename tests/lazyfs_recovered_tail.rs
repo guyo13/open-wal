@@ -133,12 +133,21 @@ fn commit_range(wal: &mut Wal, from: u64, to: u64) -> Lsn {
     wal.commit().unwrap()
 }
 
-/// A real log holding records `1..=n`, written and committed by a `Wal` in a
-/// scratch directory that is **not** on LazyFS. The source of fabricated bytes.
-fn scratch_log(n: u64) -> tempfile::TempDir {
+/// A real log holding records `1..=n` (`n` = the last of `batch_ends`),
+/// written by a `Wal` in a scratch directory that is **not** on LazyFS, with
+/// one `commit` ending at each of `batch_ends`. The source of fabricated bytes.
+///
+/// The batch layout is part of the bytes since the batch index (§5.3, v7.3):
+/// a caller that copies records into another log passes the layout that log's
+/// writer used, followed by the batch the dead writer was writing.
+fn scratch_log(batch_ends: &[u64]) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let (mut wal, _) = Wal::open(tmp.path(), config()).unwrap();
-    assert_eq!(commit_range(&mut wal, 1, n), Lsn(n));
+    let mut from = 1;
+    for &to in batch_ends {
+        assert_eq!(commit_range(&mut wal, from, to), Lsn(to));
+        from = to + 1;
+    }
     drop(wal);
     tmp
 }
@@ -210,7 +219,7 @@ fn twelve_committed_six_unsynced(tag: &str) -> PathBuf {
         assert_eq!(commit_range(&mut wal, 1, 6), Lsn(6));
         assert_eq!(commit_range(&mut wal, 7, 12), Lsn(12));
     }
-    let scratch = scratch_log(18);
+    let scratch = scratch_log(&[6, 12, 18]);
     fabricate_unsynced(scratch.path(), &dir, 1, 13, 18);
     dir
 }
@@ -284,7 +293,7 @@ fn k1c_unsynced_tail_in_second_segment_survives_power_loss() {
         assert_eq!(commit_range(&mut wal, 19, 24), Lsn(24));
         assert!(seg(&dir, 19).exists());
     }
-    let scratch = scratch_log(30);
+    let scratch = scratch_log(&[18, 24, 30]);
     fabricate_unsynced(scratch.path(), &dir, 19, 25, 30);
     {
         let (_wal, report) = Wal::open(&dir, config()).unwrap();
@@ -307,7 +316,7 @@ fn k1c_unsynced_tail_in_second_segment_survives_power_loss() {
 #[test]
 #[ignore = "requires a running LazyFS mount"]
 fn k1d_restored_unsynced_log_survives_power_loss() {
-    let scratch = scratch_log(30);
+    let scratch = scratch_log(&[30]);
     let dir = fresh_wal_dir("d");
     for base in [1u64, 19] {
         let bytes = std::fs::read(seg(scratch.path(), base)).unwrap();

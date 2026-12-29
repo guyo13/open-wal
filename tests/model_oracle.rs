@@ -55,6 +55,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => prop_oneof![0u64..=20, Just(u64::MAX)].prop_map(Op::Checkpoint),
         2 => Just(Op::CrashAndRecover),
         1 => Just(Op::Reopen),
+        // Kickoff Q2 (C14): tear the last batch and salvage.
+        2 => (any::<u16>(), any::<u16>(), any::<u16>())
+            .prop_map(|(record, start, len)| Op::TearLastBatchAndSalvage { record, start, len }),
     ]
 }
 
@@ -69,4 +72,60 @@ proptest! {
     fn model_matches_oracle(ops in prop::collection::vec(op_strategy(), 0..60)) {
         model::run(tiny(), &ops);
     }
+}
+
+/// Anti-vacuity for the Q2 op: a fixed script reaches an accepted salvage (the
+/// middle record of a three-record batch is torn) and, with the batch's last
+/// record torn, the degraded torn-tail path. The script then goes on writing
+/// over the cut and reopening, so the "never seen again" check runs.
+#[test]
+fn tear_and_salvage_script_reaches_both_paths() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let big = WalConfig {
+        segment_size: 4096,
+        max_record_size: 165,
+    };
+    let rec = |b: u8| Op::Append(vec![b; 40]);
+    let (s0, d0) = (
+        model::SALVAGES.load(Relaxed),
+        model::TEAR_DEGRADED.load(Relaxed),
+    );
+    model::run(
+        big,
+        &[
+            rec(1),
+            rec(2),
+            Op::Commit,
+            rec(3),
+            rec(4),
+            rec(5),
+            // Record index 1 of the batch 3..=5: LSN 4. Cut at 4, 5 is dropped.
+            Op::TearLastBatchAndSalvage {
+                record: 1,
+                start: 20,
+                len: 7,
+            },
+            rec(6),
+            Op::Commit,
+            Op::CrashAndRecover,
+            rec(7),
+            rec(8),
+            // The last record of the batch: a torn tail, no salvage.
+            Op::TearLastBatchAndSalvage {
+                record: 1,
+                start: 0,
+                len: 0,
+            },
+            rec(9),
+            Op::Reopen,
+        ],
+    );
+    assert!(
+        model::SALVAGES.load(Relaxed) > s0,
+        "the script reached no accepted salvage"
+    );
+    assert!(
+        model::TEAR_DEGRADED.load(Relaxed) > d0,
+        "the script reached no degraded tear"
+    );
 }

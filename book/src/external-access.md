@@ -107,6 +107,16 @@ exact durability point do you need to trim to the watermark.
 Schedule copies against your [checkpoint cadence](checkpointing.md) so a slow
 copy isn't undercut by segment deletion.
 
+**Evidence files are not part of a backup.** A
+[salvage](recovery.md#salvaging-a-diagnosed-tornmidlog) leaves
+`<name>.wal.salvaged.<offset>.<n>` files in the WAL directory (and an
+interrupted one a `<name>.wal.salvaging` file). They are not segments: a
+restore does not need them and `open` never reads them. Each is as large as
+the tail that was erased, up to nearly a whole segment. Copy them somewhere
+else if you want to keep them for analysis, and delete them from the WAL
+directory when you are done; the WAL never does. The same holds for
+`.wal.discarded` files.
+
 ## The retention floor: gap is fatal
 
 A checkpoint can delete segments a lagging reader still needs. When a reader's
@@ -141,6 +151,23 @@ chunk, and a cold-start
 [`seed`](getting-started.md#open-time-options) so a replica can mirror the
 primary's LSN space. Async primary/replica replication on top of those is the
 companion `open-wal-replica` crate's job; operating it (checkpoint policy,
-re-seed, manual failover) is the [next chapter](replication.md). See
+re-seed, manual failover) is the [next chapter](replication.md).
+
+**Salvaging a primary that has replicas.** If the primary's log fails to open
+with `TornMidLog` and you consider a
+[salvage](recovery.md#salvaging-a-diagnosed-tornmidlog), the floor you pass
+must be at least the highest durable LSN of any replica. Read it with the
+receivers stopped, so that it cannot move while you decide (step 2 of
+[Promotion](replication.md#promotion-manual-failover) shows how). A replica only ever receives records the
+primary had committed, so its durable LSN is a lower bound on what the primary
+acknowledged; a salvage that would end the primary's log below it is refused
+by the floor. If you salvage with a lower floor and the primary's log then
+ends below a replica's, that replica is ahead of the primary. It is treated
+as a former primary: it cannot follow this primary and must be re-seeded.
+Promoting the replica and re-seeding the damaged node is the other way out,
+and it loses nothing the replica holds. The salvage changes nothing in the
+`open-wal-replica` crate, which passes neither a floor nor a request itself.
+
+See
 [§15 of the design spec](https://github.com/guyo13/open-wal/blob/main/docs/wal_design_v7.md)
 for the full normative treatment of external access.

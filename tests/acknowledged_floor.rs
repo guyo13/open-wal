@@ -236,7 +236,7 @@ fn build(state: State, dir: &Path) -> (u64, TailState) {
         State::StaleBytes => {
             let x = committed_log(dir, 5);
             assert!(STALE_AT > x + 2 * CHUNK && STALE_AT % 8 == 0);
-            poke(dir, 1, STALE_AT, &encode(200, &payload(0, 200, PAYLOAD)));
+            poke(dir, 1, STALE_AT, &encode(200, 0, &payload(0, 200, PAYLOAD)));
             (
                 5,
                 TailState::StaleBytesCleared {
@@ -771,7 +771,7 @@ fn q1_5_read_phase_errors_take_precedence_over_the_floor() {
                 dir,
                 max - 2,
                 SEG_HEADER + 3 * FRAMED,
-                &encode(max, &payload(0, max, PAYLOAD)),
+                &encode(max, 0, &payload(0, max, PAYLOAD)),
             );
         }),
     ];
@@ -814,9 +814,14 @@ fn q1_torn_first_record_after_a_roll_is_zeroed_from_offset_64() {
         build(State::EmptyActive, dir);
         // Record `base` cut after 500 bytes (non-zero header, CRC cannot
         // match), and a CRC-valid stale record far beyond the scan bound.
-        let rec = encode(base, &payload(0, base, PAYLOAD));
+        let rec = encode(base, 0, &payload(0, base, PAYLOAD));
         poke(dir, base, SEG_HEADER, &rec[..500]);
-        poke(dir, base, STALE_AT, &encode(900, &payload(0, 900, PAYLOAD)));
+        poke(
+            dir,
+            base,
+            STALE_AT,
+            &encode(900, 0, &payload(0, 900, PAYLOAD)),
+        );
     };
     let torn = TailState::TruncatedAt {
         segment_base: Lsn(base),
@@ -1120,7 +1125,7 @@ fn property_case(
         Damage::StaleBytes { slot } => {
             // Beyond the first 20 bytes after the end of records (those must
             // stay zero for the end to be a clean end), 8-aligned, with room.
-            let rec = encode(9_999_999, &payload(1, 9_999_999, 64));
+            let rec = encode(9_999_999, 0, &payload(1, 9_999_999, 64));
             let first = (end + 24 + 7) & !7;
             let last = P_SEGMENT - rec.len() as u64;
             if first <= last {

@@ -332,10 +332,18 @@ fn seg_path(dir: &Path, base: u64) -> PathBuf {
 /// Anti-vacuity: the image of segment `base` holds exactly the records
 /// `from..=to` at byte offset `offset`, as the independent encoder builds them
 /// (header, LSN, payload, padding and CRC all equal ⇒ each is CRC-valid).
-fn assert_records_on_file(dir: &Path, base: u64, offset: usize, from: u64, to: u64, what: &str) {
+fn assert_records_on_file(
+    dir: &Path,
+    base: u64,
+    offset: usize,
+    from: u64,
+    to: u64,
+    batch_first: u64,
+    what: &str,
+) {
     let img = std::fs::read(seg_path(dir, base))
         .unwrap_or_else(|e| panic!("{what}: segment {base} is missing: {e}"));
-    let want = torn_common::encode_run(from, to, F5_LEN);
+    let want = torn_common::encode_run(from, to, F5_LEN, &[batch_first]);
     assert_eq!(want.len(), (to - from + 1) as usize * F5_FRAMED);
     assert!(
         img.len() >= offset + want.len() && img[offset..offset + want.len()] == want[..],
@@ -400,7 +408,7 @@ fn o2a_reader_stops_at_durable_after_a_failed_commit() {
     assert_eq!(wal.last_lsn(), Lsn(6));
 
     // Records 1–3 end at 64 + 3 × 64; 4–6 follow, written and not durable.
-    assert_records_on_file(&dir, 1, 64 + 3 * F5_FRAMED, 4, 6, "O2a");
+    assert_records_on_file(&dir, 1, 64 + 3 * F5_FRAMED, 4, 6, 4, "O2a");
 
     let (got, end) = drain(wal.reader_from(Lsn(0)).unwrap(), "reader_from(0)");
     assert_eq!(
@@ -457,11 +465,12 @@ fn assert_small_records_on_file(
     offset: usize,
     from: u64,
     to: u64,
+    batch_first: u64,
     what: &str,
 ) {
     let img = std::fs::read(seg_path(dir, base))
         .unwrap_or_else(|e| panic!("{what}: segment {base} is missing: {e}"));
-    let want = torn_common::encode_run(from, to, 9);
+    let want = torn_common::encode_run(from, to, 9, &[batch_first]);
     assert_eq!(want.len(), (to - from + 1) as usize * 32);
     assert!(
         img.len() >= offset + want.len() && img[offset..offset + want.len()] == want[..],
@@ -511,7 +520,7 @@ fn o2b_reader_yields_nothing_of_a_second_segment_whose_sync_failed() {
     assert_injection_fired(1);
     assert_eq!(wal.durable_lsn(), Lsn(3));
 
-    assert_small_records_on_file(&dir, 4, 64, 4, 5, "O2b");
+    assert_small_records_on_file(&dir, 4, 64, 4, 5, 4, "O2b");
 
     let (got, end) = drain(wal.reader_from(Lsn(0)).unwrap(), "reader_from(0)");
     assert_eq!(
@@ -577,7 +586,7 @@ fn o2b_split_batch_reader_stops_at_the_first_segments_last_record() {
         Lsn(3),
         "the first segment's part of the batch was synced"
     );
-    assert_small_records_on_file(&dir, 4, 64, 4, 5, "O2b (split)");
+    assert_small_records_on_file(&dir, 4, 64, 4, 5, 3, "O2b (split)");
 
     let (got, end) = drain(wal.reader_from(Lsn(0)).unwrap(), "reader_from(0)");
     assert_eq!(

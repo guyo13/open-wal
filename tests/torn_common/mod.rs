@@ -55,23 +55,50 @@ pub fn payload(generation: u8, lsn: u64, len: usize) -> Vec<u8> {
 
 /// Encode one record as the spec lays it out (§5.3). Independent of
 /// `open_wal::record`; the tests check it against bytes a real `Wal` wrote.
-pub fn encode(lsn: u64, payload: &[u8]) -> Vec<u8> {
+///
+/// `batch_index` is the `u16` at record offset 18 (§5.3, v7.3): `0` for "not
+/// recorded" (a record planted by hand whose index does not matter), otherwise
+/// the record's 1-based position in its commit batch, saturated at 65535
+/// ([`batch_index_of`]).
+pub fn encode(lsn: u64, batch_index: u16, payload: &[u8]) -> Vec<u8> {
     let framed = framed(payload.len()) as usize;
     let mut b = vec![0u8; framed];
     b[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     b[8..16].copy_from_slice(&lsn.to_le_bytes());
     b[16] = 1;
+    b[18..20].copy_from_slice(&batch_index.to_le_bytes());
     b[REC_HEADER..REC_HEADER + payload.len()].copy_from_slice(payload);
     let crc = crc32c::crc32c(&b[4..]);
     b[0..4].copy_from_slice(&crc.to_le_bytes());
     b
 }
 
-/// The framed bytes of generation-0 records `from..=to`, back to back.
-pub fn encode_run(from: u64, to: u64, payload_len: usize) -> Vec<u8> {
+/// The `batch_index` (§5.3) a writer gives record `lsn`, restated from the
+/// spec: its 1-based position in its commit batch, saturated at 65535.
+/// `batch_starts` is the batch layout: the first LSN appended after each
+/// `open` or successful non-empty `commit`, in any order. The batch of `lsn`
+/// starts at the greatest of them that is `<= lsn`; a split across segments
+/// does not start a batch.
+pub fn batch_index_of(lsn: u64, batch_starts: &[u64]) -> u16 {
+    let first = batch_starts
+        .iter()
+        .copied()
+        .filter(|&s| s <= lsn)
+        .max()
+        .unwrap_or_else(|| panic!("no batch of the layout {batch_starts:?} holds LSN {lsn}"));
+    (lsn - first + 1).min(65535) as u16
+}
+
+/// The framed bytes of generation-0 records `from..=to`, back to back, with
+/// the batch indexes of the layout `batch_starts` (see [`batch_index_of`]).
+pub fn encode_run(from: u64, to: u64, payload_len: usize, batch_starts: &[u64]) -> Vec<u8> {
     let mut out = Vec::new();
     for lsn in from..=to {
-        out.extend_from_slice(&encode(lsn, &payload(0, lsn, payload_len)));
+        out.extend_from_slice(&encode(
+            lsn,
+            batch_index_of(lsn, batch_starts),
+            &payload(0, lsn, payload_len),
+        ));
     }
     out
 }
