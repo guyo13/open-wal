@@ -559,8 +559,14 @@ fn live_probe(wal: &Wal, oracle: &Oracle) {
     // Kickoff Q2: after a tear op the active segment can hold no record (the
     // cut, or the torn tail, was its first record). A checkpoint up to
     // `durable_lsn` may then reclaim every sealed segment, which leaves an
-    // empty visible suffix. Legal only if a checkpoint authorized all of it.
-    if replay.is_empty() && oracle.max_ckpt_up_to >= oracle.durable_lsn {
+    // empty visible suffix. Legal only if a checkpoint authorized all of it
+    // AND the handle itself says nothing is retained below the active
+    // segment (`oldest_lsn = durable_lsn + 1`): a reader that merely yields
+    // nothing while records are still retained is a bug, not this state.
+    if replay.is_empty()
+        && oracle.max_ckpt_up_to >= oracle.durable_lsn
+        && wal.oldest_lsn().0 == oracle.durable_lsn + 1
+    {
         return;
     }
 

@@ -526,6 +526,24 @@ impl<O: DurabilityObserver> Wal<O> {
             ..
         } = seg.tail_state
         {
+            // A witness the WAL itself holds (§8.2 step 5a): this `open` found
+            // an incomplete segment file above the active segment. `commit`
+            // creates the next segment only after it has synced every record
+            // it wrote into the one it seals (§7.3), and an earlier `open`
+            // synced what it accepted (§8.1 step 5). So every record of this
+            // segment had been synced before that file was created, and the
+            // damage is to durable data, whatever the batch indexes say.
+            // Refused here: before the floor check, with nothing renamed
+            // (the incomplete file keeps its name) and nothing written.
+            if let Some(name) = pending_discard {
+                return Err(WalError::SalvageRefused {
+                    segment: segment_base,
+                    offset,
+                    reason: crate::error::SalvageRefusal::RollHadStarted {
+                        base: Lsn(segment::parse_base_lsn(name).unwrap_or(0)),
+                    },
+                });
+            }
             let free = next_evidence_seq(dir, segment_base, offset)?;
             // `None` (every `u32` taken) fails at step 6b, after the floor.
             *evidence_seq = free.unwrap_or(u32::MAX);

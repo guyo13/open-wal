@@ -217,6 +217,10 @@ impl<O: DurabilityObserver> OpenOptions<O> {
     ///   index existed. There is no fallback mode.
     /// - A torn write with more than about 8 lost blocks is refused
     ///   (`TooDamaged`).
+    /// - If the directory also holds an incomplete segment file above the
+    ///   damaged segment (a crash inside a roll), the request is refused
+    ///   (`RollHadStarted`): the roll proves the damaged record had been
+    ///   synced.
     /// - A payload built to contain a record frame whose `length` runs over
     ///   the records that follow it can hide them from the scan. The evidence
     ///   file still holds everything.

@@ -386,6 +386,11 @@ evidence file, no zeros, no sync. A strict `open` still returns the same
   very large batch.
 - `TooDamaged`: the bytes after the damage hold more than 8 separate stretches
   that do not parse as records.
+- `RollHadStarted { base }`: next to the damaged segment the directory holds an
+  incomplete segment file with a higher base (what a crash inside a roll
+  leaves). The writer creates the next segment only after it has synced the
+  one it leaves, so the damaged record had been synced. The file is left under
+  its own name.
 
 `BelowAcknowledgedFloor` means the WAL would have cut, and the cut would end
 the log below your floor. Its `recovered` field is where the log would have

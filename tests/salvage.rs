@@ -923,6 +923,91 @@ fn c8_a_later_batch_record_exactly_where_the_walk_stops_is_judged() {
     );
 }
 
+// --- a witness the WAL holds itself: a roll had started ---------------------------
+
+/// Five acknowledged records, then the batch 6..=10 in the F3 state (record 7
+/// damaged, 8..=10 intact). By the batch indexes alone this is a torn last
+/// write and is accepted.
+fn f3_before_a_roll(dir: &Path) -> Fab {
+    let f = fab(dir, CFG, 1, batches(1, &[5, 5], P));
+    f.damage(7);
+    f
+}
+
+fn roll_had_started(incomplete: &[u8], what: &str) {
+    // Control: without the incomplete file the state is salvaged.
+    let d = tmp();
+    let f = f3_before_a_roll(d.path());
+    let (cut, _) = accepted(&f.dir, f.cfg, 5, &format!("{what}: control"));
+    assert_eq!((cut.durable, cut.valid_dropped), (6, 3));
+
+    // The same state next to an incomplete segment file at base 11: the
+    // residue of a crash inside the roll that follows record 10. `commit`
+    // rolls only after it has synced what it wrote into the segment it seals,
+    // so records 6..=10 had been synced: the damage is to durable data.
+    let d = tmp();
+    let f = f3_before_a_roll(d.path());
+    let next = seg_path(&f.dir, 11);
+    std::fs::write(&next, incomplete).unwrap();
+    assert_eq!(strict(&f.dir, f.cfg), (Lsn(1), f.off(7)));
+    assert!(
+        next.exists(),
+        "a failed open leaves the incomplete file under its own name"
+    );
+    for floor in [5, 0] {
+        // `refused` asserts: no file renamed, created or changed (the
+        // incomplete file is not set aside), and the same strict TornMidLog.
+        match refused(&f.dir, f.cfg, floor, what) {
+            WalError::SalvageRefused {
+                segment,
+                offset,
+                reason,
+            } => {
+                assert_eq!((segment, offset), (Lsn(1), f.off(7)));
+                assert_eq!(
+                    reason,
+                    SalvageRefusal::RollHadStarted { base: Lsn(11) },
+                    "{what}, floor {floor}: an incomplete segment file above the named \
+                     segment proves its records had been synced"
+                );
+            }
+            e => panic!(
+                "{what}, floor {floor}: a salvage next to an incomplete higher segment file \
+                 must be refused with RollHadStarted, got {e:?}"
+            ),
+        }
+    }
+    // The true floor refuses it too, by the same reason (the refusal precedes
+    // the floor check).
+    assert!(matches!(
+        refused(&f.dir, f.cfg, 10, what),
+        WalError::SalvageRefused {
+            reason: SalvageRefusal::RollHadStarted { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_salvage_next_to_a_size_0_higher_segment_file_is_refused() {
+    roll_had_started(&[], "roll had started (size-0 file)");
+}
+
+#[test]
+fn a_salvage_next_to_an_all_zero_higher_segment_file_is_refused() {
+    roll_had_started(&vec![0u8; SEG as usize], "roll had started (all-zero file)");
+}
+
+#[test]
+fn a_salvage_next_to_a_zero_body_higher_segment_file_with_a_bad_header_is_refused() {
+    // After `fallocate`, with a torn header write: 64 non-validating bytes,
+    // then zeros.
+    let mut file = vec![0u8; SEG as usize];
+    file[..8].copy_from_slice(b"WAL\0SEG1");
+    file[12] = 11;
+    roll_had_started(&file, "roll had started (torn header)");
+}
+
 // --- saturation -----------------------------------------------------------------
 
 const SAT_CFG: WalConfig = WalConfig {

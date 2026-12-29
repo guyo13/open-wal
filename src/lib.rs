@@ -336,6 +336,11 @@ pub mod fuzzing {
                     SalvageClass::NoBatchInformation { lsn: lsn.0, offset }
                 }
                 SalvageRefusal::TooDamaged => SalvageClass::TooDamaged,
+                // Decided by `Wal::open` from the directory, never by the
+                // single-segment scan this accessor runs.
+                SalvageRefusal::RollHadStarted { .. } => {
+                    unreachable!("a directory-level refusal from a single-segment scan")
+                }
             },
             Err(WalError::TornMidLog { offset, .. }) => {
                 SalvageClass::NoEffect(SegClass::TornMidLog { offset })

@@ -163,6 +163,15 @@ pub enum SalvageRefusal {
     },
     /// More unparseable stretches after the cut point than the scan budget (8).
     TooDamaged,
+    /// The same `open` found an incomplete segment file above the named
+    /// segment (§8.4: the residue of a crash inside a roll). A roll starts only
+    /// after every record of the segment it seals has been synced, so the
+    /// damaged record had been synced: durable data is damaged. `base` is the
+    /// base LSN in that file's name. The file was not set aside.
+    RollHadStarted {
+        /// Base LSN of the incomplete segment file.
+        base: Lsn,
+    },
 }
 
 impl fmt::Display for SalvageRefusal {
@@ -182,6 +191,12 @@ impl fmt::Display for SalvageRefusal {
             SalvageRefusal::TooDamaged => {
                 write!(f, "too many damaged stretches after the cut point")
             }
+            SalvageRefusal::RollHadStarted { base } => write!(
+                f,
+                "an incomplete segment file with base {} follows: a roll had started, so every \
+                 record of the damaged segment had been synced",
+                base.0
+            ),
         }
     }
 }

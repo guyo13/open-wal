@@ -632,9 +632,8 @@ description = "The directory is fsynced before the data syncs."
 package = "open-wal"
 command = "scripts/m8/open-sync-presence.sh"
 requires = ["strace"]
+expect = "FAIL [salvage-cut]: step 5's fsync of the WAL directory precedes the fdatasync of the active segment"
 watch = ["scripts/m8/open-sync-presence.sh"]
-expected = "survives"
-reason = "No order between the data syncs and the directory fsync of §8.1 step 5 is specified; K2 asserts counts (accepted at review of #67)."
 
 [[mutant.edit]]
 file = "src/wal.rs"
@@ -6384,3 +6383,78 @@ old = '''
 new = '''
     drop(out);
 '''
+
+# ---- Review of PR #83 (kickoff Q2).
+
+[[mutant]]
+id = "pr83-roll-witness-ignored"
+origin = "pr83"
+description = "A salvage is not refused when the same open found an incomplete segment file above the named segment (a roll had started: the damaged record had been synced)."
+package = "open-wal"
+command = "cargo test --test salvage a_salvage_next_to_a_size_0_higher_segment_file_is_refused"
+expect = "roll had started (size-0 file): the salvage must be refused"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            if let Some(name) = pending_discard {
+                return Err(WalError::SalvageRefused {'''
+new = '''
+            if let Some(name) = pending_discard.filter(|_| false) {
+                return Err(WalError::SalvageRefused {'''
+
+[[mutant]]
+id = "pr83-live-reader-empty-after-full-checkpoint"
+origin = "pr83"
+description = "On a live handle, `reader_from(0)` yields nothing once a checkpoint up to `durable_lsn` has removed a segment, until the next commit. The model's live probe must not accept an empty replay while records are retained."
+package = "open-wal"
+command = "PROPTEST_CASES=1500 cargo test --test model_oracle"
+expect = "non-empty live replay"
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+    _not_sync: PhantomData<Cell<()>>,
+}'''
+new = '''
+    _not_sync: PhantomData<Cell<()>>,
+    r83_at: u64,
+}'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            _not_sync: PhantomData,
+'''
+new = '''
+            _not_sync: PhantomData,
+            r83_at: 0,
+'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+        self.segments.drain(..n);
+        self.oldest_lsn = *self'''
+new = '''
+        self.r83_at = if up_to >= self.durable_lsn { self.durable_lsn.0 } else { 0 };
+        self.segments.drain(..n);
+        self.oldest_lsn = *self'''
+
+[[mutant.edit]]
+file = "src/wal.rs"
+old = '''
+            self.max_record_size,
+            self.durable_lsn,
+        ))
+    }
+
+    /// A streaming replay [`Reader`] that starts exactly at `pos`'''
+new = '''
+            self.max_record_size,
+            if self.r83_at == self.durable_lsn.0 && from.0 == 0 { Lsn(0) } else { self.durable_lsn },
+        ))
+    }
+
+    /// A streaming replay [`Reader`] that starts exactly at `pos`'''
+
