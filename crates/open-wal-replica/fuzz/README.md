@@ -165,6 +165,86 @@ sampled that way (`reopen: Locked`, exit 77), and reproduced 3 times in 3 with
 a tight `ls /proc/<pid>/fd` loop (about 90 s each); without the loop the same
 input ran for 946 s without it, and was then stopped. A fuzz gate run would record it as a crash.
 
+## Threads and the leak check (measured)
+
+**Every thread a target's execution starts must have been joined when the
+execution returns.** libFuzzer runs LeakSanitizer's check between executions,
+and with this toolchain's sanitizer runtime a thread that is still alive at
+that moment can have its `std::thread::Thread` handle (64 bytes) and a
+thread-local destructor record (32 bytes) reported as leaked. Nothing is
+leaked: the thread frees both when it exits.
+
+How it was found: a hand run of `model` (8 processes on 4 cores) stopped after
+about 14,500 executions in one process with
+
+```
+ERROR: LeakSanitizer: detected memory leaks
+Direct leak of 64 byte(s) ... std::thread::Thread::new ... tests/common/mod.rs (Proxy::start, a pump thread)
+Direct leak of 32 byte(s) ... __cxa_thread_atexit_impl ... SPAWN_HOOKS (the same thread)
+```
+
+The test proxy (`tests/common`, `Proxy`) started two pump threads per session
+and detached them. At the end of an execution the executor shut their sockets
+down, so they ended by themselves a moment after the execution had returned.
+
+What was measured (nightly `86e1353db` 2026-12-29, 4-vCPU sandbox):
+
+- A 30-line program without any of this repository's code (threads that only
+  allocate and return; `__lsan_do_recoverable_leak_check` after each batch)
+  gets the same two-allocation report when the threads are not joined before
+  the check, and never when they are: detached and checked as soon as their
+  closures had returned, 21 of 21 runs on 4 cores; detached and sleeping 5 or
+  50 ms after their work, 2 of 2; kept alive and joined only after the check,
+  1 of 1; joined before the check, 0 of 3 runs of 20,000 batches; detached
+  with a 2 ms wait before the check, 0 of 3 runs of 12,000 batches. (Pinned
+  to one core the detached variant did not report in 2 runs of 20,000
+  batches; not investigated.)
+- The report is not random. It came at the first check made with such a thread
+  alive once the process had created about 32,000 threads (threads created
+  plus checks made: 32,380 to 32,390 in 20 of the 21 runs, with 1, 2, 4 and 8
+  threads per batch, and 31,905 in one), not at a wrap of the kernel's thread
+  ids. One long-lived thread started before that point, which is what the
+  watchdog of `receiver_peer` is, did not cause it (1 run of 12,000 batches). **Why the sanitizer misses
+  that thread's stack and thread-local storage was not investigated**; the
+  observation is tied to this toolchain.
+- In the real target, on the reported input (18 bytes) replayed in one process:
+  with the proxy as it was, 1 of 8 processes reported the leak at the pump's
+  spawn site (the other 7 ended on `EADDRINUSE`, below); with a 50 ms sleep
+  added at the end of each pump thread, 4 of 4 processes reported it (the two
+  that were timed: after 18 s); with the same sleep and the joining proxy,
+  0 of 4 processes in 8,000 executions each.
+
+The fix is in the helper: `Proxy::stop` shuts every connection down, then
+joins the accept loop and every pump, with a bounded wait (it panics if a
+thread is still running after it). `tests/proxy_threads.rs` checks that no
+thread of a stopped proxy remains, for pumps blocked in `read` and pumps
+waiting in a pause. It cannot tell "joined" from "about to exit": only the
+sanitizer sees that (the recorded survivor `proxy-join-stop-does-not-join-pumps`
+in `mutants/manifest.toml`).
+
+Threads of the targets, and who joins them:
+
+| Thread | Started by | Ended by |
+|---|---|---|
+| shipper network thread, one per replica (and its scoped ACK reader) | `Shipper::new` | `Shipper::shutdown` joins |
+| receiver `run` loop | `SeededServer::start_on` (`model`) | `SeededServer::stop` / `join` joins |
+| proxy accept loop, two pumps per session | `Proxy::start` (`model`) | `Proxy::stop` joins |
+| receiver session | `Session::open` (`receiver_peer`) | `Session::finish` joins |
+| watchdog | `watchdog::arm`, once per process (`receiver_peer`) | never: it lives as long as the process |
+
+Do not answer a report of this kind with `-detect_leaks=0` or a suppression:
+they would also hide a real leak.
+
+**Many processes on one machine: loopback ports.** Every `model` execution
+binds four or more listeners on `127.0.0.1:0`, and each closed connection
+keeps its port busy for a while. Replaying one short input 30,000 times in
+each of 8 processes at once (one process alone runs it about 43 times a
+second) ended 7 of them with `bind: AddrInUse` (the ephemeral range here is
+32768–60999). That is the machine running out of ports, not a defect, but a
+fuzz run would record it as a crash. It was not seen when fuzzing from the
+corpus: 8 processes on 4 cores for 30 minutes, about 12 executions a second
+each.
+
 ## Release gate (replica spec §15.6)
 
 **24 CPU-hours per target, zero crashes**, measured on a dedicated runner,
