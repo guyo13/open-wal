@@ -1,0 +1,81 @@
+
+=================================================================
+==26025==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 64 byte(s) in 1 object(s) allocated from:
+    #0 0x559163db5f34 in malloc (/tmp/claude-0/s/669226678540/scratchpad/fz-target/x86_64-unknown-linux-gnu/release/model+0x1e0f34) (BuildId: 9c7847e9adf7e0796833efafb7742505bce88373)
+    #1 0x55916401fd9e in std::sys::alloc::unix::alloc /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/alloc/unix.rs:31:18
+    #2 0x55916401fd9e in <std::alloc::System>::alloc_impl /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/alloc.rs:169:78
+    #3 0x55916401fd9e in <std::alloc::System as core::alloc::Allocator>::allocate /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/alloc.rs:231:14
+    #4 0x55916401fd9e in <alloc::rcs::arc::Arc<std::thread::thread::Inner, std::alloc::System>>::new_uninit_in::{closure#0} /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/alloc/src/rcs/arc.rs:747:36
+    #5 0x55916401fd9e in <alloc::rcs::arc::Arc<core::mem::maybe_uninit::MaybeUninit<std::thread::thread::Inner>>>::allocate_for_layout::<<alloc::rcs::arc::Arc<std::thread::thread::Inner, std::alloc::System>>::new_uninit_in::{closure#0}, <*mut u8>::cast<alloc::rcs::arc::ArcInner<core::mem::maybe_uninit::MaybeUninit<std::thread::thread::Inner>>>> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/libra
+    #6 0x55916401fd9e in <alloc::rcs::arc::Arc<std::thread::thread::Inner, std::alloc::System>>::new_uninit_in /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/alloc/src/rcs/arc.rs:745:17
+    #7 0x55916401fd9e in <std::thread::thread::Thread>::new /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/thread.rs:104:27
+    #8 0x559163e0febd in spawn_unchecked<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/lifecycle.rs:48:18
+    #9 0x559163e0febd in spawn_unchecked<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/builder.rs:261:32
+    #10 0x559163e0febd in spawn<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/builder.rs:191:23
+    #11 0x559163e0febd in spawn<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/functions.rs:131:20
+    #12 0x559163e0febd in {closure#0} /tmp/claude-0/s/669226678540/scratchpad/fz/crates/open-wal-replica/fuzz/fuzz_targets/../../tests/common/mod.rs:480:17
+    #13 0x559163e0febd in std::sys::backtrace::__rust_begin_short_backtrace::<<model::common::Proxy>::start::{closure#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/backtrace.rs:166:18
+    #14 0x559163e78d73 in __rust_try model.e25fec4d67782a79-cgu.0
+    #15 0x559163e1f020 in catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<model::common::{impl#5}::start::{closure_env#0}, ()>>> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/panicking.rs:551:19
+    #16 0x559163e1f020 in catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<model::common::{impl#5}::start::{closure_env#0}, ()>>, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/panic.rs:359:14
+    #17 0x559163e1f020 in {closure#1}<model::common::{impl#5}::start::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/lifecycle.rs:68:26
+    #18 0x559163e1f020 in <std::thread::lifecycle::spawn_unchecked<<model::common::Proxy>::start::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/core/src/ops/function.rs:250:5
+    #19 0x55916402e681 in <alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/alloc/src/boxed.rs:2481:9
+    #20 0x55916402e681 in <std::sys::thread::unix::Thread>::new::thread_start /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/thread/unix.rs:126:17
+    #21 0x559163db3276 in asan_thread_start(void*) asan_interceptors.cpp
+
+Direct leak of 32 byte(s) in 1 object(s) allocated from:
+    #0 0x559163db6112 in calloc (/tmp/claude-0/s/669226678540/scratchpad/fz-target/x86_64-unknown-linux-gnu/release/model+0x1e1112) (BuildId: 9c7847e9adf7e0796833efafb7742505bce88373)
+    #1 0x7fdfaa447643 in __cxa_thread_atexit_impl stdlib/cxa_thread_atexit_impl.c:106:27
+    #2 0x559164020060 in <std::sys::thread_local::native::eager::Storage<core::cell::Cell<std::thread::spawnhook::SpawnHooks>>>::get_or_init_slow /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/thread_local/native/eager.rs:55:13
+    #3 0x559164020060 in <std::sys::thread_local::native::eager::Storage<core::cell::Cell<std::thread::spawnhook::SpawnHooks>>>::get /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/thread_local/native/eager.rs:38:27
+    #4 0x559164020060 in std::thread::spawnhook::SPAWN_HOOKS::{K#0}::{closure#0} /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/thread_local/native/mod.rs:69:49
+    #5 0x559164020060 in <std::thread::spawnhook::SPAWN_HOOKS::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<std::thread::spawnhook::SpawnHooks>>>,)>>::call_once /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/core/src/ops/function.rs:250:5
+    #6 0x559164020060 in <std::thread::local::LocalKey<core::cell::Cell<std::thread::spawnhook::SpawnHooks>>>::initialize_with::<<std::thread::local::LocalKey<core::cell::Cell<std::thread::spawnhook::SpawnHooks>>>::set::{closure#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/local.rs:492:19
+    #7 0x559164020060 in <std::thread::local::LocalKey<core::cell::Cell<std::thread::spawnhook::SpawnHooks>>>::set /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/local.rs:531:14
+    #8 0x559164020060 in <std::thread::spawnhook::ChildSpawnHooks>::inherit_and_run /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/spawnhook.rs:154:21
+    #9 0x559163e0dd2c in {closure#0}<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/lifecycle.rs:69:74
+    #10 0x559163e0dd2c in std::sys::backtrace::__rust_begin_short_backtrace::<std::thread::lifecycle::spawn_unchecked<<model::common::Proxy>::start::{closure#0}::{closure#0}, ()>::{closure#1}::{closure#0}::{closure#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/backtrace.rs:166:18
+    #11 0x559163e1bed7 in {closure#0}<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/lifecycle.rs:69:13
+    #12 0x559163e1bed7 in call_once<(), std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()>> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/core/src/panic/unwind_safe.rs:272:9
+    #13 0x559163e1bed7 in std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<model::common::Proxy>::start::{closure#0}::{closure#0}, ()>::{closure#1}::{closure#0}>, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/panicking.rs:583:43
+    #14 0x559163e78d73 in __rust_try model.e25fec4d67782a79-cgu.0
+    #15 0x559163e1e407 in catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()>>> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/panicking.rs:551:19
+    #16 0x559163e1e407 in catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure_env#0}<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()>>, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/panic.rs:359:14
+    #17 0x559163e1e407 in {closure#1}<model::common::{impl#5}::start::{closure#0}::{closure_env#0}, ()> /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/thread/lifecycle.rs:68:26
+    #18 0x559163e1e407 in <std::thread::lifecycle::spawn_unchecked<<model::common::Proxy>::start::{closure#0}::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/core/src/ops/function.rs:250:5
+    #19 0x55916402e681 in <alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/alloc/src/boxed.rs:2481:9
+    #20 0x55916402e681 in <std::sys::thread::unix::Thread>::new::thread_start /rustc/6f5af70d544a37fcfaffeca6e18b7dd13ba9deaf/library/std/src/sys/thread/unix.rs:126:17
+    #21 0x559163db3276 in asan_thread_start(void*) asan_interceptors.cpp
+
+SUMMARY: AddressSanitizer: 96 byte(s) leaked in 2 allocation(s).
+INFO: to ignore leaks on libFuzzer side use -detect_leaks=0.
+
+MS: 5 ChangeByte-PersAutoDict-ChangeByte-CMP-CopyPart- DE: "\001\012"-"zJ\220\247\004yJ\000"-; base unit: 9319c79f4bd2b58bf72ac29913dece9a014292dd
+0x20,0x7a,0x4a,0x90,0xa7,0x4,0x79,0x4a,0x0,0x90,0xa7,0x4,0x79,0x4a,0x0,0x0,0xa,0x25,
+ zJ\220\247\004yJ\000\220\247\004yJ\000\000\012%
+artifact_prefix='/tmp/claude-0/s/669226678540/scratchpad/fz/crates/open-wal-replica/fuzz/artifacts/model/'; Test unit written to /tmp/claude-0/s/669226678540/scratchpad/fz/crates/open-wal-replica/fuzz/artifacts/model/leak-4c7bad37c41f34e1f878c71758a1b0611d2b7efa
+Base64: IHpKkKcEeUoAkKcEeUoAAAol
+stat::number_of_executed_units: 14535
+stat::average_exec_per_sec:     8
+stat::new_units_added:          16
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              446
+
+────────────────────────────────────────────────────────────────────────────────
+
+Failing input:
+
+	fuzz/artifacts/model/leak-4c7bad37c41f34e1f878c71758a1b0611d2b7efa
+
+Output of `std::fmt::Debug`:
+
+	[32, 122, 74, 144, 167, 4, 121, 74, 0, 144, 167, 4, 121, 74, 0, 0, 10, 37]
+
+Reproduce with:
+
+	cargo fuzz run model fuzz/artifacts/model/leak-4c7bad37c41f34e1f878c71758a1b0611d2b7efa
+
+Minimize test case with:

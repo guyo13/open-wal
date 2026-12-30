@@ -130,6 +130,16 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-30, autonomous run, 21:50 UTC): hand run of the replica fuzz gate: `wire_decode` and `receiver_peer` reached 24 CPU-h with no artifact; `model` stopped one instance on a LeakSanitizer report in the test proxy. The `model` gate is NOT met.**
+  - **`wire_decode`** (baseline `7466a7d`): 88,087 CPU-s, 47,560,239 executions (one 24-hour process, 86,289 CPU-s, plus one 30-minute segment). No artifact.
+  - **`receiver_peer`** (baseline `7466a7d`): 87,515 CPU-s, 18,908,894 executions, 52 segments of 30 minutes, all exit 0. No artifact.
+  - **`model`** (baseline `ba61638`): 58,169 CPU-s summed over instances when one instance exited 77 with `LeakSanitizer: 96 byte(s) leaked in 2 allocation(s)`. Both allocations belong to a thread spawned at `crates/open-wal-replica/tests/common/mod.rs:480` (a `pump` thread of the test `Proxy`, detached, never joined). The report came 58 minutes after the designer raised the run from 3 to 8 instances on 4 cores. Replaying the 18-byte input 30 × 100 times: 0 failures.
+  - **Designer's reading, not verified:** a detached pump thread is still exiting when libFuzzer checks for leaks. No library frame is in either stack.
+  - **Dispatched:** agent `session_0179ehu84YNARn6Bi2Y2RJpp`, branch `claude/replica-proxy-join-pumps` (root cause by execution; join every proxy thread at teardown; no leak suppression). The fix changes the source of `model` and `receiver_peer`, so both baselines move to its merge commit and their hours start again.
+  - **Deviations of this run from the gate workflow:** the designer's runner script (`docs/research/replica-fuzz-2026-12-30/segrun.py`), not `fuzz-segments.sh`; the session container, not a dedicated runner; `wire_decode` as one process; the first attempt's hours discarded. `replica-fuzz-gate.yml` has still never been executed.
+  - **Evidence:** `docs/research/replica-fuzz-2026-12-30/`.
+  - **#83:** still waits for the owner.
+
 - **LATEST (2026-12-29, autonomous run, 22:50 UTC): #88 (replica fuzz gate in segments) MERGED; a hand run of the replica fuzz gate is in progress in the session container; #83 still waits for the owner (index width undecided).**
   - **Hand run of `replica-fuzz-gate.yml`'s steps at `7466a7d`** (container, 4 cores, started 17:03 UTC): `receiver_peer` ended after 6,130 s and 1,083,184 executions with libFuzzer out-of-memory at `-rss_limit_mb=1400` (80-byte input; live heap 28 MB). Not a crash in the library.
   - **Cause (agent's measurements, not re-run by the designer):** under ASan each thread a process ever created leaves about 0.2 KB that is never released; `receiver_peer` and `model` spawn threads on every execution (+1.3 and +4.1 KB per execution; flat without the sanitizer; a thread-only program shows the same line). The sanitizer's source was not read.
