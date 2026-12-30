@@ -187,6 +187,12 @@ the containing-segment prefix scan. Tracker: issue #47.
   to a script format in `fuzz/src/`, regrow the corpus and `cargo fuzz cmin` it. `fuzz/seeds/`
   is written by the generator test (`WRITE_SEEDS=1 cargo test --manifest-path
   fuzz/Cargo.toml`), never by hand.
+- **A helper that a fuzz target uses joins every thread it starts before its teardown returns**
+  (`fuzz/README.md`, "Threads and the leak check"): a thread that is still alive, or still
+  exiting, when libFuzzer runs LeakSanitizer's check can be reported as a leak of its
+  `Thread` handle. `tests/common`'s `Proxy::stop` shuts its sockets down and joins the accept
+  loop and every pump, with a bounded wait. Never detach a thread there, and never answer
+  such a report with `-detect_leaks=0` or a suppression. Guard: `tests/proxy_threads.rs`.
 - **A fuzz gate run is a sequence of bounded libFuzzer processes, never one long one**
   (`scripts/replica/fuzz-segments.sh`; `fuzz/README.md`, "Memory growth under ASan"): under
   ASan every thread ever created costs about 0.2 KB that is never released, and
