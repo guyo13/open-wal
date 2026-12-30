@@ -130,6 +130,14 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-30, autonomous run, 23:55 UTC): #89 (test proxy joins its threads) MERGED as `99d9e9e`; `model`'s fuzz hours start again on that commit; the `receiver_peer` and `wire_decode` results of the entry below stand.**
+  - **Root cause of the leak report (agent's evidence, not re-run by the designer):** nothing is leaked. The test `Proxy` detached two pump threads per session; a thread alive at libFuzzer's leak check is reported. A standalone program without repository code: detached 21 of 21 runs report, joined 0 of 3. The report needs about 32,000 threads created in the process (not investigated). Old build with a 50 ms delay in the pump exit: 4 of 4 report; fixed build: 0 of 4.
+  - **Fix:** `Proxy::stop` shuts down every connection and joins the accept loop and every pump within 20 s. New `tests/proxy_threads.rs`; four mutation rows, one a recorded survivor (`proxy-join-stop-does-not-join-pumps`). No `src/` change, no existing test changed. Designer read the `tests/common/mod.rs` diff; CI 30 success, 1 skipped.
+  - **Correction to the entry below:** `receiver_peer` is not built from `tests/common`; only `model` is. `receiver_peer`'s 24 CPU-h result stands.
+  - **`model` on the old source ended at 74,413 CPU-s, 2,808,605 executions, one artifact (the leak report).** Stopped by the designer at the merge.
+  - **Restarted 23:52 UTC at `99d9e9e`** with `scripts/replica/fuzz-segments.sh` itself, 8 workers on 4 cores, 30-minute segments, corpus as grown by the earlier run. Still the session container.
+  - **Found by the agent, not addressed:** (1) 7 of 8 processes replaying one input at full speed ended on `bind: AddrInUse` (loopback ports); not seen at fuzzing rates; a gate run would count it as a crash. (2) `replica-fuzz-gate.yml` derives `model`'s baseline from a file list that omits `tests/common/mod.rs`, `tests/model/` and the target file, so a dispatch needs `baseline_model=99d9e9e` or a longer list. (3) A `Proxy` dropped without `stop()` keeps its threads; `SeededServer::stop`'s join is unbounded.
+
 - **LATEST (2026-12-30, autonomous run, 21:50 UTC): hand run of the replica fuzz gate: `wire_decode` and `receiver_peer` reached 24 CPU-h with no artifact; `model` stopped one instance on a LeakSanitizer report in the test proxy. The `model` gate is NOT met.**
   - **`wire_decode`** (baseline `7466a7d`): 88,087 CPU-s, 47,560,239 executions (one 24-hour process, 86,289 CPU-s, plus one 30-minute segment). No artifact.
   - **`receiver_peer`** (baseline `7466a7d`): 87,515 CPU-s, 18,908,894 executions, 52 segments of 30 minutes, all exit 0. No artifact.
