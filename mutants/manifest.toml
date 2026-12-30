@@ -8550,3 +8550,89 @@ new = '''
         }
         Ok(())
     }'''
+
+# ---- The test proxy (`crates/open-wal-replica/tests/common`) joins its threads.
+# A pump thread of `Proxy` that is still running, or still exiting, when
+# `Proxy::stop` returns is alive when libFuzzer runs LeakSanitizer's check
+# after a `model` execution; its `Thread` handle was reported as a leak
+# (crates/open-wal-replica/fuzz/README.md, "Threads and the leak check").
+# These are HARNESS mutations: they edit the test helper, not the library.
+
+[[mutant]]
+id = "proxy-join-stop-does-not-cut"
+origin = "proxy-join"
+description = "HARNESS mutation: `Proxy::stop` does not shut down the registered connections, so a pump blocked in `read` on an open socket never ends."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test proxy_threads"
+expect = "proxy thread(s) still running after"
+watch = ["crates/open-wal-replica/tests/proxy_threads.rs", "crates/open-wal-replica/tests/common"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/tests/common/mod.rs"
+old = '''
+        // this point.
+        self.cut_all();
+'''
+new = '''
+        // this point.
+'''
+
+[[mutant]]
+id = "proxy-join-paused-pump-ignores-stop"
+origin = "proxy-join"
+description = "HARNESS mutation: a pump waiting in a pause does not look at the stop flag (the pause loop as it was), so `Proxy::stop` on a paused proxy leaves it spinning."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test proxy_threads"
+expect = "proxy thread(s) still running after"
+watch = ["crates/open-wal-replica/tests/proxy_threads.rs", "crates/open-wal-replica/tests/common"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/tests/common/mod.rs"
+old = '''
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+'''
+new = '''
+            std::thread::sleep(Duration::from_millis(1));
+'''
+
+[[mutant]]
+id = "proxy-join-pumps-not-registered"
+origin = "proxy-join"
+description = "HARNESS mutation: the accept loop does not keep the pumps' join handles (the pumps are detached, as they were)."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test proxy_threads"
+expect = "timed out waiting for (a): the pumps to start"
+watch = ["crates/open-wal-replica/tests/proxy_threads.rs", "crates/open-wal-replica/tests/common"]
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/tests/common/mod.rs"
+old = '''
+                inn.pumps.lock().unwrap().extend([up, down]);
+'''
+new = '''
+                drop((up, down));
+'''
+
+[[mutant]]
+id = "proxy-join-stop-does-not-join-pumps"
+origin = "proxy-join"
+description = "HARNESS mutation: `Proxy::stop` shuts the connections down but does not join the pumps. They end by themselves a moment later: the state the `model` fuzz target was in before the fix."
+package = "open-wal-replica"
+command = "cargo test -p open-wal-replica --test proxy_threads"
+watch = ["crates/open-wal-replica/tests/proxy_threads.rs", "crates/open-wal-replica/tests/common"]
+expected = "survives"
+reason = "A thread that has been unblocked and is exiting is gone within the 2 s the test must allow for the kernel to drop a joined thread's /proc entry, so no test without a sanitizer tells 'joined' from 'about to exit'. The difference is visible to LeakSanitizer only, in a process that has created about 32,000 threads (fuzz/README.md, 'Threads and the leak check'; measured there)."
+
+[[mutant.edit]]
+file = "crates/open-wal-replica/tests/common/mod.rs"
+old = '''
+        for h in pumps {
+            left += usize::from(!join_by(h, deadline));
+        }
+'''
+new = '''
+        drop(pumps);
+'''

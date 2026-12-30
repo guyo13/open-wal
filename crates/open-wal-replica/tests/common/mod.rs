@@ -387,6 +387,9 @@ struct ProxyInner {
     stop: AtomicBool,
     sessions: Mutex<Vec<SessionLog>>,
     conns: Mutex<Vec<(TcpStream, TcpStream)>>,
+    /// Every pump thread the accept loop started. [`Proxy::stop`] joins them
+    /// all: no thread of a stopped proxy is still running, or still exiting.
+    pumps: Mutex<Vec<JoinHandle<()>>>,
     violations: Mutex<Vec<String>>,
     max_ack: AtomicU64,
 }
@@ -402,6 +405,38 @@ impl ProxyInner {
     fn log<R>(&self, session: usize, f: impl FnOnce(&mut SessionLog) -> R) -> R {
         f(&mut self.sessions.lock().unwrap()[session])
     }
+
+    /// Hold a primary→replica pump while the proxy is paused. `false`: the
+    /// proxy is stopping, and the pump must end without forwarding anything
+    /// (a paused pump would otherwise never see its sockets shut down).
+    fn wait_while_paused(&self) -> bool {
+        while self.paused.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+}
+
+/// How long [`Proxy::stop`] waits for the proxy's threads. They are unblocked
+/// first (their sockets are shut down), so this is only reached by a defect.
+const PROXY_STOP_WAIT: Duration = Duration::from_secs(20);
+
+/// Join `h`, waiting until `deadline` at most. `false`: it was still running
+/// at the deadline and is left behind, not joined.
+fn join_by(h: JoinHandle<()>, deadline: Instant) -> bool {
+    while !h.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // `is_finished` says the closure returned; `join` waits for the OS thread
+    // itself, thread-local destructors included.
+    let _ = h.join();
+    true
 }
 
 /// A loopback **forwarding proxy** between the `Shipper` and the real
@@ -433,6 +468,7 @@ impl Proxy {
             stop: AtomicBool::new(false),
             sessions: Mutex::new(Vec::new()),
             conns: Mutex::new(Vec::new()),
+            pumps: Mutex::new(Vec::new()),
             violations: Mutex::new(Vec::new()),
             max_ack: AtomicU64::new(0),
         });
@@ -477,8 +513,12 @@ impl Proxy {
                 };
                 let (p2, r2) = (p.try_clone().unwrap(), r.try_clone().unwrap());
                 let (a, b) = (Arc::clone(&inn), Arc::clone(&inn));
-                std::thread::spawn(move || pump(&a, session, p, r, true));
-                std::thread::spawn(move || pump(&b, session, r2, p2, false));
+                // Never detached: `Proxy::stop` joins both. (A detached pump
+                // can still be exiting when `stop` returns; under
+                // LeakSanitizer that is reported as a leak of its `Thread`.)
+                let up = std::thread::spawn(move || pump(&a, session, p, r, true));
+                let down = std::thread::spawn(move || pump(&b, session, r2, p2, false));
+                inn.pumps.lock().unwrap().extend([up, down]);
             }
         });
         Proxy {
@@ -565,12 +605,45 @@ impl Proxy {
         }
     }
 
+    /// Stop the proxy. When this returns, every thread the proxy started
+    /// (the accept loop and both pumps of every session) has finished and has
+    /// been joined: none outlives the proxy. Every connection is shut down in
+    /// both directions, which is what ends a pump blocked in `read` or
+    /// `write`; a paused pump ends without forwarding what it holds. The wait
+    /// is bounded ([`PROXY_STOP_WAIT`]); a thread still running after it is a
+    /// defect of the proxy and panics (reported on stderr instead when the
+    /// caller is already unwinding).
     pub fn stop(mut self) {
+        let deadline = Instant::now() + PROXY_STOP_WAIT;
         self.inner.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.addr);
+        let mut left = 0;
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            left += usize::from(!join_by(h, deadline));
         }
+        // The accept loop has ended: no pair and no pump is registered after
+        // this point.
+        self.cut_all();
+        let pumps = std::mem::take(&mut *self.inner.pumps.lock().unwrap());
+        for h in pumps {
+            left += usize::from(!join_by(h, deadline));
+        }
+        if left != 0 {
+            let what = format!(
+                "Proxy::stop: {left} proxy thread(s) still running after {PROXY_STOP_WAIT:?}"
+            );
+            if std::thread::panicking() {
+                eprintln!("{what}");
+            } else {
+                panic!("{what}");
+            }
+        }
+    }
+
+    /// Threads this proxy has started and [`stop`](Self::stop) has not joined
+    /// yet: the accept loop and two pumps per session, finished or not.
+    pub fn thread_count(&self) -> usize {
+        usize::from(self.handle.is_some()) + self.inner.pumps.lock().unwrap().len()
     }
 }
 
@@ -580,10 +653,10 @@ fn pump(inner: &ProxyInner, session: usize, mut from: TcpStream, mut to: TcpStre
     let mut parse: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        if p2r {
-            while inner.paused.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        if p2r && !inner.wait_while_paused() {
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+            return;
         }
         let n = match from.read(&mut buf) {
             Ok(0) => {
@@ -599,11 +672,11 @@ fn pump(inner: &ProxyInner, session: usize, mut from: TcpStream, mut to: TcpStre
                 return;
             }
         };
-        if p2r {
-            // Bytes read while a pause began are held, not forwarded.
-            while inner.paused.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        // Bytes read while a pause began are held, not forwarded.
+        if p2r && !inner.wait_while_paused() {
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+            return;
         }
         parse.extend_from_slice(&buf[..n]);
         let mut off = 0;
