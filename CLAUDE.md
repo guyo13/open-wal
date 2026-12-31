@@ -130,6 +130,14 @@ The entire value of this component is **correct behavior under crashes and fault
 
 ## Project status (keep this updated)
 
+- **LATEST (2026-12-31, autonomous run, 12:25 UTC): `model` reached 24 CPU-h on `99d9e9e` with no artifact. All three replica fuzz targets now have one hand run of gate length, made in the session container; `replica-fuzz-gate.yml` itself has still never been executed.**
+  - **`model`** (baseline `99d9e9e`, `scripts/replica/fuzz-segments.sh`, 8 workers on 4 cores, 30-minute segments): 89,610 CPU-s, 3,267,523 executions, 200 segments, 0 failed, 0 artifacts, 45,048 s wall, peak RSS 487 MB. Script status `ok`.
+  - **`wire_decode`** 88,087 CPU-s and **`receiver_peer`** 87,515 CPU-s (baseline `7466a7d`, entry of 2026-12-30 21:50 UTC) stand.
+  - **Deviations from the gate workflow:** the session container, not a dedicated runner; `model` started from the corpus grown by the earlier run; `wire_decode` and `receiver_peer` were run with the designer's script, `wire_decode` mostly as one process.
+  - **Evidence:** `docs/research/replica-fuzz-2026-12-30/` (`segments_model.tsv`, `summary_model.env`).
+  - **Not addressed:** the gate workflow's baseline file list for `model`; `bind: AddrInUse` under full-speed replay.
+  - **#83:** still waits for the owner.
+
 - **LATEST (2026-12-30, autonomous run, 23:55 UTC): #89 (test proxy joins its threads) MERGED as `99d9e9e`; `model`'s fuzz hours start again on that commit; the `receiver_peer` and `wire_decode` results of the entry below stand.**
   - **Root cause of the leak report (agent's evidence, not re-run by the designer):** nothing is leaked. The test `Proxy` detached two pump threads per session; a thread alive at libFuzzer's leak check is reported. A standalone program without repository code: detached 21 of 21 runs report, joined 0 of 3. The report needs about 32,000 threads created in the process (not investigated). Old build with a 50 ms delay in the pump exit: 4 of 4 report; fixed build: 0 of 4.
   - **Fix:** `Proxy::stop` shuts down every connection and joins the accept loop and every pump within 20 s. New `tests/proxy_threads.rs`; four mutation rows, one a recorded survivor (`proxy-join-stop-does-not-join-pumps`). No `src/` change, no existing test changed. Designer read the `tests/common/mod.rs` diff; CI 30 success, 1 skipped.
